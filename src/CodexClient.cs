@@ -76,7 +76,42 @@ internal static class CodexClient
         if (explicitBin.Length > 0)
             return Path.IsPathRooted(explicitBin) && File.Exists(explicitBin) ? explicitBin : null;
 
-        // Prefer explicit FEATHER_CODEX_BIN, then the newest Codex Desktop bundled CLI (newer catalog than older standalone CLI).
+        // Prefer explicit FEATHER_CODEX_BIN, then the newest Codex Desktop bundled CLI via PackageManager
+        // (Directory.EnumerateDirectories on WindowsApps is denied to non-elevated processes, which caused silent fallback to older standalone CLI).
+        try
+        {
+            var pm = new Windows.Management.Deployment.PackageManager();
+            var pkgs = pm.FindPackagesForUser("")
+                .Where(p => p?.Id?.Name != null && p.Id.Name.Equals("OpenAI.Codex", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(p => (p.Id.Version.Major, p.Id.Version.Minor, p.Id.Version.Build, p.Id.Version.Revision));
+            foreach (var p in pkgs)
+            {
+                try
+                {
+                    string hit = Path.Combine(p.InstalledLocation.Path, "app", "resources", "codex.exe");
+                    if (File.Exists(hit)) return hit;
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        try
+        {
+            foreach (var p in Process.GetProcessesByName("codex"))
+            {
+                try
+                {
+                    string file = p.MainModule?.FileName ?? "";
+                    if (file.Contains("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) && File.Exists(file))
+                        return file;
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+        }
+        catch { }
+
         try
         {
             string winApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
@@ -388,7 +423,7 @@ internal static class CodexClient
             }
 
             ready = true;
-            Program.Log($"codex planner ready (model={(ActiveModel.Length > 0 ? ActiveModel : resolvedModel)}, mcps disabled={disabledMcps.Count})");
+            Program.Log($"codex planner ready (model={(ActiveModel.Length > 0 ? ActiveModel : resolvedModel)}, mcps disabled={disabledMcps.Count}, exe={exe})");
             return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
