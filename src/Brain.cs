@@ -369,7 +369,8 @@ public sealed class Brain
             if (TryStripCorrection(n, start, end, out int correctionLength, out string prefixedSegment))
             {
                 bool newCorrection = direct || MarkCorrection(prefixedSegment);
-                if (newCorrection) { MarkLocalAction(); CancelTask(); }
+                // Never kill an active AgentLoop on a non-final partial utterance (e.g. "No clay.").
+                if (newCorrection && (final || !AgentLoop.IsRunning)) { MarkLocalAction(); CancelTask(); }
                 start += correctionLength;
                 if (start >= end) return;
                 continue;
@@ -509,7 +510,17 @@ public sealed class Brain
         if (mOpen.Success)
         {
             string arg = CleanAppArg(mOpen.Groups[1].Value);
-            if (arg.Length > 0)
+            // "start playing it" / "start typing" are action tasks, never app names ("open playing it").
+            if (Regex.IsMatch(arg, @"^(?:playing|doing|working|talking|running|moving|typing|scrolling|clicking|searching|watching)\b"))
+            {
+                if (final)
+                {
+                    string goal = RawFrom(n, start);
+                    Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
+                }
+                return;
+            }
+            if (arg.Length > 0 && !Regex.IsMatch(arg, @"^(?:it|that|this|the|a|an)$"))
             {
                 string app = ResolveApp(arg) ?? (final ? FuzzyCommands.ResolveApp(arg, Apps) : null);
                 if (app != null)
@@ -526,8 +537,7 @@ public sealed class Brain
                     return;
                 }
                 // Non-hardcoded fallback: StartApps / taskbar UIA first, then visual AgentLoop for web apps, videos, games, etc.
-                if (final && arg.Length >= 2 && !Regex.IsMatch(arg, @"^(?:it|that|this|the|a|an)$") &&
-                    !Regex.IsMatch(t, @"\b(?:and|then)\b"))
+                if (final && arg.Length >= 2 && !Regex.IsMatch(t, @"\b(?:and|then)\b"))
                 {
                     // Multi-word web/entity requests ("openai launch video") skip StartApps and go straight to visible AgentLoop + discover.
                     if (arg.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 3 ||
@@ -730,15 +740,18 @@ public sealed class Brain
     {
         string s = (raw ?? "").Trim().ToLowerInvariant();
         if (s.Length == 0) return false;
-        s = Regex.Replace(s, @"^(?:(?:yeah|yes|ok|okay|alright|hey|um|uh|so|well)[,\s]+)+", "");
-        s = Regex.Replace(s, @"^(?:feather|father|further|finder|jarvis|lightning)[,\s]+", "");
-        s = Regex.Replace(s, @"^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+)+", "");
-        if (s.EndsWith('?') && !Regex.IsMatch(s, @"^(?:open|launch|click|tap|type|write|press|scroll|drag|close|play|search)\b")) return false;
+        s = Regex.Replace(s, @"^(?:(?:yeah|yes|ok|okay|alright|hey|um|uh|oh|so|well|now|no|nah|nope|you aren'?t|you didn'?t|you don'?t)[,.\s]+)+", "");
+        s = Regex.Replace(s, @"^(?:feather|father|further|finder|jarvis|lightning)[,.\s]+", "");
+        s = Regex.Replace(s, @"^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+|now\s+)+", "");
         if (Regex.IsMatch(s, @"^(?:what|why|how|who|when|where|which|is|are|do|does|did|see|hear)\b")) return false;
+        // Catch conversational mid-sentence requests ("Okay, oh, can you open YouTube?", "No you aren't, open a new game link.").
+        if (Regex.IsMatch(s, @"\b(?:can you|could you|please|now)\s+(?:open|launch|start|click|type|write|close|kill|find|search|play|go to|switch)\b"))
+            return true;
+        if (s.EndsWith('?') && !Regex.IsMatch(s, @"^(?:open|launch|click|tap|type|write|press|scroll|drag|close|play|search|go to)\b")) return false;
         if (Regex.IsMatch(s, @"^(?:open|launch|start|create|make|write|type|press|click|double click|right click|tap|point|show me where|scroll|drag|slide|hover|check|uncheck|toggle|move|copy|paste|save|download|upload|rename|fill|set|change|turn|enable|disable|add|remove|find|go to|navigate|switch|close|kill|quit|terminate|minimize|maximize|select|delete|play|build|edit|send|post|search|google|look up|call|schedule|book|order)\b"))
             return true;
-        return Regex.IsMatch(s, @"\b(?:click it|click the|click on|open it|type in|scroll down|scroll up)\b") ||
-               Regex.IsMatch(s, @"\b(?:and then|then|and)\b.*\b(?:open|type|click|press|search|write|save|close|scroll|drag)\b");
+        return Regex.IsMatch(s, @"\b(?:click it|click the|click on|open it|open a new|type in|scroll down|scroll up)\b") ||
+               Regex.IsMatch(s, @"\b(?:and then|then|and)\b.*\b(?:open|type|click|press|search|write|save|close|scroll|drag|play)\b");
     }
 
     static bool IsStopText(string t)
@@ -776,8 +789,8 @@ public sealed class Brain
 
     static string CleanAppArg(string s)
     {
-        s = Regex.Replace(s, @"\b(please|for me|now|right now|up|the|my|app|application|program|window|tab)\b", " ");
-        s = Regex.Replace(s, @"\s+", " ").Trim();
+        s = Regex.Replace(s ?? "", @"\b(please|for me|now|right now|up|the|my|app|application|program|window|tab)\b", " ");
+        s = Regex.Replace(s, @"\s+", " ").Trim().TrimEnd('.', '!', '?', ',', ';', ':').Trim();
         var conjunction = Regex.Match(s, @"\s+and\s+");
         return conjunction.Success ? s.Substring(0, conjunction.Index).Trim() : s;
     }

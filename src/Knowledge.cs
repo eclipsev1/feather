@@ -43,10 +43,20 @@ internal static class Knowledge
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
             using var resp = await Http.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return (new List<Hit>(), resp.StatusCode == HttpStatusCode.Forbidden || (int)resp.StatusCode == 429);
+            if (!resp.IsSuccessStatusCode || resp.StatusCode == HttpStatusCode.Accepted)
+            {
+                bool isBlocked = resp.StatusCode is HttpStatusCode.Accepted or HttpStatusCode.Forbidden || (int)resp.StatusCode == 429;
+                Program.Log($"knowledge discover status={(int)resp.StatusCode} blocked={isBlocked} q='{Clip(query, 48)}'");
+                return (new List<Hit>(), isBlocked);
+            }
             string html = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (CaptchaRx.IsMatch(html)) return (new List<Hit>(), true);
+            if (CaptchaRx.IsMatch(html))
+            {
+                Program.Log($"knowledge discover captcha q='{Clip(query, 48)}'");
+                return (new List<Hit>(), true);
+            }
             var parsed = ParseDuckDuckGoHtml(html, max * 2);
+            Program.Log($"knowledge discover hits={parsed.Count} q='{Clip(query, 48)}'");
             return (RankResults(query, parsed).Take(max).ToList(), false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

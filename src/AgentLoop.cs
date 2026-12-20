@@ -182,6 +182,8 @@ internal static class AgentLoop
         var steeringLog = new List<string>(4);
         string scratchpad = "";
         string lastDiscovery = "";
+        bool discoverBlocked = false;
+        var triedDiscoveries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string lastActionSig = "";
         int unchangedStreak = 0;
         int repeatStreak = 0;
@@ -309,12 +311,20 @@ internal static class AgentLoop
                             case "discover":
                             {
                                 string q = !string.IsNullOrWhiteSpace(act.Query) ? act.Query : (!string.IsNullOrWhiteSpace(act.Target) ? act.Target : goal);
+                                if (discoverBlocked || !triedDiscoveries.Add(q.Trim()))
+                                {
+                                    lastDiscovery = "DISCOVER UNAVAILABLE/REPEATED — do NOT call discover again. Focus/open the browser, press ctrl+l, type the search words, and press enter visibly.";
+                                    AddHistory(recentHistory, $"{executedCount}) discover skipped (use browser search)");
+                                    stopBatchForFreshFrame = true;
+                                    break;
+                                }
                                 if (Actions.ForegroundWindowOverride == null)
                                     AnnotationBoard.I?.ShowResponse("Searching: " + Clip(q, 54));
                                 var (hits, blocked) = await Knowledge.DiscoverAsync(q, 5, sct).ConfigureAwait(false);
+                                if (blocked) discoverBlocked = true;
                                 lastDiscovery = Knowledge.FormatResults(hits, blocked);
                                 idleSw.Restart();
-                                AddHistory(recentHistory, $"{executedCount}) discover '{Clip(q, 26)}' ({hits.Count} hits{(blocked ? ", blocked" : "")})");
+                                AddHistory(recentHistory, $"{executedCount}) discover '{Clip(q, 26)}' ({hits.Count} hits{(blocked ? ", blocked — use browser" : "")})");
                                 stopBatchForFreshFrame = true;
                                 break;
                             }
@@ -561,6 +571,16 @@ internal static class AgentLoop
                             case "say":
                             {
                                 string reply = act.Text.Length > 0 ? act.Text : "Done.";
+                                // Never let a premature "Starting..." narration exit an action/continuous task before doing real work!
+                                bool looksLikeQuestion = Regex.IsMatch(effectiveGoal.Trim(), @"^(?:what|why|how|who|when|where|which|is|are|can|could|do|does|did)\b", RegexOptions.IgnoreCase) &&
+                                                         !Regex.IsMatch(effectiveGoal, @"\b(?:open|play|start|click|type|write|search|find|close|kill)\b", RegexOptions.IgnoreCase);
+                                if ((mode == RunMode.Continuous || !anyAction) && !looksLikeQuestion && turn < 3)
+                                {
+                                    AnnotationBoard.I?.ShowResponse(reply);
+                                    AddHistory(recentHistory, $"{executedCount}) status '{Clip(reply, 28)}' (must act now)");
+                                    stopBatchForFreshFrame = true;
+                                    break;
+                                }
                                 RecordTurn(goal, reply);
                                 AnnotationBoard.I?.ShowResponse(reply);
                                 return reply;
