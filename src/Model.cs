@@ -12,6 +12,11 @@ public static class Model
 {
     static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(25) };
+    static readonly HttpClient ExtHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+        { Timeout = TimeSpan.FromSeconds(10) };
+    const string DefaultNvidiaUrl = "https://integrate.api.nvidia.com/v1/chat/completions";
+    const string DefaultNvidiaModel = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+    static long externalCooldownUntil;
     public const string Base = "http://127.0.0.1:11434";
     public static string VisionModel = "";
     public static string TextModel = "";
@@ -194,6 +199,15 @@ public static class Model
             var r = await chatHook(system, user, jpeg, ct).ConfigureAwait(false);
             return (r.text, 0, 0, r.ms);
         }
+        if (jsonFormat || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_LIVE") == "1")
+        {
+            var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(ext.text))
+            {
+                onDelta?.Invoke(ext.text);
+                return (ext.text, 0, 0, ext.ms);
+            }
+        }
         if (!Online) await ProbeAsync(ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         string primary = modelOverride ?? (jpeg != null ? VisionModel : (TextModel != "" ? TextModel : VisionModel));
@@ -288,6 +302,131 @@ public static class Model
             if (anyDelta) break;
         }
         return ("", totalPrefill, totalDecode, sw.Elapsed.TotalMilliseconds);
+    }
+
+    static (string url, string model, string key) ResolveExternalPlanner()
+    {
+        string envKey = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_KEY") ?? "").Trim();
+        string nvKey = (Environment.GetEnvironmentVariable("NVIDIA_API_KEY") ?? "").Trim();
+        string key = envKey.Length > 0 ? envKey : nvKey;
+        string keyDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lightning");
+        if (key.Length == 0)
+        {
+            foreach (string name in new[] { "planner.key", "nvidia.key" })
+            {
+                string f = Path.Combine(keyDir, name);
+                if (File.Exists(f))
+                {
+                    try { key = File.ReadAllText(f).Trim(); } catch { }
+                    if (key.Length > 0) break;
+                }
+            }
+        }
+        if (key.Length == 0) return ("", "", "");
+        string url = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_URL") ?? "").Trim();
+        if (url.Length == 0) url = DefaultNvidiaUrl;
+        string model = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_API_MODEL") ?? "").Trim();
+        if (model.Length == 0) model = url.Contains("nvidia.com", StringComparison.OrdinalIgnoreCase) ? DefaultNvidiaModel : "";
+        return model.Length > 0 ? (url, model, key) : ("", "", "");
+    }
+
+    static async Task<(string text, double ms)> TryExternalChatAsync(
+        string system, string user, byte[] jpeg, bool jsonFormat, CancellationToken ct)
+    {
+        if (Environment.TickCount64 < Interlocked.Read(ref externalCooldownUntil))
+            return ("", 0);
+        var (url, model, key) = ResolveExternalPlanner();
+        if (url.Length == 0) return ("", 0);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(9));
+        try
+        {
+            object userContent = jpeg == null
+                ? user
+                : new object[]
+                {
+                    new { type = "text", text = user },
+                    new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg) } },
+                };
+            object body = jsonFormat
+                ? new
+                {
+                    model,
+                    temperature = 0,
+                    max_tokens = 260,
+                    response_format = new { type = "json_object" },
+                    messages = new object[]
+                    {
+                        new { role = "system", content = system },
+                        new { role = "user", content = userContent },
+                    },
+                }
+                : new
+                {
+                    model,
+                    temperature = 0.2,
+                    max_tokens = 220,
+                    messages = new object[]
+                    {
+                        new { role = "system", content = system },
+                        new { role = "user", content = userContent },
+                    },
+                };
+            using var req = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
+            };
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+            using var resp = await ExtHttp.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                int code = (int)resp.StatusCode;
+                if (code == 429) Interlocked.Exchange(ref externalCooldownUntil, Environment.TickCount64 + 15_000);
+                Program.Log($"external planner HTTP {code} ({model}) — falling back to local");
+                return ("", sw.Elapsed.TotalMilliseconds);
+            }
+            string raw = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            string text = ParseOpenAiContent(raw);
+            if (text.Length == 0)
+            {
+                Program.Log($"external planner empty ({model}) — falling back to local");
+                return ("", sw.Elapsed.TotalMilliseconds);
+            }
+            Program.Log($"external planner ({model}, {sw.Elapsed.TotalMilliseconds:0} ms)");
+            return (text, sw.Elapsed.TotalMilliseconds);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            Program.Log($"external planner fallback ({model}): {ex.Message}");
+            return ("", sw.Elapsed.TotalMilliseconds);
+        }
+    }
+
+    internal static string ParseOpenAiContent(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return "";
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
+                return "";
+            var msg = choices[0].GetProperty("message");
+            if (!msg.TryGetProperty("content", out var content)) return "";
+            if (content.ValueKind == JsonValueKind.String) return (content.GetString() ?? "").Trim();
+            if (content.ValueKind == JsonValueKind.Array)
+            {
+                var sb = new StringBuilder();
+                foreach (var part in content.EnumerateArray())
+                    if (part.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                        sb.Append(t.GetString());
+                return sb.ToString().Trim();
+            }
+            return "";
+        }
+        catch { return ""; }
     }
 
     /// <summary>Short text completion for the planner / unknown requests.</summary>

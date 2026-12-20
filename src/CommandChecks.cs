@@ -359,6 +359,8 @@ static class CommandChecks
         Check(parsed.Count == 2, test, "expected 2 parsed hits, got " + parsed.Count);
         var ranked = Knowledge.RankResults("open openai launch video", parsed);
         Check(ranked[0].Url == "https://www.youtube.com/watch?v=abc123", test, "ranking failed: top=" + ranked[0].Url);
+        string apiJson = "{\"choices\":[{\"message\":{\"content\":\"{\\\"action\\\":\\\"done\\\",\\\"verified\\\":true}\"}}]}";
+        Check(Model.ParseOpenAiContent(apiJson).Contains("verified", StringComparison.Ordinal), test, "OpenAI response parse failed");
     }
 
     static void WaitIdle(Brain brain, string test)

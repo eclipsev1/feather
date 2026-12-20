@@ -38,6 +38,8 @@ A fast, local-first, non-hardcoded open-source desktop agent for Windows — an 
 ## Environment overrides (all optional)
 
 - `FEATHER_VISION_MODEL` / `FEATHER_PLANNER_MODEL` — override Ollama model names
+- `FEATHER_PLANNER_KEY` (or `NVIDIA_API_KEY` / `%LOCALAPPDATA%\Lightning\planner.key` / `nvidia.key`) + `FEATHER_PLANNER_URL` + `FEATHER_PLANNER_API_MODEL` — optional OpenAI-compatible external planner (defaults to NVIDIA NIM `nvidia/nemotron-3.5-super-vl-120b-a12b` when key is set; auto-falls back to local Ollama on `429`/timeout/error)
+- `FEATHER_EXTERNAL_LIVE=1` — also route `LiveContext` questions through the external planner slot
 - `FEATHER_ASR_PROMPT` — override ASR vocabulary prompt
 - `FEATHER_LOCAL_WHISPER=0` — disable local `whisper-server.exe`
 - `FEATHER_DEXTER=0` / `FEATHER_DEXTER_VARIANT=q8|fp16` / `FEATHER_DEXTER_SCRIPT` / `FEATHER_DEXTER_PYTHON` / `FEATHER_DEXTER_MODEL`
