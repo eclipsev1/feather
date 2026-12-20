@@ -370,7 +370,8 @@ public static class Model
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(9));
         try
         {
-            object userContent = jpeg == null
+            bool noImg = Environment.GetEnvironmentVariable("FEATHER_PLANNER_NO_IMAGE") == "1";
+            object userContent = jpeg == null || noImg
                 ? user
                 : new object[]
                 {
@@ -384,6 +385,7 @@ public static class Model
                 var dict = new Dictionary<string, object>
                 {
                     ["model"] = model,
+                    ["stream"] = false,
                     ["temperature"] = 0,
                     ["max_tokens"] = 120,
                     ["response_format"] = new { type = "json_object" },
