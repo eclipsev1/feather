@@ -1,0 +1,585 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Lightning;
+
+/// <summary>
+/// Optional opt-in planner backed by the user's already-installed, signed-in official OpenAI Codex CLI
+/// (`codex app-server` over stdio JSON-RPC). Never reads, copies, or proxies OAuth credentials.
+/// Locks Codex down read-only with shell, web search, plugins, browser, and every MCP server disabled,
+/// using ephemeral single-turn threads. Enabled only when FEATHER_CODEX=1.
+/// </summary>
+internal static class CodexClient
+{
+    static readonly string[] DisableFeatures =
+    [
+        "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external",
+        "browser_use_full_cdp_access", "computer_use", "in_app_browser", "image_generation",
+        "view_image", "multi_agent", "multi_agent_v2", "memories", "hooks", "goals",
+        "request_permissions_tool", "web_search_request", "web_search_cached",
+        "standalone_web_search", "tool_search", "tool_suggest", "js_repl", "code_mode",
+        "sleep_tool", "skill_mcp_dependency_install"
+    ];
+
+    static readonly HashSet<string> AllowedItems = new(StringComparer.Ordinal)
+    {
+        "userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"
+    };
+
+    static readonly Regex SafeKeyRx = new(@"^[A-Za-z0-9_-]+$", RegexOptions.Compiled);
+    static readonly HashSet<string> EnvKeep = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH",
+        "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "CODEX_HOME", "USERNAME", "PATHEXT",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY",
+        "LANG", "TERM"
+    };
+
+    static readonly SemaphoreSlim ClientGate = new(1, 1);
+    static readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> Pending = new();
+    static readonly ConcurrentDictionary<string, System.Threading.Channels.Channel<JsonElement>> ThreadQueues = new();
+    static readonly Queue<string> StderrTail = new();
+    static readonly object StderrGate = new();
+    static Process proc;
+    static StreamWriter stdin;
+    static Task readerTask;
+    static Task stderrTask;
+    static int nextId;
+    static volatile bool ready;
+    static string resolvedModel = "";
+    static long cooldownUntil;
+
+    internal static bool IsEnabled => Environment.GetEnvironmentVariable("FEATHER_CODEX") == "1";
+    internal static bool IsSafeMcpName(string name) => !string.IsNullOrEmpty(name) && SafeKeyRx.IsMatch(name);
+    internal static string ActiveModel => (Environment.GetEnvironmentVariable("FEATHER_CODEX_MODEL") ?? "").Trim();
+    static string Effort
+    {
+        get
+        {
+            string e = (Environment.GetEnvironmentVariable("FEATHER_CODEX_EFFORT") ?? "").Trim().ToLowerInvariant();
+            return e.Length > 0 ? e : "low";
+        }
+    }
+
+    internal static string FindCodexExe()
+    {
+        string explicitBin = (Environment.GetEnvironmentVariable("FEATHER_CODEX_BIN") ?? "").Trim();
+        if (explicitBin.Length > 0)
+            return Path.IsPathRooted(explicitBin) && File.Exists(explicitBin) ? explicitBin : null;
+
+        string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string[] candidates =
+        [
+            Path.Combine(localApp, "Programs", "OpenAI", "Codex", "bin", "codex.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "bin", "codex.exe"),
+        ];
+        foreach (string c in candidates)
+            if (File.Exists(c)) return c;
+
+        foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = dir.Trim();
+            if (!Path.IsPathRooted(trimmed)) continue;
+            string hit = Path.Combine(trimmed, "codex.exe");
+            if (File.Exists(hit)) return hit;
+        }
+        return null;
+    }
+
+    internal static Dictionary<string, string> BuildChildEnv()
+    {
+        var outEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            string k = entry.Key as string;
+            if (k == null || !EnvKeep.Contains(k)) continue;
+            outEnv[k] = entry.Value as string ?? "";
+        }
+        return outEnv;
+    }
+
+    internal static async Task<(string text, double ms)> TryChatAsync(string system, string user, byte[] jpeg, CancellationToken ct)
+    {
+        if (!IsEnabled || Environment.TickCount64 < Interlocked.Read(ref cooldownUntil))
+            return ("", 0);
+
+        var sw = Stopwatch.StartNew();
+        string threadId = "";
+        string turnId = "";
+        bool completed = false;
+        try
+        {
+            if (!await EnsureReadyAsync(ct).ConfigureAwait(false))
+            {
+                Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 30_000);
+                return ("", 0);
+            }
+
+            string workdir = GetWorkdir();
+            var threadParams = new Dictionary<string, object>
+            {
+                ["baseInstructions"] = system + "\nYou have no tools enabled. Reply directly with ONLY the requested single-line JSON object.",
+                ["sandbox"] = "read-only",
+                ["approvalPolicy"] = "never",
+                ["ephemeral"] = true,
+                ["config"] = new Dictionary<string, object> { ["web_search"] = "disabled" },
+                ["serviceName"] = "feather",
+                ["cwd"] = workdir
+            };
+            string chosenModel = ActiveModel.Length > 0 ? ActiveModel : resolvedModel;
+            if (chosenModel.Length > 0) threadParams["model"] = chosenModel;
+
+            var started = await RequestAsync("thread/start", threadParams, TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
+            if (!started.TryGetProperty("thread", out var tObj) || !tObj.TryGetProperty("id", out var idEl))
+                throw new InvalidDataException("thread/start returned no thread id");
+            threadId = idEl.GetString() ?? "";
+            if (threadId.Length == 0) throw new InvalidDataException("empty thread id");
+
+            var chan = System.Threading.Channels.Channel.CreateUnbounded<JsonElement>();
+            ThreadQueues[threadId] = chan;
+
+            var items = new List<object>();
+            if (jpeg != null && jpeg.Length > 0)
+                items.Add(new Dictionary<string, object> { ["type"] = "image", ["url"] = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg) });
+            items.Add(new Dictionary<string, object> { ["type"] = "text", ["text"] = user, ["text_elements"] = Array.Empty<object>() });
+
+            var turnParams = new Dictionary<string, object>
+            {
+                ["threadId"] = threadId,
+                ["input"] = items,
+            };
+            if (Effort != "default") turnParams["effort"] = Effort;
+
+            var turnRes = await RequestAsync("turn/start", turnParams, TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
+            if (turnRes.TryGetProperty("turn", out var trnObj) && trnObj.TryGetProperty("id", out var tidEl))
+                turnId = tidEl.GetString() ?? "";
+
+            var sb = new StringBuilder();
+            long inTok = 0, outTok = 0;
+            using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadlineCts.CancelAfter(TimeSpan.FromSeconds(40));
+
+            while (await chan.Reader.WaitToReadAsync(deadlineCts.Token).ConfigureAwait(false))
+            {
+                while (chan.Reader.TryRead(out var msg))
+                {
+                    if (!msg.TryGetProperty("method", out var mEl)) continue;
+                    string method = mEl.GetString() ?? "";
+                    JsonElement prms = msg.TryGetProperty("params", out var pEl) ? pEl : default;
+
+                    if (msg.TryGetProperty("id", out var reqId))
+                    {
+                        // Refuse any server-initiated tool/approval request (fail closed).
+                        await RefuseServerRequestAsync(reqId, method).ConfigureAwait(false);
+                        throw new InvalidOperationException($"Codex requested disallowed action '{method}'");
+                    }
+
+                    if (method == "item/started" && prms.ValueKind == JsonValueKind.Object &&
+                        prms.TryGetProperty("item", out var itemObj) && itemObj.TryGetProperty("type", out var kindEl))
+                    {
+                        string kind = kindEl.GetString() ?? "";
+                        if (!AllowedItems.Contains(kind))
+                            throw new InvalidOperationException($"Codex started disallowed item '{kind}'");
+                    }
+                    else if (method == "item/agentMessage/delta" && prms.ValueKind == JsonValueKind.Object &&
+                             prms.TryGetProperty("delta", out var dEl) && dEl.ValueKind == JsonValueKind.String)
+                    {
+                        sb.Append(dEl.GetString());
+                    }
+                    else if (method == "thread/tokenUsage/updated" && prms.ValueKind == JsonValueKind.Object &&
+                             prms.TryGetProperty("tokenUsage", out var tu) && tu.TryGetProperty("last", out var last))
+                    {
+                        if (last.TryGetProperty("inputTokens", out var it)) inTok = it.GetInt64();
+                        if (last.TryGetProperty("outputTokens", out var ot)) outTok = ot.GetInt64();
+                    }
+                    else if (method == "error" && prms.ValueKind == JsonValueKind.Object)
+                    {
+                        bool willRetry = prms.TryGetProperty("willRetry", out var wr) && wr.ValueKind == JsonValueKind.True;
+                        if (willRetry) sb.Clear();
+                        else throw new InvalidOperationException("Codex returned an error");
+                    }
+                    else if (method == "turn/completed")
+                    {
+                        completed = true;
+                        if (prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("turn", out var tDone) &&
+                            tDone.TryGetProperty("status", out var stEl) && stEl.GetString() == "failed")
+                            throw new InvalidOperationException("Codex turn failed");
+                        string answer = sb.ToString().Trim();
+                        double ms = sw.Elapsed.TotalMilliseconds;
+                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, {ms:0} ms, in={inTok} out={outTok})");
+                        return (answer, ms);
+                    }
+                }
+            }
+            return ("", 0);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Program.Log("codex planner fallback: " + ex.Message);
+            if (ex is IOException or InvalidDataException) ResetClient();
+            return ("", 0);
+        }
+        finally
+        {
+            if (threadId.Length > 0) ThreadQueues.TryRemove(threadId, out _);
+            if (threadId.Length > 0 && turnId.Length > 0 && !completed && ready)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await RequestAsync("turn/interrupt", new { threadId, turnId }, TimeSpan.FromSeconds(4), CancellationToken.None).ConfigureAwait(false); }
+                    catch { }
+                });
+            }
+        }
+    }
+
+    static async Task<bool> EnsureReadyAsync(CancellationToken ct)
+    {
+        if (ready && proc != null && !proc.HasExited) return true;
+        await ClientGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (ready && proc != null && !proc.HasExited) return true;
+            KillLocked();
+
+            string exe = FindCodexExe();
+            if (exe == null) { Program.Log("codex planner: codex.exe not found"); return false; }
+
+            var args = BuildLaunchArgs(exe, out var disabledMcps);
+            if (args == null) return false;
+
+            var psi = new ProcessStartInfo(exe)
+            {
+                WorkingDirectory = GetWorkdir(),
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            psi.Environment.Clear();
+            foreach (var kv in BuildChildEnv()) psi.Environment[kv.Key] = kv.Value;
+            foreach (string a in args) psi.ArgumentList.Add(a);
+
+            var p = Process.Start(psi);
+            if (p == null) return false;
+            proc = p;
+            stdin = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+            readerTask = Task.Run(() => ReadLoop(p.StandardOutput));
+            stderrTask = Task.Run(() => DrainStderr(p.StandardError));
+
+            await RequestAsync("initialize", new
+            {
+                clientInfo = new { name = "feather", title = "Feather", version = "1.0" },
+                capabilities = new { experimentalApi = true }
+            }, TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
+            await SendRawAsync(new { method = "initialized" }).ConfigureAwait(false);
+
+            var acct = await RequestAsync("account/read", new { }, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+            if (!acct.TryGetProperty("account", out var acctObj) || acctObj.ValueKind != JsonValueKind.Object)
+            {
+                Program.Log("codex planner: not signed in (run 'codex login')");
+                KillLocked();
+                return false;
+            }
+
+            if (!await VerifyNoMcpAsync(disabledMcps, ct).ConfigureAwait(false))
+            {
+                KillLocked();
+                return false;
+            }
+
+            if (ActiveModel.Length == 0)
+            {
+                try
+                {
+                    var models = await RequestAsync("model/list", new { }, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
+                    if (models.TryGetProperty("data", out var arr) && arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
+                    {
+                        var first = arr[0];
+                        if (first.TryGetProperty("id", out var mId) && mId.ValueKind == JsonValueKind.String)
+                            resolvedModel = mId.GetString() ?? "";
+                    }
+                }
+                catch { resolvedModel = ""; }
+            }
+
+            ready = true;
+            Program.Log($"codex planner ready (model={(ActiveModel.Length > 0 ? ActiveModel : resolvedModel)}, mcps disabled={disabledMcps.Count})");
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            Program.Log("codex planner start failed: " + ex.Message);
+            KillLocked();
+            return false;
+        }
+        finally { ClientGate.Release(); }
+    }
+
+    static List<string> BuildLaunchArgs(string exe, out HashSet<string> disabledMcps)
+    {
+        disabledMcps = new HashSet<string>(StringComparer.Ordinal);
+        string featuresOut = RunQuick(exe, ["features", "list"]);
+        if (featuresOut == null) { Program.Log("codex planner: features list failed"); return null; }
+
+        var available = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string line in featuresOut.Split('\n'))
+        {
+            string tok = line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            if (tok.Length > 0) available.Add(tok);
+        }
+        if (!available.Contains("shell_tool"))
+        {
+            Program.Log("codex planner: shell_tool disable flag unavailable (fail closed)");
+            return null;
+        }
+
+        var flags = new List<string>();
+        foreach (string f in DisableFeatures)
+            if (available.Contains(f)) { flags.Add("--disable"); flags.Add(f); }
+
+        var mcpArgs = new List<string>(flags) { "mcp", "list", "--json" };
+        string mcpOut = RunQuick(exe, mcpArgs);
+        if (mcpOut == null) { Program.Log("codex planner: mcp list failed (fail closed)"); return null; }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(mcpOut.Trim());
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                Program.Log("codex planner: mcp list not an array (fail closed)");
+                return null;
+            }
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                if (!item.TryGetProperty("name", out var nEl) || nEl.ValueKind != JsonValueKind.String) return null;
+                string name = nEl.GetString() ?? "";
+                if (!IsSafeMcpName(name)) { Program.Log("codex planner: unsafe MCP server name (fail closed)"); return null; }
+                disabledMcps.Add(name);
+            }
+        }
+        catch { Program.Log("codex planner: mcp list parse failed (fail closed)"); return null; }
+
+        var args = new List<string> { "app-server" };
+        args.AddRange(flags);
+        args.Add("-c");
+        args.Add("web_search=\"disabled\"");
+        foreach (string m in disabledMcps)
+        {
+            args.Add("-c");
+            args.Add($"mcp_servers.{m}.enabled=false");
+        }
+        return args;
+    }
+
+    static async Task<bool> VerifyNoMcpAsync(HashSet<string> disabled, CancellationToken ct)
+    {
+        string cursor = null;
+        for (int page = 0; page < 20; page++)
+        {
+            var prm = new Dictionary<string, object> { ["detail"] = "toolsAndAuthOnly" };
+            if (!string.IsNullOrEmpty(cursor)) prm["cursor"] = cursor;
+            var res = await RequestAsync("mcpServerStatus/list", prm, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+            if (!res.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+            {
+                Program.Log("codex planner: mcpServerStatus/list unexpected answer");
+                return false;
+            }
+            foreach (var srv in data.EnumerateArray())
+            {
+                string name = srv.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+                bool hasTools = srv.TryGetProperty("tools", out var tEl) && tEl.ValueKind == JsonValueKind.Object && tEl.EnumerateObject().Any();
+                if (!disabled.Contains(name) || hasTools)
+                {
+                    Program.Log($"codex planner: MCP server '{name}' still active or has tools (fail closed)");
+                    return false;
+                }
+            }
+            cursor = res.TryGetProperty("nextCursor", out var cEl) && cEl.ValueKind == JsonValueKind.String ? cEl.GetString() : null;
+            if (string.IsNullOrEmpty(cursor)) return true;
+        }
+        return false;
+    }
+
+    static string RunQuick(string exe, List<string> args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(exe)
+            {
+                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8
+            };
+            psi.Environment.Clear();
+            foreach (var kv in BuildChildEnv()) psi.Environment[kv.Key] = kv.Value;
+            foreach (string a in args) psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi);
+            if (p == null) return null;
+            string stdout = p.StandardOutput.ReadToEnd();
+            if (!p.WaitForExit(15_000)) { try { p.Kill(true); } catch { } return null; }
+            return p.ExitCode == 0 ? stdout : null;
+        }
+        catch { return null; }
+    }
+
+    static string GetWorkdir()
+    {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lightning", "codex-workdir");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    static async Task<JsonElement> RequestAsync(string method, object paramsObj, TimeSpan timeout, CancellationToken ct)
+    {
+        int id = Interlocked.Increment(ref nextId);
+        var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Pending[id] = tcs;
+        try
+        {
+            await SendRawAsync(new { method, id, @params = paramsObj }).ConfigureAwait(false);
+            using var tCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            tCts.CancelAfter(timeout);
+            using var reg = tCts.Token.Register(() => tcs.TrySetCanceled(tCts.Token));
+            var msg = await tcs.Task.ConfigureAwait(false);
+            if (msg.TryGetProperty("error", out var err))
+                throw new InvalidOperationException($"Codex {method} failed: {err.GetRawText()}");
+            return msg.TryGetProperty("result", out var res) ? res : default;
+        }
+        finally
+        {
+            Pending.TryRemove(id, out _);
+        }
+    }
+
+    static readonly SemaphoreSlim SendGate = new(1, 1);
+    static async Task SendRawAsync(object payload)
+    {
+        string line = JsonSerializer.Serialize(payload);
+        await SendGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (stdin == null) throw new IOException("Codex stdin closed");
+            await stdin.WriteLineAsync(line).ConfigureAwait(false);
+        }
+        finally { SendGate.Release(); }
+    }
+
+    static async Task RefuseServerRequestAsync(JsonElement id, string method)
+    {
+        try
+        {
+            if (method is "item/commandExecution/requestApproval" or "item/fileChange/requestApproval")
+                await SendRawAsync(new { id, result = new { decision = "cancel" } }).ConfigureAwait(false);
+            else if (method is "execCommandApproval" or "applyPatchApproval")
+                await SendRawAsync(new { id, result = new { decision = "abort" } }).ConfigureAwait(false);
+            else
+                await SendRawAsync(new { id, error = new { code = -32601, message = "not supported by Feather" } }).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
+    static async Task ReadLoop(StreamReader reader)
+    {
+        try
+        {
+            while (true)
+            {
+                string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                if (line == null) break;
+                if (line.Length == 0) continue;
+                JsonElement root;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    root = doc.RootElement.Clone();
+                }
+                catch { continue; }
+
+                if (root.TryGetProperty("method", out _))
+                {
+                    string tid = root.TryGetProperty("params", out var pEl) && pEl.ValueKind == JsonValueKind.Object &&
+                                 pEl.TryGetProperty("threadId", out var tEl) ? tEl.GetString() ?? "" : "";
+                    if (tid.Length > 0 && ThreadQueues.TryGetValue(tid, out var ch))
+                        ch.Writer.TryWrite(root);
+                    else if (root.TryGetProperty("id", out var reqId) && root.TryGetProperty("method", out var mEl))
+                        _ = RefuseServerRequestAsync(reqId, mEl.GetString() ?? "");
+                }
+                else if (root.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt32(out int id))
+                {
+                    if (Pending.TryRemove(id, out var tcs)) tcs.TrySetResult(root);
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            ready = false;
+            foreach (var kv in Pending) kv.Value.TrySetException(new IOException("Codex CLI stopped"));
+            Pending.Clear();
+            foreach (var kv in ThreadQueues) kv.Value.Writer.TryComplete();
+        }
+    }
+
+    static async Task DrainStderr(StreamReader reader)
+    {
+        try
+        {
+            while (true)
+            {
+                string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                if (line == null) break;
+                lock (StderrGate)
+                {
+                    StderrTail.Enqueue(line);
+                    while (StderrTail.Count > 12) StderrTail.Dequeue();
+                }
+            }
+        }
+        catch { }
+    }
+
+    static void ResetClient()
+    {
+        if (ClientGate.Wait(0))
+        {
+            try { KillLocked(); }
+            finally { ClientGate.Release(); }
+        }
+    }
+
+    static void KillLocked()
+    {
+        ready = false;
+        try { stdin?.Dispose(); } catch { }
+        stdin = null;
+        try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+        try { proc?.Dispose(); } catch { }
+        proc = null;
+        foreach (var kv in Pending) kv.Value.TrySetCanceled();
+        Pending.Clear();
+        foreach (var kv in ThreadQueues) kv.Value.Writer.TryComplete();
+        ThreadQueues.Clear();
+    }
+
+    internal static void Shutdown()
+    {
+        bool got = ClientGate.Wait(1500);
+        try { KillLocked(); }
+        finally { if (got) ClientGate.Release(); }
+    }
+}

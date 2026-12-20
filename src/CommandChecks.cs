@@ -331,6 +331,9 @@ static class CommandChecks
               cmdPlan.Steps[2].Action == "press" && cmdPlan.Steps[2].Key == "ctrl+l" &&
               cmdPlan.Steps[3].Action == "inspect", test, "ParseCommandLines failed");
         Check(UiaBridge.IsHighRisk("Delete file"), test, "HighRisk guard must block Delete");
+        Check(CodexClient.IsSafeMcpName("Roblox_Studio") && !CodexClient.IsSafeMcpName("bad.name=true"), test, "CodexClient MCP name guard failed");
+        var codexEnv = CodexClient.BuildChildEnv();
+        Check(!codexEnv.ContainsKey("OPENAI_API_KEY") && !codexEnv.ContainsKey("GROQ_API_KEY") && !codexEnv.ContainsKey("FEATHER_PLANNER_KEY"), test, "CodexClient child env leaked API keys");
         VerifySyntheticTileReader(test);
         Check(UiaBridge.MatchLabelScore("zink", "zinc") >= 60, test, "UIA 1-char homophone zinc/zink failed");
         Check(UiaBridge.MatchLabelScore("search", "address and search bar") == 0, test, "taskbar Search must not match browser address bar");

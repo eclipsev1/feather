@@ -622,6 +622,7 @@ internal sealed class Controller : IDisposable
         live.Dispose();
         brain.StopAll();
         DexterClient.Shutdown();
+        CodexClient.Shutdown();
         WhisperServer.Shutdown();
         voice.Dispose();
         FeatherCursor.Dispose();

@@ -228,6 +228,15 @@ public static class Model
         }
         if (allowExternal && (jsonFormat || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_LIVE") == "1"))
         {
+            if (CodexClient.IsEnabled)
+            {
+                var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(cdx.text))
+                {
+                    onDelta?.Invoke(cdx.text);
+                    return (cdx.text, 0, 0, cdx.ms);
+                }
+            }
             var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(ext.text))
             {
