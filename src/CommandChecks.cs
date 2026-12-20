@@ -350,6 +350,8 @@ static class CommandChecks
         Check(AgentLoop.IsStandaloneSteer("Open helium."), test, "Open helium should replace stale goal");
         Check(AgentLoop.IsStandaloneSteer("No, search for 2048 game."), test, "No, search should replace stale goal");
         Check(!AgentLoop.IsStandaloneSteer("use chrome instead"), test, "modifier hint should stay additive");
+        var salvaged = AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down");
+        Check(salvaged != null && salvaged.Steps.Count == 2 && salvaged.Steps[0].Key == "down", test, "truncated JSON step salvage failed");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
 

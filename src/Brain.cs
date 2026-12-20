@@ -293,6 +293,14 @@ public sealed class Brain
             QuitRequested?.Invoke();
             return;
         }
+        if (final && Regex.IsMatch(initial.TrimEnd('.', '!', '?'), @"^(?:bye|goodbye|bye\s+bye|bye\s+(?:feather|lightning)|go\s+to\s+sleep|pause|pause\s+listening)$"))
+        {
+            if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
+            StopAll();
+            if (Actions.ForegroundWindowOverride == null)
+                AnnotationBoard.I?.ShowResponse("Paused.");
+            return;
+        }
         if (IsStopText(initial.TrimEnd('.')))
         {
             bool possibleCorrectionPrefix = initial == "wait" || initial == "hold on";
