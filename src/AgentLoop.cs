@@ -679,13 +679,19 @@ internal static class AgentLoop
                     return fail;
                 }
 
-                // Frame-delta verification + stuck-streak tracking.
+                // Frame-delta verification with short adaptive settle poll so browser page loads aren't double-clicked.
                 bool screenChanged = true;
                 if (batchMutated && Actions.CaptureScreenOverride == null)
                 {
-                    await Task.Delay(fast ? 55 : 95, ct).ConfigureAwait(false);
-                    using Bitmap afterShot = Actions.CaptureScreen();
-                    double delta = FrameDelta(beforeThumb, DownsampleGray(afterShot));
+                    double delta = 0;
+                    int[] waits = fast ? [55, 130, 180] : [95, 160, 200];
+                    foreach (int waitMs in waits)
+                    {
+                        await Task.Delay(waitMs, ct).ConfigureAwait(false);
+                        using Bitmap afterShot = Actions.CaptureScreen();
+                        delta = FrameDelta(beforeThumb, DownsampleGray(afterShot));
+                        if (delta >= 0.004) break;
+                    }
                     screenChanged = delta >= 0.004;
                     if (screenChanged) unchangedStreak = 0; else unchangedStreak++;
                     AddHistory(recentHistory, screenChanged ? "(screen changed)" : "(no visible change — click input or press ctrl+l)");

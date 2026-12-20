@@ -13,7 +13,7 @@ internal static class WhisperServer
 {
     const int Port = 8178;
     const string BaseUrl = "http://127.0.0.1:8178";
-    const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, say, hello, undo, delete that, point, drag, hover, scroll, new tab, refresh, confirm, cancel, lightning mode.";
+    const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, say, hello, undo, delete that, point, drag, hover, scroll, search, play, start playing, full screen, new tab, refresh, back, forward, yes, no, confirm, cancel, stop, keep going, lightning mode.";
     static string Prompt => string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
         ? DefaultPrompt
         : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
@@ -100,7 +100,7 @@ internal static class WhisperServer
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 --no-timestamps --prompt \"{Prompt.Replace("\"", "")}\"",
+                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 5 -bo 5 -sns -mc 0 --no-timestamps --carry-initial-prompt --prompt \"{Prompt.Replace("\"", "")}\"",
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,

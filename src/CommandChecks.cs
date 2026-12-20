@@ -317,6 +317,10 @@ static class CommandChecks
         Check(SherpaAsr.IsLikelyHallucination("I'll see you next time.", 0.0017f, 0.0135f, 0.0007f), test, "missed 07:59:50 outro ghost");
         Check(SherpaAsr.HasNonAsciiLetter("Hei föður."), test, "missed non-ascii drift");
         Check(!SherpaAsr.HasNonAsciiLetter("I’ll open Brave — okay."), test, "flagged smart punctuation as non-ascii letter");
+        Check(SherpaAsr.FuseTranscripts("Hei föður.", "Hey feather.") == "Hey feather.", test, "non-ascii fusion failed");
+        Check(SherpaAsr.FuseTranscripts("Note 2048.", "No, twenty forty eight.") == "No, 2048.", test, "leading Note->No fusion failed");
+        Check(SherpaAsr.FuseTranscripts("Search 24-8.", "Surge twenty forty eight.") == "Search 2048.", test, "split-digit fusion failed");
+        Check(SherpaAsr.FuseTranscripts("Thank you.", "") == "", test, "uncorroborated cliche was not dropped");
         Check(!SherpaAsr.IsLikelyHallucination("Hello.", 0.0055f, 0.0320f, 0.0008f), test, "dropped real Hello");
         Check(!SherpaAsr.IsLikelyHallucination("Open notepad.", 0.0030f, 0.0180f, 0.0008f), test, "dropped real command");
         Check(!Overlay.IsPhysicalRawInput(0, IntPtr.Zero, 1, 0, 0), test, "synthetic mouse SendInput must not interrupt work");

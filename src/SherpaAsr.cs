@@ -729,7 +729,7 @@ public sealed class SherpaAsr : IDisposable
                 }
 
                 string finalText = segmentSamples != null && segmentSamples.Length >= MinSpeechSamples
-                    ? DecodeFinalOrPartial(segmentSamples, allowCloud: true)
+                    ? DecodeFinalOrPartial(segmentSamples, allowCloud: true, lastParakeet: partial)
                     : "";
 
                 long endNow = Stopwatch.GetTimestamp();
@@ -775,13 +775,13 @@ public sealed class SherpaAsr : IDisposable
         }
     }
 
-    string DecodeFinalOrPartial(float[] rawSamples, bool allowCloud)
+    string DecodeFinalOrPartial(float[] rawSamples, bool allowCloud, string lastParakeet = "")
     {
         if (rawSamples == null || rawSamples.Length < MinSpeechSamples) return "";
         float[] prepared = PrepareAudio(rawSamples);
         if (prepared == null) return "";
 
-        // Option A (primary): 100% local GPU whisper.cpp large-v3-turbo-q5_0 (unlimited, prompted, zero 429).
+        // Option A (primary): 100% local GPU whisper.cpp large-v3-turbo-q5_0 (unlimited, beam=5, prompted, zero 429).
         if (allowCloud && WhisperServer.IsAvailable)
         {
             long sw0 = Stopwatch.GetTimestamp();
@@ -795,25 +795,14 @@ public sealed class SherpaAsr : IDisposable
                     lastDecodeMs = ms;
                     if (ms > maxDecodeMs) maxDecodeMs = ms;
                 }
-                Program.Log($"Whisper Local ({ms:0} ms): {localWhisper}");
-                // Cross-check Whisper silence-clichés and non-English letter drift against local Parakeet.
+                string pText = lastParakeet ?? "";
                 bool cliche = IsShortCliche(localWhisper);
                 bool nonAscii = HasNonAsciiLetter(localWhisper);
-                if ((cliche || nonAscii) && offlineRecognizer != null)
-                {
-                    string check = DecodeOfflineParakeet(prepared);
-                    if (nonAscii && !string.IsNullOrWhiteSpace(check) && !HasNonAsciiLetter(check))
-                    {
-                        Program.Log($"asr replaced non-ascii whisper='{localWhisper}' with parakeet='{check}'");
-                        return check;
-                    }
-                    if (string.IsNullOrWhiteSpace(check))
-                    {
-                        Program.Log($"asr dropped uncorroborated whisper {(cliche ? "cliche" : "non-ascii")}='{localWhisper}' (parakeet empty)");
-                        return "";
-                    }
-                }
-                return localWhisper;
+                if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii) && offlineRecognizer != null)
+                    pText = DecodeOfflineParakeet(prepared);
+                string fused = FuseTranscripts(localWhisper, pText);
+                Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' -> '{fused}'");
+                return fused;
             }
         }
 
@@ -900,8 +889,9 @@ public sealed class SherpaAsr : IDisposable
         }
         if (peak < 1e-5F) return null;
         float rms = (float)Math.Sqrt(sumSq / working.Length);
+        float maxGain = rms >= 0.002F ? 20.0F : 8.0F;
         float gain = MathF.Min(0.75F / peak, 0.10F / MathF.Max(rms, 1e-5F));
-        gain = Math.Clamp(gain, 1.0F, 8.0F);
+        gain = Math.Clamp(gain, 1.0F, maxGain);
         var normalized = new float[working.Length];
         for (int i = 0; i < working.Length; i++)
             normalized[i] = Math.Clamp(working[i] * gain, -0.98F, 0.98F);
@@ -1131,7 +1121,7 @@ public sealed class SherpaAsr : IDisposable
         int len = Math.Max(0, utterance.Count - trim);
         var slice = new float[len];
         if (len > 0) utterance.CopyTo(0, slice, 0, len);
-        string finalText = voicedSamples >= MinSpeechSamples ? DecodeFinalOrPartial(slice, allowCloud: true) : "";
+        string finalText = voicedSamples >= MinSpeechSamples ? DecodeFinalOrPartial(slice, allowCloud: true, lastParakeet: partial) : "";
         if (finalText.Length > 0 && IsLikelyHallucination(finalText, uttAvgRms, uttMaxRms, noiseFloorRms))
         {
             Program.Log($"asr dropped hallucination rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
@@ -1214,6 +1204,55 @@ public sealed class SherpaAsr : IDisposable
         foreach (char c in text)
             if (c > 0x7F && char.IsLetter(c)) return true;
         return false;
+    }
+
+    internal static string FuseTranscripts(string whisperText, string parakeetText)
+    {
+        string w = (whisperText ?? "").Trim();
+        string p = (parakeetText ?? "").Trim();
+        if (w.Length == 0) return p;
+        bool cliche = IsShortCliche(w);
+        bool nonAscii = HasNonAsciiLetter(w);
+        if (nonAscii && p.Length > 0 && !HasNonAsciiLetter(p)) return p;
+        if ((cliche || nonAscii) && p.Length == 0) return "";
+        if (p.Length == 0) return w;
+
+        // Repair Whisper "Note/Know/Not <target>" when Parakeet clearly heard a "No, ..." correction.
+        if (System.Text.RegularExpressions.Regex.IsMatch(p, @"^(?:no|nope)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(w, @"^(?:note|know|not)\b(?=\s+\S)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            w = System.Text.RegularExpressions.Regex.Replace(w, @"^(?:note|know|not)\b", "No,", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+
+        // Repair Whisper hyphenated split digits (e.g. "24-8") using Parakeet's spoken two-pair number (e.g. "twenty forty eight" -> "2048").
+        if (System.Text.RegularExpressions.Regex.IsMatch(w, @"\b\d{1,2}-\d\b"))
+        {
+            string digits = TryExtractFourDigitSpoken(p);
+            if (digits != null)
+                w = System.Text.RegularExpressions.Regex.Replace(w, @"\b\d{1,2}-\d\b", digits);
+        }
+        return w;
+    }
+
+    static string TryExtractFourDigitSpoken(string text)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(
+            (text ?? "").ToLowerInvariant(),
+            @"\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s+(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(one|two|three|four|five|six|seven|eight|nine))?\b");
+        if (!m.Success) return null;
+        static int Tens(string s) => s switch
+        {
+            "twenty" => 20, "thirty" => 30, "forty" => 40, "fifty" => 50,
+            "sixty" => 60, "seventy" => 70, "eighty" => 80, "ninety" => 90, _ => -1
+        };
+        static int Ones(string s) => s switch
+        {
+            "one" => 1, "two" => 2, "three" => 3, "four" => 4, "five" => 5,
+            "six" => 6, "seven" => 7, "eight" => 8, "nine" => 9, _ => 0
+        };
+        int a = Tens(m.Groups[1].Value);
+        int b = Tens(m.Groups[2].Value) + Ones(m.Groups[3].Value);
+        return a >= 20 && b >= 20 ? $"{a:00}{b:00}" : null;
     }
 
     internal static bool IsShortCliche(string text)
