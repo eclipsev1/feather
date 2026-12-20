@@ -230,12 +230,9 @@ public static class Model
         {
             if (CodexClient.IsEnabled)
             {
-                var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct, jsonFormat, jsonFormat ? null : onDelta).ConfigureAwait(false);
+                var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct, jsonFormat, onDelta).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(cdx.text))
-                {
-                    if (jsonFormat) onDelta?.Invoke(cdx.text);
                     return (cdx.text, 0, 0, cdx.ms);
-                }
             }
             var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(ext.text))

@@ -782,7 +782,18 @@ public sealed class SherpaAsr : IDisposable
         float[] prepared = PrepareAudio(rawSamples);
         if (prepared == null) return "";
 
-        // Option A (primary): 100% local GPU whisper.cpp large-v3-turbo-q5_0 (unlimited, beam=5, prompted, zero 429).
+        // Option A0: zero-latency Parakeet-first fast path for exact, unambiguous local commands already decoded
+        // during speech (saves the entire 132-165 ms Whisper call). Whisper remains default for free-form speech.
+        if (allowCloud && !string.IsNullOrWhiteSpace(lastParakeet) && Rms(rawSamples) >= 0.008F &&
+            IsInstantExactCommand(lastParakeet, Actions.MatchesKnownAppName))
+        {
+            string fast = lastParakeet.Trim();
+            lastParakeetCorroborated = true;
+            Program.Log($"Parakeet fast (0 ms): '{fast}' rms={Rms(rawSamples):0.0000}");
+            return fast;
+        }
+
+        // Option A (primary): 100% local GPU whisper.cpp large-v3-turbo-q5_0 (unlimited, greedy -bs 1, prompted, zero 429).
         if (allowCloud && WhisperServer.IsAvailable)
         {
             long sw0 = Stopwatch.GetTimestamp();
@@ -1225,9 +1236,11 @@ public sealed class SherpaAsr : IDisposable
         if (outro && (p.Length == 0 || !System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:see you|subscribe|watching|next time)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
             return "";
         if ((cliche || nonAscii) && (p.Length == 0 || (cliche && IsBackchannelOrFiller(p)))) return "";
+        string wBare = StripPunctLower(w);
+        if ((wBare is "thank you" or "thanks" or "bye" or "goodbye" || IsRepeatedCliche(w)) && !TranscriptsAgree(w, p)) return "";
         if (cliche && !TranscriptsAgree(w, p) && p.Length <= 12) return "";
         if (HasRepeatedPhrase(w) && !HasRepeatedPhrase(p)) return IsBackchannelOrFiller(p) ? "" : p;
-        if (StripPunctLower(w) == "you" && StripPunctLower(p) != "you") return "";
+        if (wBare == "you" && StripPunctLower(p) != "you") return "";
         if (p.Length == 0) return w;
 
         // If Parakeet clearly heard an app name installed/open on this PC while Whisper misheard a command verb/object
@@ -1332,8 +1345,42 @@ public sealed class SherpaAsr : IDisposable
         return false;
     }
 
-    static string StripPunctLower(string text) =>
-        System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""'’]+", "").Trim();
+    internal static bool IsInstantExactCommand(string text, Func<string, bool> matchesKnownApp = null)
+    {
+        string t = StripPunctLower(text);
+        if (t.Length == 0 || t.Length > 36) return false;
+        if (t is "scroll up" or "scroll down" or "scroll to top" or "scroll to the top" or "scroll to bottom" or "scroll to the bottom" or
+            "new tab" or "open new tab" or "open a new tab" or "reopen tab" or "reopen the tab" or "next tab" or "previous tab" or "prev tab" or
+            "go back" or "go forward" or "refresh" or "reload" or "find" or "zoom in" or "zoom out" or "reset zoom" or
+            "full screen" or "fullscreen" or "undo" or "undo that" or "copy" or "paste" or "select all" or
+            "enter" or "press enter" or "escape" or "esc" or
+            "stop" or "stop it" or "stop now" or "stop playing" or "cancel" or "abort" or "pause" or "pause listening" or
+            "bye" or "bye feather" or "goodbye" or "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode")
+            return true;
+        if (matchesKnownApp != null)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(t, @"^(?:open|launch|focus|switch\s+to)\s+([a-z0-9][a-z0-9\s\-]{2,20})$");
+            if (m.Success && matchesKnownApp(m.Groups[1].Value.Trim())) return true;
+        }
+        return false;
+    }
+
+    static bool IsRepeatedCliche(string text)
+    {
+        string[] lines = (text ?? "").Split(['\r', '\n', '.', '!', '?'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length == 0) return false;
+        foreach (string line in lines)
+            if (!IsShortCliche(line) && !IsBackchannelOrFiller(line)) return false;
+        return true;
+    }
+
+    static string StripPunctLower(string text)
+    {
+        string s = (text ?? "").Trim().ToLowerInvariant();
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"['’]+", "");
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"[.!?,;:\""]+", " ");
+        return System.Text.RegularExpressions.Regex.Replace(s, @"\s+", " ").Trim();
+    }
 
     internal static bool IsOutroGhost(string text)
     {
@@ -1358,11 +1405,14 @@ public sealed class SherpaAsr : IDisposable
     internal static bool IsShortCliche(string text)
     {
         string bare = StripPunctLower(text);
-        return bare is "thank you" or "thanks" or "thank you so much" or "you" or "bye" or "goodbye" or "bye bye" or
+        if (bare.Length == 0) return false;
+        if (bare is "thank you" or "thanks" or "thank you so much" or "you" or "bye" or "goodbye" or "bye bye" or
             "subscribe" or "okay" or "ok" or "yeah" or "yes" or "no" or "huh" or "oh" or "ah" or "uh" or "um" or
             "hmm" or "wow" or "whoa" or "hello" or "hey" or "hi" or "music" or "silence" or "applause" or
             "ill see you next time" or "see you next time" or "see you in the next video" or "see you soon" or
-            "take care" or "have a good one" or "i dont know" or "im not sure";
+            "take care" or "have a good one" or "i dont know" or "im not sure")
+            return true;
+        return text != null && text.Contains('\n') && IsRepeatedCliche(text);
     }
 
     internal static bool IsLikelyHallucination(string text, float avgRms, float maxRms, float floorRms)

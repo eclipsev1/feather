@@ -376,7 +376,29 @@ internal static class AgentLoop
                 userSb.Append("Next JSON:");
 
                 bool allowExt = mode != RunMode.Continuous || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_CONTINUOUS") == "1";
-                var result = await Model.StreamChatAsync(SystemPrompt, userSb.ToString(), jpeg, null, ct, Model.PlannerModel, jsonFormat: true, allowExternal: allowExt).ConfigureAwait(false);
+                // Stream-execute the FIRST safe arrow key ("left"|"right"|"up"|"down") on delta before turn/completed
+                // finishes decoding the remaining JSON (~150-250 ms faster reaction in Continuous mode).
+                var streamBuf = new StringBuilder();
+                string earlyArrowKey = null;
+                Action<string> streamHook = null;
+                if (mode == RunMode.Continuous && Actions.ForegroundWindowOverride == null)
+                {
+                    streamHook = delta =>
+                    {
+                        if (earlyArrowKey != null || !PendingHints.IsEmpty || string.IsNullOrEmpty(delta)) return;
+                        streamBuf.Append(delta);
+                        string candidate = TryExtractFirstSafeArrow(streamBuf.ToString());
+                        if (candidate != null && !deadArrowKeys.Contains(candidate))
+                        {
+                            if (Actions.PressKey(candidate, ct))
+                            {
+                                earlyArrowKey = candidate;
+                                Program.Log($"agent early-stream press '{candidate}'");
+                            }
+                        }
+                    };
+                }
+                var result = await Model.StreamChatAsync(SystemPrompt, userSb.ToString(), jpeg, streamHook, ct, Model.PlannerModel, jsonFormat: true, allowExternal: allowExt).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 if (string.IsNullOrWhiteSpace(result.text))
                     return "Couldn't get a response from Ollama.";
@@ -405,13 +427,20 @@ internal static class AgentLoop
                 if (!PendingHints.IsEmpty)
                     continue;
 
-                bool batchMutated = false;
+                bool batchMutated = earlyArrowKey != null;
                 bool stopBatchForFreshFrame = false;
                 bool typedInBatch = false;
                 bool focusedAddressBar = false;
-                bool batchHadArrows = false;
+                bool batchHadArrows = earlyArrowKey != null;
                 bool batchHadOther = false;
                 lastArrowKeys.Clear();
+                if (earlyArrowKey != null)
+                {
+                    anyAction = true;
+                    executedCount++;
+                    lastArrowKeys.Add(earlyArrowKey);
+                    AddHistory(recentHistory, $"{executedCount}) pressed '{earlyArrowKey}' (stream)");
+                }
                 string effectiveGoal = steeringLog.Count > 0
                     ? (IsStandaloneSteer(steeringLog[^1]) ? steeringLog[^1] : goal + " " + string.Join(" ", steeringLog))
                     : goal;
@@ -425,8 +454,15 @@ internal static class AgentLoop
 
                 try
                 {
+                    bool skippedEarly = false;
                     foreach (var act in plan.Steps.Take(MaxBatchActions))
                     {
+                        if (!skippedEarly && earlyArrowKey != null && act.Action == "press" &&
+                            string.Equals(act.Key, earlyArrowKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            skippedEarly = true;
+                            continue;
+                        }
                         sct.ThrowIfCancellationRequested();
                         if (!PendingHints.IsEmpty) { pivotedMidBatch = true; break; }
                         executedCount++;
@@ -1305,6 +1341,13 @@ internal static class AgentLoop
         long diff = 0;
         for (int i = 0; i < a.Length; i++) diff += Math.Abs(a[i] - b[i]);
         return diff / (a.Length * 255.0);
+    }
+
+    internal static string TryExtractFirstSafeArrow(string partialJson)
+    {
+        if (string.IsNullOrEmpty(partialJson)) return null;
+        var m = Regex.Match(partialJson, @"\{\s*""action""\s*:\s*""press""\s*,\s*""key""\s*:\s*""(left|right|up|down)""\s*\}", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value.ToLowerInvariant() : null;
     }
 
     internal static TurnPlan ParsePlan(string raw)

@@ -330,6 +330,14 @@ static class CommandChecks
         Check(SherpaAsr.IsLikelyHallucination("I don't know.", 0.0035f, 0.015f, 0.0016f), test, "quiet 'I don't know.' leak (10:04:47)");
         Check(SherpaAsr.FuseTranscripts("Bye.", "105.") == "", test, "cliche 'Bye.' + unrelated '105.' leak (10:07:55)");
         Check(SherpaAsr.FuseTranscripts("Oh no! I'm confused! I'm confused! I'm confused!", "Oh, yeah.") == "", test, "Whisper repetition loop leak (10:07:42)");
+        Check(SherpaAsr.FuseTranscripts("Thank you.\n Thank you.", "Yeah.") == "", test, "newline repeated cliche leak (10:14:55)");
+        Check(SherpaAsr.FuseTranscripts("Thank you.", "Okay, I don't know.") == "", test, "Thank you + unrelated phrase leak (10:15:03)");
+        Check(SherpaAsr.IsInstantExactCommand("Open helium", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)), test, "Parakeet fast-path missed Open helium");
+        Check(SherpaAsr.IsInstantExactCommand("Scroll down"), test, "Parakeet fast-path missed Scroll down");
+        Check(!SherpaAsr.IsInstantExactCommand("Stop when you reach 1000"), test, "Parakeet fast-path must not grab conditional stop");
+        Check(!SherpaAsr.IsInstantExactCommand("Type hello world"), test, "Parakeet fast-path must not grab dictation");
+        Check(AgentLoop.TryExtractFirstSafeArrow("{\"steps\":[{\"action\":\"press\",\"key\":\"left\"}") == "left", test, "early-stream arrow extract failed");
+        Check(AgentLoop.TryExtractFirstSafeArrow("{\"steps\":[{\"action\":\"kill_app\",\"target\":\"chrome\"}") == null, test, "early-stream must ignore kill_app");
         Check(!Brain.ShouldSteerActiveAgent("Thank you.", false, false), test, "Thank you should never steer");
         Check(!Brain.ShouldSteerActiveAgent("you", false, false), test, "'you' should never steer");
         Check(!Brain.ShouldSteerActiveAgent("Wow.", false, false), test, "'Wow.' should never steer");
