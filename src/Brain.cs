@@ -296,8 +296,44 @@ public sealed class Brain
         if (IsStopText(initial.TrimEnd('.')))
         {
             bool possibleCorrectionPrefix = initial == "wait" || initial == "hold on";
-            if ((final || !possibleCorrectionPrefix) && (final || initial.Length <= 10 || initial.StartsWith("stop ", StringComparison.Ordinal))) StopAll();
+            if ((final || !possibleCorrectionPrefix) && (final || initial.Length <= 10 || initial.StartsWith("stop ", StringComparison.Ordinal)))
+            {
+                if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
+                StopAll();
+            }
             return;
+        }
+
+        // Voice approval / rejection while a high-risk click is paused under the orb.
+        if (final && AgentLoop.WaitingForApproval)
+        {
+            string bare = initial.TrimEnd('.', '!', '?').Trim();
+            if (bare is "confirm" or "yes confirm" or "approve" or "go ahead" or "yes go ahead" or "do it")
+            {
+                AgentLoop.TryAnswerApproval(true);
+                MarkLocalAction();
+                return;
+            }
+            if (bare is "no" or "deny" or "reject" or "dont" or "don't" or "abort")
+            {
+                AgentLoop.TryAnswerApproval(false);
+                MarkLocalAction();
+                return;
+            }
+        }
+
+        // Live mid-run voice steering: while AgentLoop is running, route corrections and follow-up instructions
+        // straight into the active run (pivots next frame without losing progress) instead of hard-canceling.
+        if (final && AgentLoop.IsRunning && !Regex.IsMatch(initial.TrimEnd('.'), @"^(?:clear|clear log)$"))
+        {
+            string trimmed = raw.Trim();
+            if (trimmed.Length >= 2)
+            {
+                MarkLocalAction();
+                AgentLoop.Steer(trimmed);
+                Overlay.I?.Log("steered: " + Clip(trimmed), 0, true);
+                return;
+            }
         }
 
         if (MemorySkill.TryHandle(initial, final, MemoryStore.I, out string memoryReply, out string memoryOverlay))
@@ -489,10 +525,18 @@ public sealed class Brain
                     FireSync("url:" + url, ct => DoOpenUrl(url, arg, ct), direct);
                     return;
                 }
-                // Non-hardcoded fallback: StartApps / taskbar UIA first, then visual AgentLoop for web apps, games, etc.
-                if (final && arg.Length >= 3 && !Regex.IsMatch(arg, @"^(?:it|that|this|the|a|an)$") &&
+                // Non-hardcoded fallback: StartApps / taskbar UIA first, then visual AgentLoop for web apps, videos, games, etc.
+                if (final && arg.Length >= 2 && !Regex.IsMatch(arg, @"^(?:it|that|this|the|a|an)$") &&
                     !Regex.IsMatch(t, @"\b(?:and|then)\b"))
                 {
+                    // Multi-word web/entity requests ("openai launch video") skip StartApps and go straight to visible AgentLoop + discover.
+                    if (arg.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 3 ||
+                        Regex.IsMatch(arg, @"\b(?:video|launch|latest|stream|email|inbox|post|page|channel)\b"))
+                    {
+                        string goal = RawFrom(n, start);
+                        Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
+                        return;
+                    }
                     Fire("open-dyn:" + arg, ct => DoOpenDynamicAppAsync(arg, ct), direct);
                     return;
                 }
@@ -748,8 +792,8 @@ public sealed class Brain
         return Regex.Replace(s, @"\s+", " ").Trim();
     }
 
-    // Built-in Windows system targets only. Third-party apps, websites, and games resolve dynamically
-    // via Windows StartApps, taskbar/desktop UIA, and the visual AgentLoop (no hardcoded site/app table).
+    // Built-in Windows system targets only. Third-party apps, websites, videos, and games resolve dynamically
+    // via StartApps, taskbar/desktop UIA, live discovery, and the steerable AgentLoop.
     static readonly (string[] aliases, string target, string label)[] Apps =
     {
         (new[] { "notepad", "note pad", "notes", "note app", "notes app", "text editor" }, "notepad.exe", "notepad"),

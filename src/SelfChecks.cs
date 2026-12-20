@@ -197,6 +197,9 @@ static class SelfChecks
             synth.Speak("Open notepad");
         }
         byte[] pcm = wav.ToArray();
+        Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "bench", "asr", "artifacts"));
+        string rawPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "bench", "asr", "artifacts", "tts_open_notepad.pcm"));
+        try { File.WriteAllBytes(rawPath, pcm); } catch { }
         Program.Log($"Sherpa synthetic input bytes={pcm.Length}");
         using var asr = new SherpaAsr();
         Check(asr.IsAvailable, name, "sherpa model unavailable: " + asr.LoadError);

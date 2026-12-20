@@ -13,7 +13,7 @@ internal static class WhisperServer
 {
     const int Port = 8178;
     const string BaseUrl = "http://127.0.0.1:8178";
-    const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, say, hello, undo, delete that, point, drag, hover, scroll, new tab, refresh, lightning mode.";
+    const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, say, hello, undo, delete that, point, drag, hover, scroll, new tab, refresh, confirm, cancel, lightning mode.";
     static string Prompt => string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
         ? DefaultPrompt
         : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();

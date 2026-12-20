@@ -10,7 +10,15 @@ static class Program
         {
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lightning");
             Directory.CreateDirectory(dir);
-            File.AppendAllText(Path.Combine(dir, "lightning.log"), $"{DateTime.Now:HH:mm:ss.fff} {msg}{Environment.NewLine}");
+            string logPath = Path.Combine(dir, "lightning.log");
+            try
+            {
+                var fi = new FileInfo(logPath);
+                if (fi.Exists && fi.Length > 5 * 1024 * 1024)
+                    File.Move(logPath, logPath + ".1", true);
+            }
+            catch { }
+            File.AppendAllText(logPath, $"{DateTime.Now:HH:mm:ss.fff} {msg}{Environment.NewLine}");
         }
         catch { }
     }

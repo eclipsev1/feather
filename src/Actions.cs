@@ -403,7 +403,7 @@ public static class Actions
         string want = CleanName(matchedName);
         if (want.Length == 0) return false;
 
-        // 1. Dynamic Windows StartApps catalog (covers installed Win32, Electron, Squirrel, and Store apps).
+        // 1. Dynamic Windows StartApps catalog (covers all 300+ Win32, Electron, Squirrel, and Store apps like Helium & Discord).
         var apps = EnsureStartAppsLoaded();
         (string Name, string AppId)? best = null;
         int bestScore = 0;

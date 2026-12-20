@@ -22,13 +22,9 @@ A fast, local-first, non-hardcoded open-source desktop agent for Windows — an 
 ## Honest status and limits
 
 - Windows 10/11 x64 (build 19041+) only. Models and Python venvs are downloaded separately and are not bundled.
-- Active roadmap (next milestones):
-  - Quiet-room ASR absolute RMS floor + Parakeet cliché cross-check
-  - Persistent Goal & Continuous modes with rolling scratchpad and stuck-strategy pivot (moving past 8-step / 45 s bursts)
-  - Live mid-run voice steering (`"no, use chrome"` / `"actually search ..."` mid-task without hard-canceling)
-  - Interactive Approve / Cancel card (`30 s` timeout, stale-HWND auto-cancel)
-  - Generic read-only DOM/ARIA context for browser tabs via Playwright
-  - Pluggable optional `IPlanner` seam and learned generic procedure replay
+- **Active loop & steering:** Command (≤8 turns, 45 s), Goal (≤40 turns, 5 min idle-reset, verified finish), and Continuous (no cap until `"stop"` / double-`Esc` / mouse takeover) modes, rolling `note` scratchpad, stuck-strategy pivot, and live mid-run voice steering (`Steer(...)`).
+- **Live web/entity discovery:** read-only `src/Knowledge.cs` (`discover` action via DuckDuckGo HTML, zero API keys/cookies, stops cleanly on anti-bot gates) + local `aliases.json` helper.
+- **Voice approvals:** `30 s` timeout, stale-HWND auto-cancel Approve/Cancel pause for high-risk clicks.
 - `src/BrowserSkills.cs` remains as a reusable Playwright module; hardcoded `2048`/`instagram`/`tweet` voice shortcuts were removed from `Brain.cs`.
 
 ## Requirements
@@ -67,7 +63,7 @@ dotnet build Lightning.csproj -c Release
 
 - `src/SoundFeed.cs`, `src/SherpaAsr.cs`, `src/WhisperServer.cs`, `src/Voice.cs` — audio capture, local GPU ASR, endpointing, TTS disabled
 - `src/Brain.cs` — non-hardcoded routing, reflexes, corrections, memory/canvas integration
-- `src/AgentLoop.cs`, `src/UiaBridge.cs`, `src/AccessibleTarget.cs`, `src/DexterClient.cs` — visual/UIA/Dexter computer-use loop
+- `src/AgentLoop.cs`, `src/Knowledge.cs`, `src/UiaBridge.cs`, `src/AccessibleTarget.cs`, `src/DexterClient.cs` — steerable visual/UIA/Dexter loop and live discovery
 - `scripts/dexter/dexter_host.py` — persistent headless Dexter-1 ONNX GPU worker
 - `src/AnnotationBoard.cs`, `src/CanvasSkill.cs`, `src/Overlay.cs`, `src/FeatherWidget.cs` — orb, response card, annotations
 - `src/Memory.cs`, `src/MemorySkill.cs` — persistent human-like memory

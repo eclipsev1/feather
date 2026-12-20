@@ -19,8 +19,9 @@ public static class Model
     public static bool Online;
     public static string Status = "model: checking…";
 
-    // Internal deterministic-test seam. Null in normal operation.
+    // Internal deterministic-test seams. Null in normal operation.
     internal static Func<string, Bitmap, CancellationToken, Task<(int x, int y)?>> GroundOverride;
+    internal static Func<string, string, byte[], CancellationToken, Task<(string text, double ms)>> ChatOverride;
 
     public static async Task ProbeAsync(CancellationToken ct = default)
     {
@@ -187,6 +188,12 @@ public static class Model
         string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct, string modelOverride = null, bool jsonFormat = false)
     {
         ct.ThrowIfCancellationRequested();
+        var chatHook = ChatOverride;
+        if (chatHook != null)
+        {
+            var r = await chatHook(system, user, jpeg, ct).ConfigureAwait(false);
+            return (r.text, 0, 0, r.ms);
+        }
         if (!Online) await ProbeAsync(ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         string primary = modelOverride ?? (jpeg != null ? VisionModel : (TextModel != "" ? TextModel : VisionModel));

@@ -14,6 +14,9 @@ static class CommandChecks
             SpeedParsingWithCommandsAndPayload();
             CorrectionSupersedesOnce();
             ClickOnAppStripsPreposition();
+            HallucinationGateChecks();
+            AutonomousLoopAndSteeringChecks();
+            KnowledgeDiscoveryChecks();
         }
         finally
         {
@@ -25,6 +28,7 @@ static class CommandChecks
     {
         Actions.ResetTestOverrides();
         Model.GroundOverride = null;
+        Model.ChatOverride = null;
     }
 
     static void UnverifiedVisionGroundingNeverClicks()
@@ -279,6 +283,82 @@ static class CommandChecks
         using var voice = new Voice();
         voice.AutoSpeak = true;
         Check(!voice.AutoSpeak && !voice.Speaking, test, "Voice TTS was not permanently disabled");
+    }
+
+    static void HallucinationGateChecks()
+    {
+        const string test = nameof(HallucinationGateChecks);
+        Check(SherpaAsr.IsLikelyHallucination("Thank you.", 0.0039f, 0.0167f, 0.0008f), test, "missed 07:10:02 Thank you ghost");
+        Check(SherpaAsr.IsLikelyHallucination("Thank you.", 0.0030f, 0.0212f, 0.0009f), test, "missed 07:14:27 Thank you ghost");
+        Check(SherpaAsr.IsLikelyHallucination("Ah.", 0.0019f, 0.0138f, 0.0007f), test, "missed 07:14:29 Ah ghost");
+        Check(SherpaAsr.IsLikelyHallucination("Hello.", 0.0015f, 0.0170f, 0.0008f), test, "missed 07:14:31 Hello ghost");
+        Check(SherpaAsr.IsLikelyHallucination("Bye.", 0.0029f, 0.0223f, 0.0008f), test, "missed 02:28:29 Bye ghost");
+        Check(!SherpaAsr.IsLikelyHallucination("Hello.", 0.0055f, 0.0320f, 0.0008f), test, "dropped real Hello");
+        Check(!SherpaAsr.IsLikelyHallucination("Open notepad.", 0.0030f, 0.0180f, 0.0008f), test, "dropped real command");
+    }
+
+    static void AutonomousLoopAndSteeringChecks()
+    {
+        ResetHooks();
+        const string test = nameof(AutonomousLoopAndSteeringChecks);
+        Actions.ForegroundWindowOverride = () => (IntPtr)42;
+        Actions.CaptureScreenOverride = () => new Bitmap(64, 36);
+
+        Check(AgentLoop.InferMode("click Send") == AgentLoop.RunMode.Command, test, "click Send should be Command");
+        Check(AgentLoop.InferMode("write an email to Sam") == AgentLoop.RunMode.Goal, test, "write email should be Goal");
+        Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
+        Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
+
+        // 1. Goal mode must not exit on unverified step-1 done summary, and mid-run Steer must pivot without canceling.
+        int turns = 0;
+        bool sawSteerInPrompt = false;
+        Model.ChatOverride = (_, user, _, _) =>
+        {
+            turns++;
+            if (user.Contains("use chrome instead", StringComparison.OrdinalIgnoreCase))
+                sawSteerInPrompt = true;
+            if (turns == 1)
+            {
+                _ = Task.Run(async () => { await Task.Delay(40); AgentLoop.Steer("use chrome instead"); });
+                return Task.FromResult(("{\"steps\":[{\"action\":\"wait\",\"ms\":1200}],\"done\":\"Opened step 1.\",\"note\":\"drafting\"}", 10.0));
+            }
+            if (turns == 2)
+                return Task.FromResult(("{\"steps\":[{\"action\":\"wait\",\"ms\":100}],\"done\":\"Opened step 1.\",\"note\":\"pivoted\"}", 10.0));
+            return Task.FromResult(("{\"action\":\"done\",\"summary\":\"Finished after pivot.\",\"verified\":true}", 10.0));
+        };
+        string goalOut = AgentLoop.RunAsync("write an email draft", true, CancellationToken.None).GetAwaiter().GetResult();
+        Check(turns >= 3, test, "Goal mode exited prematurely at turn " + turns);
+        Check(sawSteerInPrompt, test, "Mid-run steering hint did not reach next turn prompt");
+        Check(goalOut.Contains("Finished after pivot", StringComparison.Ordinal), test, "unexpected Goal outcome: " + goalOut);
+
+        // 2. Continuous mode runs past the old 8-turn cap until explicitly canceled.
+        int cTurns = 0;
+        using var cts = new CancellationTokenSource();
+        Model.ChatOverride = (_, _, _, _) =>
+        {
+            cTurns++;
+            if (cTurns >= 10) cts.Cancel();
+            return Task.FromResult(("{\"steps\":[{\"action\":\"wait\",\"ms\":100}],\"done\":\"step done\"}", 5.0));
+        };
+        bool canceled = false;
+        try { AgentLoop.RunAsync("play puzzle until I stop", true, cts.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { canceled = true; }
+        Check(canceled && cTurns >= 10, test, $"Continuous mode stopped early: turns={cTurns} canceled={canceled}");
+        ResetHooks();
+    }
+
+    static void KnowledgeDiscoveryChecks()
+    {
+        const string test = nameof(KnowledgeDiscoveryChecks);
+        string html =
+            "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fblog.example.com%2Freview\">Random blog review</a>" +
+            "<a class=\"result__snippet\">My thoughts on the launch.</a>" +
+            "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Dabc123\">OpenAI Official Launch Video</a>" +
+            "<a class=\"result__snippet\">Introducing the new release from OpenAI.</a>";
+        var parsed = Knowledge.ParseDuckDuckGoHtml(html, 5);
+        Check(parsed.Count == 2, test, "expected 2 parsed hits, got " + parsed.Count);
+        var ranked = Knowledge.RankResults("open openai launch video", parsed);
+        Check(ranked[0].Url == "https://www.youtube.com/watch?v=abc123", test, "ranking failed: top=" + ranked[0].Url);
     }
 
     static void WaitIdle(Brain brain, string test)

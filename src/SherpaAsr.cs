@@ -30,7 +30,7 @@ public sealed class SherpaAsr : IDisposable
 
     const string GroqUrl = "https://api.groq.com/openai/v1/audio/transcriptions";
     const string GroqModel = "whisper-large-v3-turbo";
-    const string DefaultGroqPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, point, drag, hover, scroll, new tab, refresh, lightning mode.";
+    const string DefaultGroqPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, point, drag, hover, scroll, new tab, refresh, confirm, cancel, lightning mode.";
     static string GroqPrompt => string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
         ? DefaultGroqPrompt
         : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
@@ -45,7 +45,8 @@ public sealed class SherpaAsr : IDisposable
     const int SileroWindowSamples = 512;         // 32 ms at 16 kHz (required by Silero VAD)
     const int PreRollCapacity = 7200;            // 450 ms fallback energy-VAD pre-roll
     const int MinSpeechSamples = 2240;           // 140 ms voiced minimum
-    const int EndpointSilenceSamples = 11520;    // 720 ms silence endpoint: snappy without cutting natural pauses
+    const int ShortCommandSilenceSamples = 8960; // 560 ms silence endpoint for crisp short commands
+    const int EndpointSilenceSamples = 11520;    // 720 ms silence endpoint for quiet/longer speech
     const int PartialIntervalSamples = 7200;     // ~450 ms progressive partial cadence while speaking
     const int MinPartialSpeechSamples = 5120;    // 320 ms before first partial
     const int MaxUtteranceSamples = 10 * SampleRate;
@@ -795,6 +796,16 @@ public sealed class SherpaAsr : IDisposable
                     if (ms > maxDecodeMs) maxDecodeMs = ms;
                 }
                 Program.Log($"Whisper Local ({ms:0} ms): {localWhisper}");
+                // Cross-check short Whisper silence-clichés against local Parakeet so ghost words never wake Feather.
+                if (IsShortCliche(localWhisper) && offlineRecognizer != null)
+                {
+                    string check = DecodeOfflineParakeet(prepared);
+                    if (string.IsNullOrWhiteSpace(check))
+                    {
+                        Program.Log($"asr dropped uncorroborated whisper cliche='{localWhisper}' (parakeet empty)");
+                        return "";
+                    }
+                }
                 return localWhisper;
             }
         }
@@ -823,6 +834,12 @@ public sealed class SherpaAsr : IDisposable
         }
 
         // Option A: 100% local Parakeet TDT v2/v3 with tail padding.
+        return DecodeOfflineParakeet(prepared);
+    }
+
+    string DecodeOfflineParakeet(float[] prepared)
+    {
+        if (offlineRecognizer == null) return "";
         var padded = new float[prepared.Length + TailPadSamples];
         Array.Copy(prepared, padded, prepared.Length);
 
@@ -1050,7 +1067,10 @@ public sealed class SherpaAsr : IDisposable
         // Steady fan/room hum stuck above exit: raise noise floor immediately and discard instead of looping 10s.
         bool steadyNoiseLoop = utterance.Count >= SampleRate * 2 && crest < 2.1F && uttAvgRms < 0.015F;
         bool hitMax = utterance.Count >= MaxUtteranceSamples;
-        bool hitEndpoint = silenceSamples >= EndpointSilenceSamples;
+        int neededSilence = uttMaxRms >= 0.025F && voicedSamples >= 4800 && utterance.Count <= SampleRate * 3
+            ? ShortCommandSilenceSamples
+            : EndpointSilenceSamples;
+        bool hitEndpoint = silenceSamples >= neededSilence;
 
         if (!hitEndpoint && !hitMax && !steadyNoiseLoop)
         {
@@ -1181,15 +1201,25 @@ public sealed class SherpaAsr : IDisposable
         return t;
     }
 
-    static bool IsLikelyHallucination(string text, float avgRms, float maxRms, float floorRms)
+    internal static bool IsShortCliche(string text)
     {
-        string bare = System.Text.RegularExpressions.Regex.Replace(text.Trim().ToLowerInvariant(), @"[.!?,;:\""']+", "").Trim();
+        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""']+", "").Trim();
+        return bare is "thank you" or "thanks" or "you" or "bye" or "goodbye" or "subscribe" or "okay" or "ok" or
+            "yeah" or "yes" or "no" or "huh" or "oh" or "ah" or "uh" or "um" or "hmm" or
+            "hello" or "hey" or "hi" or "music" or "silence" or "applause";
+    }
+
+    internal static bool IsLikelyHallucination(string text, float avgRms, float maxRms, float floorRms)
+    {
+        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""']+", "").Trim();
         if (bare.Length == 0) return true;
         if (bare.Contains("subtitles by") || bare.Contains("amara.org") || bare.Contains("thanks for watching") || bare.Contains("thank you for watching") || bare.Contains("please subscribe"))
             return true;
-        bool faint = avgRms < floorRms * 2.1F || (avgRms < floorRms * 2.5F && maxRms < 0.018F);
-        if (!faint) return false;
-        return bare is "thank you" or "thanks" or "you" or "bye" or "goodbye" or "subscribe" or "okay" or "ok" or "yeah" or "yes" or "no" or "huh" or "oh" or "music" or "silence" or "applause";
+        if (!IsShortCliche(bare)) return false;
+        // Absolute + relative gate: quiet rooms drive floorRms down to 0.0005-0.0012 where ratio alone leaks ghosts.
+        bool quiet = avgRms < 0.0042F || maxRms < 0.022F;
+        bool faint = avgRms < floorRms * 2.1F || (avgRms < floorRms * 2.5F && maxRms < 0.022F);
+        return quiet || faint;
     }
 
     void ResetOfflineUtteranceState()
