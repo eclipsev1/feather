@@ -216,6 +216,21 @@ public static class Model
         catch { }
     }
 
+    internal static bool HasExternalCli => ClaudeClient.IsEnabled || AgyClient.IsEnabled || CodexClient.IsEnabled;
+
+    internal static string[] ExternalBackendOrder()
+    {
+        string pref = (Environment.GetEnvironmentVariable("FEATHER_BACKEND") ?? "").Trim().ToLowerInvariant();
+        return pref switch
+        {
+            "claude" => ["claude", "agy", "codex"],
+            "agy" => ["agy", "claude", "codex"],
+            "codex" => ["codex", "claude", "agy"],
+            "ollama" => [],
+            _ => ["claude", "agy", "codex"],
+        };
+    }
+
     internal static async Task<(string text, long prefill, long decode, double ms)> StreamChatAsync(
         string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct, string modelOverride = null, bool jsonFormat = false, bool allowExternal = true)
     {
@@ -228,11 +243,23 @@ public static class Model
         }
         if (allowExternal && (jsonFormat || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_LIVE") == "1"))
         {
-            if (CodexClient.IsEnabled)
+            foreach (string backend in ExternalBackendOrder())
             {
-                var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct, jsonFormat, onDelta).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(cdx.text))
-                    return (cdx.text, 0, 0, cdx.ms);
+                if (backend == "claude" && ClaudeClient.IsEnabled)
+                {
+                    var cl = await ClaudeClient.TryChatAsync(system, user, jpeg, ct, jsonFormat, onDelta).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(cl.text)) return (cl.text, 0, 0, cl.ms);
+                }
+                else if (backend == "agy" && AgyClient.IsEnabled)
+                {
+                    var ag = await AgyClient.TryChatAsync(system, user, jpeg, ct, jsonFormat, onDelta).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(ag.text)) return (ag.text, 0, 0, ag.ms);
+                }
+                else if (backend == "codex" && CodexClient.IsEnabled)
+                {
+                    var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct, jsonFormat, onDelta).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(cdx.text)) return (cdx.text, 0, 0, cdx.ms);
+                }
             }
             var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(ext.text))

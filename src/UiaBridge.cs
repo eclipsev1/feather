@@ -56,7 +56,7 @@ internal static class UiaBridge
     internal static async Task<List<ElementInfo>> ListAsync(IntPtr foreground, int max = 36, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => ListCore(foreground, max), 150, ct), ct).ConfigureAwait(false)
+        return await Task.Run(() => OnMta(() => ListCore(foreground, max), 260, ct), ct).ConfigureAwait(false)
             ?? new List<ElementInfo>();
     }
 
@@ -98,10 +98,12 @@ internal static class UiaBridge
             try { all = root.FindAll(TreeScope.Descendants, filter); }
             catch { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
         }
-        int count = Math.Min(all.Count, 240);
+        int count = Math.Min(all.Count, 300);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var vs = Actions.VirtualScreen;
-        for (int i = 0; i < count && list.Count < max; i++)
+        var primary = new List<ElementInfo>(max);
+        var secondary = new List<ElementInfo>(max);
+        for (int i = 0; i < count && (primary.Count < max || secondary.Count < max); i++)
         {
             AutomationElement e;
             try { e = all[i]; } catch { continue; }
@@ -123,17 +125,27 @@ internal static class UiaBridge
                 if (!seen.Add($"{typeName}|{name}|{cx / 12}|{cy / 12}")) continue;
                 int[] rid = null;
                 try { rid = e.GetRuntimeId(); } catch { }
-                list.Add(new ElementInfo
+                var info = new ElementInfo
                 {
                     Name = name,
                     Type = typeName,
                     X = rx, Y = ry, W = rw, H = rh,
                     Enabled = true,
                     RuntimeId = rid
-                });
+                };
+                // Prioritize actionable chrome (inputs, buttons, tabs, links) ahead of long ListItem/MenuItem lists.
+                if (type == ControlType.Edit || type == ControlType.ComboBox || type == ControlType.Button ||
+                    type == ControlType.TabItem || type == ControlType.Hyperlink || type == ControlType.CheckBox ||
+                    type == ControlType.RadioButton)
+                {
+                    if (primary.Count < max) primary.Add(info);
+                }
+                else if (secondary.Count < max) secondary.Add(info);
             }
             catch { }
         }
+        list.AddRange(primary);
+        for (int i = 0; i < secondary.Count && list.Count < max; i++) list.Add(secondary[i]);
         return list;
     }
 
@@ -219,8 +231,35 @@ internal static class UiaBridge
         if (GetForegroundWindow() != foreground) return false;
         AutomationElement root = AutomationElement.FromHandle(foreground);
         if (root == null) return false;
-        AutomationElementCollection all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-        int count = Math.Min(all.Count, 600);
+        var typeCond = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox));
+        var filter = new AndCondition(
+            typeCond,
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new PropertyCondition(AutomationElement.IsEnabledProperty, true));
+        var cacheReq = new CacheRequest { TreeScope = TreeScope.Element, AutomationElementMode = AutomationElementMode.Full };
+        cacheReq.Add(AutomationElement.ControlTypeProperty);
+        cacheReq.Add(AutomationElement.IsOffscreenProperty);
+        cacheReq.Add(AutomationElement.IsEnabledProperty);
+        cacheReq.Add(AutomationElement.IsPasswordProperty);
+        cacheReq.Add(AutomationElement.NameProperty);
+        cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+        AutomationElementCollection all;
+        using (cacheReq.Activate())
+        {
+            try { all = root.FindAll(TreeScope.Descendants, filter); }
+            catch { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+        }
+        int count = Math.Min(all.Count, 400);
         AutomationElement best = null;
         string normalized = Normalize(target);
         int bestScore = 0;
@@ -230,16 +269,14 @@ internal static class UiaBridge
             try { e = all[i]; } catch { continue; }
             try
             {
-                if (e.Current.IsOffscreen || !e.Current.IsEnabled || e.Current.IsPassword) continue;
-                string label = Normalize(e.Current.Name ?? "");
+                var cur = e.Cached;
+                if (cur.IsOffscreen || !cur.IsEnabled || cur.IsPassword) continue;
+                string label = Normalize(cur.Name ?? "");
                 if (label.Length == 0) continue;
                 int score = MatchLabelScore(label, normalized);
                 if (score == 0) continue;
-                var type = e.Current.ControlType;
-                if (type != ControlType.Button && type != ControlType.Hyperlink && type != ControlType.MenuItem &&
-                    type != ControlType.ListItem && type != ControlType.TreeItem && type != ControlType.TabItem && type != ControlType.CheckBox &&
-                    type != ControlType.RadioButton && type != ControlType.Edit && type != ControlType.ComboBox) continue;
-                System.Windows.Rect r = e.Current.BoundingRectangle;
+                var type = cur.ControlType;
+                System.Windows.Rect r = cur.BoundingRectangle;
                 if (double.IsNaN(r.Width) || r.Width < 2 || r.Height < 2) continue;
                 if (type == ControlType.Button) score += 10;
                 if (score > bestScore) { bestScore = score; best = e; }
@@ -282,8 +319,29 @@ internal static class UiaBridge
         if (GetForegroundWindow() != foreground) return false;
         AutomationElement root = AutomationElement.FromHandle(foreground);
         if (root == null) return false;
-        AutomationElementCollection all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-        int count = Math.Min(all.Count, 600);
+        var inputCond = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+        var filter = new AndCondition(
+            inputCond,
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new PropertyCondition(AutomationElement.IsEnabledProperty, true));
+        var cacheReq = new CacheRequest { TreeScope = TreeScope.Element, AutomationElementMode = AutomationElementMode.Full };
+        cacheReq.Add(AutomationElement.ControlTypeProperty);
+        cacheReq.Add(AutomationElement.IsOffscreenProperty);
+        cacheReq.Add(AutomationElement.IsEnabledProperty);
+        cacheReq.Add(AutomationElement.IsPasswordProperty);
+        cacheReq.Add(AutomationElement.NameProperty);
+        cacheReq.Add(AutomationElement.AutomationIdProperty);
+        cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+        AutomationElementCollection all;
+        using (cacheReq.Activate())
+        {
+            try { all = root.FindAll(TreeScope.Descendants, filter); }
+            catch { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+        }
+        int count = Math.Min(all.Count, 300);
         string normalized = Normalize(target);
         for (int i = 0; i < count; i++)
         {
@@ -291,14 +349,13 @@ internal static class UiaBridge
             try { e = all[i]; } catch { continue; }
             try
             {
-                if (e.Current.IsOffscreen || !e.Current.IsEnabled || e.Current.IsPassword) continue;
-                var type = e.Current.ControlType;
-                if (type != ControlType.Edit && type != ControlType.ComboBox && type != ControlType.Document) continue;
-                string label = Normalize((e.Current.Name ?? "") + " " + (e.Current.AutomationId ?? ""));
+                var cur = e.Cached;
+                if (cur.IsOffscreen || !cur.IsEnabled || cur.IsPassword) continue;
+                string label = Normalize((cur.Name ?? "") + " " + (cur.AutomationId ?? ""));
                 bool match = label == normalized || label.Contains(normalized) || normalized.Contains(label) || normalized == "text field" || normalized == "text";
                 if (!match) continue;
                 try { e.SetFocus(); } catch { }
-                System.Windows.Rect r = e.Current.BoundingRectangle;
+                System.Windows.Rect r = cur.BoundingRectangle;
                 if (!double.IsNaN(r.Width) && r.Width > 2 && r.Height > 2)
                 {
                     if (GetForegroundWindow() != foreground) return false;

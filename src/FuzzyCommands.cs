@@ -65,6 +65,11 @@ internal static class FuzzyCommands
         {
             s = $"{trailingVerb.Groups[2].Value} {trailingVerb.Groups[1].Value.Trim()}";
         }
+        // Normalize "lighting mode" / "in light mode" ASR slips into "lightning mode" when clearly used as speed mode.
+        s = Regex.Replace(s, @"\blighting\s+mode\b", "lightning mode", Rx);
+        s = Regex.Replace(s, @"\b(play\s+(?:the\s+)?(?:game|it)\s+in|turn\s+on|use)\s+light\s+mode\b", "$1 lightning mode", Rx);
+        // 2b. Collapse mid-request restart ("can you look can you search up X" -> "can you search up X").
+        s = Regex.Replace(s, @"\b((?:can|could|would)\s+you)\s+(?:look|check|go|uh+|um+)?\s*\1\s+", "$1 ", Rx);
         // 3. Remove mid-utterance hesitation sounds ("uh", "um", "erm", "uhh", "umm").
         s = Regex.Replace(s, @"(?<=\s|^)(?:uh+|um+|erm+|hmm+)(?=\s|$|[,.])", " ", Rx);
         // 4. Collapse consecutive immediate stuttered word duplicates ("open open" -> "open", "the the" -> "the").

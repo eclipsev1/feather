@@ -31,10 +31,11 @@ public sealed class Brain
     };
 
     const string SpeedOnPattern =
-        @"as\s+fast\s+as\s+you\s+can" +
+        @"as\s+fast\s+as\s+you\s+(?:possibly\s+)?can" +
         @"|as\s+fast\s+as\s+possible" +
-        @"|fast\s+as\s+you\s+can" +
+        @"|fast\s+as\s+you\s+(?:possibly\s+)?can" +
         @"|fast\s+as\s+possible" +
+        @"|go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?" +
         @"|max\s+speed|maximum\s+speed|lightning\s+mode|full\s+speed|go\s+nuts|turbo\s+mode|hurry\s+up|do\s+it\s+fast";
 
     static readonly Regex SpeedPrefixRx = new(@"^(?:" + SpeedOnPattern + @")(?:\s+|$)", RegexOptions.Compiled);
@@ -42,7 +43,7 @@ public sealed class Brain
     static readonly Regex RawSpeedSuffixRx = new(@"(?:^|\s+)(?:" + SpeedOnPattern + @")\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex SpeedOffRx = new(@"\b(normal (?:speed|mode)|slow down|slow mode|regular (?:speed|mode)|standard (?:speed|mode)|calm down|stop lightning|lightning(?: mode)? off)\b", RegexOptions.Compiled);
     static readonly Regex PureSpeedOffRx = new(@"^(?:(?:turn|switch|flip|put)\s+off\s+(?:the\s+)?lightning(?:\s+mode)?|(?:turn|switch|flip)\s+(?:the\s+)?lightning(?:\s+mode)?\s+off|(?:disable|exit|deactivate|leave|stop)\s+(?:the\s+)?lightning(?:\s+mode)?|lightning(?:\s+mode)?\s+off|normal\s+(?:speed|mode)|regular\s+(?:speed|mode)|standard\s+(?:speed|mode)|slow\s+down|slow\s+mode)$", RegexOptions.Compiled);
-    static readonly Regex PureSpeedOnRx = new(@"^(?:(?:turn|switch|flip|put|make)\s+on\s+(?:the\s+)?lightning(?:\s+mode)?|(?:turn|switch|flip|make)\s+(?:it\s+)?(?:the\s+)?lightning(?:\s+mode)?(?:\s+on)?|(?:put\s+it\s+in|go\s+(?:into|to)?|enter|enable|activate|start|use)\s+(?:the\s+)?lightning(?:\s+mode)?|lightning(?:\s+mode)?(?:\s+on)?|go\s+fast(?:er|est)?|speed\s+up|turbo(?:\s+mode)?)$", RegexOptions.Compiled);
+    static readonly Regex PureSpeedOnRx = new(@"^(?:(?:turn|switch|flip|put|make)\s+on\s+(?:the\s+)?(?:lightning|lighting|light)(?:\s+mode)?|(?:turn|switch|flip|make)\s+(?:it\s+)?(?:the\s+)?lightning(?:\s+mode)?(?:\s+on)?|(?:put\s+it\s+in|go\s+(?:into|to)?|enter|enable|activate|start|use)\s+(?:the\s+)?(?:lightning|lighting)(?:\s+mode)?|(?:lightning|lighting)(?:\s+mode)?(?:\s+on)?|go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?|speed\s+up|turbo(?:\s+mode)?)$", RegexOptions.Compiled);
     static readonly Regex PayloadControlRx = new(@"^(?<verb>say|speak|tell (?:me|them|him|her)|type|write)\s+(?<rest>.+)$", RegexOptions.Compiled);
     static readonly Regex PayloadRawRx = new(@"^\s*(?:say|speak|tell\s+(?:me|them|him|her)|type|write)\s+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex DictatedQuoteRx = new(@"^(?:open\s+quote|quote)\s+(?<body>.*?)(?:\s+(?:close\s+quote|unquote))$", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
@@ -289,8 +290,8 @@ public sealed class Brain
         start = StripPoliteness(n, start, end);
         bool addressed = start > 0;
         string initial = Segment(n, start, end);
-        // Handle bare greetings addressed directly to Feather ("Hello Feather.", "Hi Father.", "Hey Feather!").
-        bool bareWakeGreeting = Regex.IsMatch(n.Text.TrimEnd('.', '!', '?'), @"^(?:(?:hey|hello|hi|yo)\s+)+(?:feather|father|further|finder|jarvis)$");
+        // Handle bare greetings addressed directly to Feather ("Hello Feather.", "Hello? Hi, Father.").
+        bool bareWakeGreeting = Regex.IsMatch(n.Text.TrimEnd('.', '!', '?'), @"^(?:(?:hey|hello|hi|yo)[.,?!\s]+)+(?:feather|father|further|finder|jarvis)$");
         if (initial.Length == 0 || bareWakeGreeting || Regex.IsMatch(initial.TrimEnd('.', '!', '?'), @"^(?:hello|hi|hey)(?:\s+(?:feather|father|further|finder|jarvis))?$"))
         {
             if ((addressed || bareWakeGreeting) && final)
@@ -300,6 +301,26 @@ public sealed class Brain
                 AnnotationBoard.I?.ShowResponse(hiReply);
                 Overlay.I?.Log("greeting", 0, true);
             }
+            return;
+        }
+
+        // Local speaker-verification enrollment (CAM++ 29.6 MB CPU ONNX via sherpa-onnx; zero cloud/VRAM).
+        if (final && Regex.IsMatch(initial.TrimEnd('.', '!', '?'), @"^(?:enroll|learn|save|register)\s+my\s+voice$"))
+        {
+            MarkLocalAction();
+            bool ok = SpeakerGate.Enroll(SherpaAsr.LastUtteranceAudio, out string msg);
+            if (!ok) msg = "Say a full sentence (2–3 seconds) and repeat \"enroll my voice\" — " + msg;
+            AnnotationBoard.I?.ShowResponse(msg);
+            Overlay.I?.Log(ok ? "voice enrolled" : "voice enroll needs more audio", 0, ok);
+            return;
+        }
+        if (final && Regex.IsMatch(initial.TrimEnd('.', '!', '?'), @"^(?:forget|clear|reset|remove|delete)\s+my\s+voice(?:print)?$"))
+        {
+            MarkLocalAction();
+            SpeakerGate.ClearVoiceprint();
+            const string cleared = "Cleared voiceprint — Feather listens to all voices again.";
+            AnnotationBoard.I?.ShowResponse(cleared);
+            Overlay.I?.Log("voiceprint cleared", 0, true);
             return;
         }
 
@@ -353,7 +374,12 @@ public sealed class Brain
 
         // Pure Lightning on/off toggle must flip SpeedMode + golden HUD immediately — even mid-run —
         // without canceling or polluting an active AgentLoop goal.
+        // Also collapse repeated toggle-stop-toggle utterances ("turn on lightning mode stop turn on lightning mode").
         string bareSpeed = Regex.Replace(initial.TrimEnd('.', '!', '?', ',').Trim(), @"\s+(?:please|now|right\s+now)$", "").Trim();
+        var dupSpeed = Regex.Match(bareSpeed, @"^(turn\s+on\s+(?:the\s+)?(?:lightning|lighting|light)(?:\s+mode)?)[.,!?\s]+(?:stop|wait|no)[.,!?\s]+\1$");
+        if (dupSpeed.Success) bareSpeed = dupSpeed.Groups[1].Value;
+        // Handle "go super fast go fast as fast as possible lightning mode" cleanly without spawning an AgentLoop task.
+        bool multiSpeedOnly = Regex.IsMatch(bareSpeed, @"^(?:(?:go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?|fast\s+as\s+(?:you\s+)?(?:possibly\s+)?can|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|speed\s+up|turbo(?:\s+mode)?|(?:turn\s+on\s+)?(?:the\s+)?(?:lightning|lighting)(?:\s+mode)?)\s*[,.\s]*)+$");
         if (PureSpeedOffRx.IsMatch(bareSpeed))
         {
             if (direct || TryMarkUtterance("speed:off"))
@@ -364,7 +390,7 @@ public sealed class Brain
             }
             return;
         }
-        if (PureSpeedOnRx.IsMatch(bareSpeed))
+        if (PureSpeedOnRx.IsMatch(bareSpeed) || multiSpeedOnly)
         {
             ApplySpeed(true, final, direct);
             if (AgentLoop.IsRunning) AgentLoop.SetFast(true);
@@ -813,6 +839,13 @@ public sealed class Brain
         {
             string target = CleanClickTarget(mClick.Groups[1].Value).TrimEnd('.', '!', '?', ',').Trim();
             if (target.Length == 0) return;
+            // Positional/media seek requests ("click halfway into this video", "click at 50%") need AgentLoop context, not UIA label lookup.
+            if (Regex.IsMatch(target, @"\b(?:half\s*way|middle|beginning|start\s+of|end\s+of|progress\s*bar|timeline|seek\s*bar|\d{1,2}\s*(?:%|percent)|\d{1,2}:\d{2})\b"))
+            {
+                string goal = RawFrom(n, start);
+                Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
+                return;
+            }
             if (target == "enter") { FireQuick("key:enter", "press enter", _ => Actions.Enter(), direct); return; }
             if (target == "escape" || target == "esc") { FireQuick("key:esc", "press escape", _ => Actions.Escape(), direct); return; }
             if (target == "tab") { FireQuick("key:tab", "press tab", _ => Actions.Tap(0x09), direct); return; }
@@ -990,9 +1023,9 @@ public sealed class Brain
             "open-type" => "Typing in " + rest,
             "click" => "Clicking " + rest,
             "type" => "Typing",
-            "agent" => "Feather working",
+            "agent" => "Thinking",
             "play" => "Playing " + rest,
-            _ => "Feather"
+            _ => ""
         };
     }
 
@@ -1345,13 +1378,14 @@ public sealed class Brain
         if (SpeedMode) Speak("done", true, ct);
     }
 
-    static readonly Regex SpeedPhraseRx = new(@"\b(?:(?:go|in)\s+)?(?:lightning\s+mode|turbo\s+mode|max(?:imum)?\s+speed|full\s+speed|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|fast\s+as\s+you\s+can)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex SpeedPhraseRx = new(@"\b(?:(?:go|in)\s+)?(?:(?:lightning|lighting)\s+mode|in\s+light\s+mode|turbo\s+mode|max(?:imum)?\s+speed|full\s+speed|go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible))\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     internal static bool HasSpeedPhrase(string text) => !string.IsNullOrWhiteSpace(text) && SpeedPhraseRx.IsMatch(text);
 
     internal static string StripSpeedPhrases(string goal)
     {
         string s = SpeedPhraseRx.Replace(goal ?? "", " ");
+        s = Regex.Replace(s, @"\b(?:in|with|and|using)\s*([.!?,]|$)", "$1", RegexOptions.IgnoreCase);
         s = Regex.Replace(s, @"\s+([.!?,])", "$1");
         s = Regex.Replace(s, @"\s+", " ").Trim().Trim(',', ' ');
         return s.Length > 0 ? s : (goal ?? "").Trim();
@@ -1367,7 +1401,7 @@ public sealed class Brain
         string outcome = await AgentLoop.RunAsync(goal, fastNow, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         Overlay.I?.Log(outcome, sw.Elapsed.TotalMilliseconds, true);
-        Overlay.I?.Heard(outcome, true);
+        if (AnnotationBoard.I == null) Overlay.I?.Heard(outcome, true);
         AnnotationBoard.I?.ShowResponse(outcome);
         Speak(outcome, SpeedMode, ct);
     }

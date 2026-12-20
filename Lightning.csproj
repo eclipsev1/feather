@@ -17,6 +17,7 @@
   <ItemGroup>
     <Compile Remove="bench\**" />
     <EmbeddedResource Include="reference\*.json" />
+    <EmbeddedResource Include="reference\whisper_mel_201x80.f32" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
     <PackageReference Include="Microsoft.Playwright" Version="1.66.1" />
     <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.4" />

@@ -131,9 +131,9 @@ internal static class AgentLoop
         }
         if (Brain.HasSpeedPhrase(hint)) pendingFastBoost = true;
         PendingHints.Enqueue(hint);
-        AnnotationBoard.I?.ShowResponse("Steered: " + Clip(hint, 64));
+        Overlay.I?.SetLiveAction("Pivoting", 2500);
         if (Actions.ForegroundWindowOverride == null)
-            FeatherCursor.Pulse("Pivoting...", 800, false);
+            FeatherCursor.Pulse("Pivoting", 850, pendingFastBoost || (Overlay.I?.IsFast ?? false));
         try { activeTurnCts?.Cancel(); } catch { }
         try { activeStepCts?.Cancel(); } catch { }
         Program.Log("agent steered: " + hint);
@@ -267,10 +267,13 @@ internal static class AgentLoop
         var lastArrowKeys = new List<string>(4);
         bool lastBatchWasArrows = false;
         Rectangle? pendingInspectCrop = null;
+        string lastUiTitle = "";
+        string lastUiText = "";
+        int sameUiCount = 0;
+        bool addressBarReady = false;
 
-        string modeLabel = mode == RunMode.Continuous ? "Running until you stop" : "Working on";
         if (Actions.ForegroundWindowOverride == null)
-            AnnotationBoard.I?.ShowResponse($"{modeLabel}: {Clip(goal, 58)}");
+            Overlay.I?.SetLiveAction(mode == RunMode.Continuous ? "Playing" : "Thinking", 10000);
         Program.Log($"agent start mode={mode} fast={fastRun} goal='{Clip(goal, 120)}'");
 
         try
@@ -331,10 +334,11 @@ internal static class AgentLoop
                 {
                     // Keep the cached Codex thread warm on pivots (replace goal explicitly in prompt) for ~1 s faster steering.
                     deadArrowKeys.Clear();
+                    addressBarReady = false;
                     if (resetCodexForSteer)
                         AddHistory(recentHistory, "GOAL REPLACED — ignore prior task");
                     if (Actions.ForegroundWindowOverride == null)
-                        AnnotationBoard.I?.ShowResponse("Pivoting: " + Clip(steeringLog[^1], 58));
+                        Overlay.I?.SetLiveAction("Pivoting", 3000);
                     Program.Log($"agent pivot active standalone={resetCodexForSteer} goal='{Clip(activeGoal, 64)}'");
                 }
 
@@ -376,21 +380,21 @@ internal static class AgentLoop
                     if (clamped.Width >= 20 && clamped.Height >= 20)
                     {
                         using var zoomed = shot.Clone(clamped, shot.PixelFormat);
-                        jpeg = LiveContext.EncodeJpeg(zoomed, Math.Min(896, Math.Max(480, clamped.Width)), 84);
+                        jpeg = LiveContext.EncodeJpeg(zoomed, Math.Min(896, Math.Max(480, clamped.Width)), 84, fast: false);
                         inspectNote = $"ZOOMED CROP attached: region ({clamped.X},{clamped.Y},{clamped.Width}x{clamped.Height}) of {shot.Width}x{shot.Height}.\n";
                     }
-                    else jpeg = LiveContext.EncodeJpeg(shot, imgWidth, imgQuality);
+                    else jpeg = LiveContext.EncodeJpeg(shot, imgWidth, imgQuality, fast: fastRun || lastBatchWasArrows);
                     pendingInspectCrop = null;
                 }
                 else if (uiElements != null && uiElements.Count > 0 && !skipUia)
                 {
                     // Set-of-Mark: draw numbered tags on a cloned frame only (never touches live screen or beforeThumb).
                     using var marked = DrawSoMBadges(shot, uiElements);
-                    jpeg = LiveContext.EncodeJpeg(marked, imgWidth, imgQuality);
+                    jpeg = LiveContext.EncodeJpeg(marked, imgWidth, imgQuality, fast: fastRun || lastBatchWasArrows);
                 }
                 else
                 {
-                    jpeg = LiveContext.EncodeJpeg(shot, imgWidth, imgQuality);
+                    jpeg = LiveContext.EncodeJpeg(shot, imgWidth, imgQuality, fast: fastRun || lastBatchWasArrows);
                 }
                 string title = SanitizeLine(await titleTask.ConfigureAwait(false), 90);
                 ct.ThrowIfCancellationRequested();
@@ -415,9 +419,23 @@ internal static class AgentLoop
                     userSb.Append("BLOCKED KEYS (screen did NOT change): ").Append(string.Join(", ", deadArrowKeys)).Append(". Pick a DIFFERENT arrow key now.\n");
                 if (unchangedStreak >= 2 || repeatStreak >= 2)
                     userSb.Append("STUCK: Last actions did not change the screen. Switch strategy now (click the input box, press ctrl+l, try click_id, scroll, esc, alt+tab, or briefly ask with say).\n");
+                string uiFormatted = FormatElements(uiElements);
+                string uiPromptLine;
+                if (!justSteered && title == lastUiTitle && uiFormatted == lastUiText && uiFormatted != "none" && sameUiCount < 2)
+                {
+                    sameUiCount++;
+                    uiPromptLine = "unchanged (same numbered [1]..[N] elements as previous turn)";
+                }
+                else
+                {
+                    lastUiTitle = title;
+                    lastUiText = uiFormatted;
+                    sameUiCount = 0;
+                    uiPromptLine = uiFormatted;
+                }
                 userSb.Append("Active window: ").Append(title.Length > 0 ? title : "desktop").Append('\n');
                 userSb.Append("Open apps: ").Append(Actions.ListOpenApps()).Append('\n');
-                userSb.Append("UI Elements: ").Append(FormatElements(uiElements)).Append('\n');
+                userSb.Append("UI Elements: ").Append(uiPromptLine).Append('\n');
                 userSb.Append("User request: ").Append(activeGoal).Append('\n');
                 if (steeringLog.Count > 0)
                     userSb.Append("IMPORTANT — follow the UPDATED instruction above over the original wording.\n");
@@ -466,7 +484,7 @@ internal static class AgentLoop
                 }
                 ct.ThrowIfCancellationRequested();
                 if (string.IsNullOrWhiteSpace(result.text))
-                    return CodexClient.IsEnabled ? "Couldn't get a reply right now — try again." : "Couldn't get a response from Ollama.";
+                    return Model.HasExternalCli ? "Couldn't get a reply right now — try again." : "Couldn't get a response from Ollama.";
 
                 Program.Log($"agent turn {turn + 1}/{mode} ({result.ms:0} ms): {Clip(result.text.ReplaceLineEndings(" "), 180)}");
                 var plan = ParsePlan(result.text);
@@ -495,7 +513,7 @@ internal static class AgentLoop
                 bool batchMutated = earlyArrowKey != null;
                 bool stopBatchForFreshFrame = false;
                 bool typedInBatch = false;
-                bool focusedAddressBar = false;
+                bool focusedAddressBar = addressBarReady;
                 bool batchHadArrows = earlyArrowKey != null;
                 bool batchHadOther = false;
                 lastArrowKeys.Clear();
@@ -547,7 +565,7 @@ internal static class AgentLoop
                                     break;
                                 }
                                 if (Actions.ForegroundWindowOverride == null)
-                                    AnnotationBoard.I?.ShowResponse("Searching: " + Clip(q, 54));
+                                    Overlay.I?.SetLiveAction("Searching", 4000);
                                 var (hits, blocked) = await Knowledge.DiscoverAsync(q, 5, sct).ConfigureAwait(false);
                                 if (blocked)
                                 {
@@ -611,6 +629,8 @@ internal static class AgentLoop
                                 {
                                     invoked = await UiaBridge.TryInvokeElementAsync(foreground, el, sct).ConfigureAwait(false);
                                 }
+                                if (!pointOnly && Actions.ForegroundWindowOverride == null)
+                                    Overlay.I?.SetLiveAction("Clicking " + Clip(el.Name, 14), 1800);
                                 if (invoked)
                                 {
                                     if (safePt != null) Overlay.I?.Annotate(safePt.Value.x, safePt.Value.y);
@@ -844,13 +864,15 @@ internal static class AgentLoop
                                              target.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
                                 string matchedApp = arg;
                                 bool opened = isUrl ? Actions.OpenTarget(target) : Actions.OpenAppDynamic(arg, out matchedApp);
-                                if (!opened) { consecutiveFailures++; AddHistory(recentHistory, $"{executedCount}) open '{Clip(arg, 20)}' failed"); stopBatchForFreshFrame = true; break; }
+                                if (!opened) { consecutiveFailures++; AddHistory(recentHistory, $"{executedCount}) open '{Clip(arg, 20)}' failed (not installed — try browser search if website, do not retry open)"); stopBatchForFreshFrame = true; break; }
                                 if (!isUrl) await WaitForWindowAsync(ResolveTarget(matchedApp), matchedApp, sct).ConfigureAwait(false);
                                 else await Task.Delay(fastRun ? 160 : 600, sct).ConfigureAwait(false);
+                                addressBarReady = false;
                                 anyAction = true;
                                 batchMutated = true;
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
+                                Overlay.I?.SetLiveAction("Opening " + Clip(matchedApp, 15), 2400);
                                 AddHistory(recentHistory, $"{executedCount}) opened '{Clip(matchedApp, 22)}'");
                                 stopBatchForFreshFrame = true;
                                 break;
@@ -905,6 +927,7 @@ internal static class AgentLoop
                                     break;
                                 }
                                 FeatherCursor.Pulse("Typing", 900, fastRun);
+                                Overlay.I?.SetLiveAction("Typing", 1600);
                                 Actions.TypeText(act.Text, 0, sct);
                                 anyAction = true;
                                 batchMutated = true;
@@ -959,7 +982,8 @@ internal static class AgentLoop
                                 batchMutated |= ok;
                                 if (isArrow) { batchHadArrows = true; if (ok) lastArrowKeys.Add(k); }
                                 else batchHadOther = true;
-                                if (ok && k == "ctrl+l") focusedAddressBar = true;
+                                if (ok && k == "ctrl+l") { focusedAddressBar = true; addressBarReady = true; }
+                                else if (ok && k is "enter" or "return" or "esc" or "escape" or "alt+tab" or "win") addressBarReady = false;
                                 if (!ok) consecutiveFailures++; else { consecutiveFailures = 0; idleSw.Restart(); }
                                 Program.Log($"agent press '{k}' ok={ok} fg={fg}");
                                 AddHistory(recentHistory, $"{executedCount}) pressed '{k}'");
@@ -1008,6 +1032,7 @@ internal static class AgentLoop
                                     if (cur.X <= wr.Left + 20 || cur.X >= wr.Right - 20 || cur.Y <= wr.Top + 140 || cur.Y >= wr.Bottom - 20)
                                         Actions.GlideTo((wr.Left + wr.Right) / 2, (wr.Top + wr.Bottom) / 2, fastRun ? 18 : 70, sct);
                                 }
+                                Overlay.I?.SetLiveAction(up ? "Scrolling up" : "Scrolling", 1200);
                                 Actions.Scroll(up ? 360 : -360, sct);
                                 anyAction = true;
                                 batchMutated = true;
@@ -1105,6 +1130,9 @@ internal static class AgentLoop
                     return fail;
                 }
 
+                // Persist address-bar focus across a single ctrl+l -> next-turn type/enter sequence.
+                if (focusedAddressBar) addressBarReady = true;
+                else if (batchHadOther && !typedInBatch) addressBarReady = false;
                 // Frame-delta verification with short adaptive settle poll so browser page loads aren't double-clicked.
                 lastBatchWasArrows = batchHadArrows && !batchHadOther;
                 bool screenChanged = true;
@@ -1197,6 +1225,7 @@ internal static class AgentLoop
         }
         finally
         {
+            Overlay.I?.ClearLiveAction();
             Program.Log($"agent exit mode={mode} anyAction={anyAction} executed={executedCount}");
             Interlocked.Decrement(ref runningCount);
         }
@@ -1365,33 +1394,38 @@ internal static class AgentLoop
     {
         const int w = 64, h = 36;
         var data = new byte[w * h];
+        if (src == null || src.Width < 2 || src.Height < 2) return data;
         try
         {
-            using var small = new Bitmap(w, h, PixelFormat.Format24bppRgb);
-            using (var g = Graphics.FromImage(small))
-            {
-                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Low;
-                g.DrawImage(src, 0, 0, w, h);
-            }
-            var rect = new Rectangle(0, 0, w, h);
-            var bd = small.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            // Direct strided sampling via LockBits (~0.15 ms on 1080p vs 6.0 ms with Graphics.DrawImage, zero extra Bitmap).
+            int bpp = src.PixelFormat == PixelFormat.Format24bppRgb ? 3 : 4;
+            var pf = bpp == 3 ? PixelFormat.Format24bppRgb : PixelFormat.Format32bppArgb;
+            var rect = new Rectangle(0, 0, src.Width, src.Height);
+            var bd = src.LockBits(rect, ImageLockMode.ReadOnly, pf);
             try
             {
                 unsafe
                 {
                     byte* ptr = (byte*)bd.Scan0;
+                    int stride = bd.Stride;
+                    int sw = src.Width, sh = src.Height;
                     for (int y = 0; y < h; y++)
                     {
-                        byte* row = ptr + y * bd.Stride;
+                        int sy = (int)((y + 0.5) * sh / h);
+                        if (sy >= sh) sy = sh - 1;
+                        byte* row = ptr + sy * stride;
+                        int dstRow = y * w;
                         for (int x = 0; x < w; x++)
                         {
-                            int o = x * 3;
-                            data[y * w + x] = (byte)((row[o] + row[o + 1] * 2 + row[o + 2]) >> 2);
+                            int sx = (int)((x + 0.5) * sw / w);
+                            if (sx >= sw) sx = sw - 1;
+                            int o = sx * bpp;
+                            data[dstRow + x] = (byte)((row[o] + row[o + 1] * 2 + row[o + 2]) >> 2);
                         }
                     }
                 }
             }
-            finally { small.UnlockBits(bd); }
+            finally { src.UnlockBits(bd); }
         }
         catch { }
         return data;
@@ -1865,7 +1899,7 @@ internal static class AgentLoop
 
     static async Task<bool> WaitForWindowAsync(string target, string arg, CancellationToken ct)
     {
-        for (int i = 0; i < 30; i++)
+        for (int i = 0; i < 55; i++)
         {
             ct.ThrowIfCancellationRequested();
             IntPtr fg = Actions.ForegroundWindow();

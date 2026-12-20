@@ -179,6 +179,10 @@ internal sealed class Controller : IDisposable
         {
             if (!disposed && DexterClient.IsAvailable)
                 _ = Task.Run(() => DexterClient.PrewarmAsync(lifetime.Token));
+            if (!disposed && ClaudeClient.IsEnabled)
+                _ = Task.Run(() => ClaudeClient.PrewarmAsync(lifetime.Token));
+            if (!disposed && AgyClient.IsEnabled)
+                _ = Task.Run(() => AgyClient.PrewarmAsync(lifetime.Token));
             if (!disposed && CodexClient.IsEnabled)
                 _ = Task.Run(() => CodexClient.PrewarmAsync(lifetime.Token));
             if (!disposed && WhisperServer.IsAvailable)
@@ -630,6 +634,8 @@ internal sealed class Controller : IDisposable
         live.Dispose();
         brain.StopAll();
         DexterClient.Shutdown();
+        ClaudeClient.Shutdown();
+        AgyClient.Shutdown();
         CodexClient.Shutdown();
         WhisperServer.Shutdown();
         voice.Dispose();

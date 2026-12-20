@@ -13,6 +13,8 @@ public sealed class Overlay : LayerWindow
     long last, flashAt = -10000;
     int level;
     float amplitude, phase;
+    string liveAction = "";
+    long liveActionUntil;
     bool fast, hover, pressed, sharing, widgetActive, badgeDrawn;
     internal bool IsFast => fast;
     MicState mic = MicState.Starting;
@@ -122,10 +124,26 @@ public sealed class Overlay : LayerWindow
         try { BeginInvoke(action); } catch (InvalidOperationException) { }
     }
 
+    public void SetLiveAction(string text, int holdMs = 3500) => Ui(() =>
+    {
+        string clean = (text ?? "").ReplaceLineEndings(" ").Trim();
+        if (clean.Length > 28) clean = clean[..27] + "…";
+        liveAction = clean;
+        liveActionUntil = clean.Length > 0 ? Environment.TickCount64 + Math.Clamp(holdMs, 600, 15000) : 0;
+        if (Visible) Render();
+    });
+
+    public void ClearLiveAction() => Ui(() =>
+    {
+        liveAction = "";
+        liveActionUntil = 0;
+        if (Visible) Render();
+    });
+
     public void Heard(string text, bool final) => Ui(() =>
     {
         if (Visible && mic == MicState.Listening && !string.IsNullOrWhiteSpace(text))
-            effects.Caption(text, final ? 1250 : Motion.Caption, false);
+            effects.Caption(text, final ? 1150 : Motion.Caption, false);
     });
 
     public void Log(string text, double ms, bool ok) => Ui(() =>
@@ -178,19 +196,25 @@ public sealed class Overlay : LayerWindow
         string hint = $"Feather: {label}. {(resume ? "Resume" : "Stop")} or open launcher";
         if (AccessibleName != hint) AccessibleName = hint;
         bool motion = SystemInformation.IsMenuAnimationEnabled;
+        if (liveAction.Length > 0 && now >= liveActionUntil && !working)
+        {
+            liveAction = "";
+            liveActionUntil = 0;
+        }
         float target = MathF.Sqrt(Volatile.Read(ref level) / 100f);
         amplitude += (target - amplitude) * (1 - MathF.Exp(-dt / (float)(target > amplitude ? Motion.Attack : Motion.Release)));
         float pulse = MathF.Exp(-(now - flashAt) / (float)Motion.Pulse);
         phase = motion && !resume ? (phase + MathF.Tau * dt / (fast ? Motion.FastBreath : Motion.Breath)) % MathF.Tau : 0;
-        int interval = motion && (amplitude > 0.05f || fast || pulse > 0.02f || working) ? 25 : resume || !motion ? 100 : 50;
+        int interval = motion && (effects.HasActiveAnimation || amplitude > 0.04f || fast || pulse > 0.02f || working) ? 16 : resume || !motion ? 100 : 40;
         if (timer.Interval != interval) timer.Interval = interval;
         if (widgetActive)
         {
             // The hosted Feather UI is the badge; never draw a second one underneath it.
             if (badgeDrawn) { badgeDrawn = false; Present(placement, _ => { }, 0); }
             string state, action = "";
-            if (working) state = "acting";
+            if (working) { state = "acting"; action = liveAction; }
             else if (speaking) { state = "acting"; action = "Speaking"; }
+            else if (liveAction.Length > 0) { state = "acting"; action = liveAction; }
             else state = mic switch
             {
                 MicState.Listening => "listening",

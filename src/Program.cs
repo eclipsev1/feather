@@ -45,6 +45,11 @@ static class Program
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log("UNHANDLED " + e.ExceptionObject);
         ApplicationConfiguration.Initialize();
         if (args.Contains("--reset-screen-consent")) ScreenConsent.Reset();
+        if (args.Contains("--verify-ui"))
+        {
+            ScreenConsent.BypassForTests = true;
+            return RunUiVerify(args);
+        }
         if (args.Contains("--smoke")) { ScreenConsent.BypassForTests = true; return Smoke.Run(args.Contains("--devices")); }
         using var mutex = new Mutex(true, "Feather_SingleInstance", out bool first);
         if (!first) return 0;
@@ -53,6 +58,34 @@ static class Program
         controller.Start();
         Application.Run(new ApplicationContext());
         return 0;
+    }
+
+    static int RunUiVerify(string[] args)
+    {
+        int idx = Array.IndexOf(args, "--verify-ui");
+        string outDir = idx >= 0 && idx + 1 < args.Length ? args[idx + 1] : Path.Combine(Path.GetTempPath(), "feather-ui-verify");
+        Directory.CreateDirectory(outDir);
+        string png = Path.Combine(outDir, "webview_pill.png");
+        int code = 1;
+        using var overlay = new Overlay();
+        overlay.Show();
+        overlay.SetMic(MicState.Listening, false);
+        var task = overlay.Widget.IntegrationTestAsync(png, line => Log("[ui-verify] " + line));
+        var form = new Form { Opacity = 0, ShowInTaskbar = false, Size = new Size(1, 1) };
+        form.Load += async (_, _) =>
+        {
+            try
+            {
+                string report = await task;
+                File.WriteAllText(Path.Combine(outDir, "webview_report.txt"), report);
+                Log("[ui-verify] report saved to " + outDir);
+                code = report.Contains("INIT FAILED") ? 1 : 0;
+            }
+            catch (Exception ex) { Log("[ui-verify] FAIL " + ex); }
+            finally { form.Close(); }
+        };
+        Application.Run(form);
+        return code;
     }
 }
 

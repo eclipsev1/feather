@@ -17,6 +17,7 @@ static class CommandChecks
             HallucinationGateChecks();
             AutonomousLoopAndSteeringChecks();
             KnowledgeDiscoveryChecks();
+            SmartTurnAndRealLogChecks();
         }
         finally
         {
@@ -538,6 +539,16 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Okay, I don't know.") == "", test, "Thank you + unrelated phrase leak (10:15:03)");
         Check(SherpaAsr.FuseTranscripts("I'm", "") == "", test, "dangling 'I'm' leak (10:49:18)");
         Check(SherpaAsr.FuseTranscripts("so\n so\n Tell me thank you for... Hey, brother.", "") == "", test, "uncorroborated multiline Whisper leak (11:43:25)");
+        Check(SherpaAsr.FuseTranscripts(".", "") == "" && SherpaAsr.FuseTranscripts("...", "") == "", test, "punctuation-only Whisper ghost leak");
+        Check(SherpaAsr.IsInstantExactCommand("volume up") && SherpaAsr.IsInstantExactCommand("mute this app") && SherpaAsr.IsInstantExactCommand("set volume to 10 percent"), test, "expanded Parakeet fast-path missed volume/mute");
+        if (SpeakerGate.IsModelPresent)
+        {
+            // Verify real CAM++ ONNX loads on CPU (0 MB VRAM) and extracts normalized 512-d embeddings.
+            var synth = new float[16000];
+            for (int i = 0; i < synth.Length; i++) synth[i] = 0.25f * MathF.Sin(2f * MathF.PI * 190f * i / 16000f);
+            float[] emb = SpeakerGate.ComputeEmbedding(synth);
+            Check(emb != null && emb.Length >= 128 && Math.Abs(SpeakerGate.CosineNormalized(emb, emb) - 1f) < 0.01f, test, "CAM++ SpeakerGate embedding check failed");
+        }
         Check(SherpaAsr.FuseTranscripts("I think I should go to the browser and open the site.", "Can you actually go to the browser and open the site?") == "Can you actually go to the browser and open the site?", test, "Parakeet request lost to Whisper drift (10:49:09)");
         Check(SherpaAsr.FuseTranscripts("Okay, can you open the Nintab?", "Okay, can you open the new tab?") == "Okay, can you open the new tab?", test, "Parakeet 'new tab' lost to Whisper 'Nintab' (11:12:27)");
         Check(FuzzyCommands.CleanDisfluencies("I'll conceal him. Can you click on helium?") == "Can you click on helium?", test, "Whisper garbage lead-in not dropped (11:12:14)");
@@ -587,6 +598,19 @@ static class CommandChecks
         Check(ScreenConsent.ParseDecision("allowed") == true && ScreenConsent.ParseDecision("denied") == false && ScreenConsent.ParseDecision("") == null, test, "ScreenConsent parse failed");
         var codexEnv = CodexClient.BuildChildEnv();
         Check(!codexEnv.ContainsKey("OPENAI_API_KEY") && !codexEnv.ContainsKey("GROQ_API_KEY") && !codexEnv.ContainsKey("FEATHER_PLANNER_KEY"), test, "CodexClient child env leaked API keys");
+        var claudeEnv = ClaudeClient.BuildChildEnv();
+        Check(!claudeEnv.ContainsKey("ANTHROPIC_API_KEY") && !claudeEnv.ContainsKey("OPENAI_API_KEY") && !claudeEnv.ContainsKey("CLAUDE_CODE_OAUTH_TOKEN"), test, "ClaudeClient child env leaked secrets");
+        string claudeArgs = ClaudeClient.BuildArgs("sys", "haiku", "low");
+        Check(claudeArgs.Contains("--tools \"\"") && claudeArgs.Contains("--strict-mcp-config") && claudeArgs.Contains("stream-json"), test, "ClaudeClient args missing read-only/stream flags");
+        string claudeMsg = ClaudeClient.BuildUserMessageJson("hi", new byte[] { 1, 2, 3 });
+        Check(claudeMsg.Contains("\"media_type\":\"image/jpeg\"") && claudeMsg.Contains("\"type\":\"user\""), test, "ClaudeClient image payload malformed");
+        Check(ClaudeClient.TryParseEvent("{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}}", out string cDelta, out _, out _, out _) && cDelta == "ok", test, "ClaudeClient delta parse failed");
+        var agyEnv = AgyClient.BuildChildEnv();
+        Check(!agyEnv.ContainsKey("GEMINI_API_KEY") && !agyEnv.ContainsKey("GOOGLE_API_KEY") && !agyEnv.ContainsKey("OPENAI_API_KEY"), test, "AgyClient child env leaked API keys");
+        Check(AgyClient.BuildArgs("gemini-4-hydrogen", "low").Contains("--disable-slash-commands"), test, "AgyClient args missing disable-slash-commands");
+        Check(AgyClient.TryParseEvent("{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"tool_name\":\"run_command\"}}", out _, out bool agyTool, out _, out _, out _) && agyTool, test, "AgyClient failed to detect tool step");
+        Check(AgyClient.TryParseEvent("{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"hi\"}}", out string aDelta, out _, out _, out _, out _) && aDelta == "hi", test, "AgyClient delta parse failed");
+        Check(AgyClient.TryParseEvent("{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\"}}", out _, out _, out bool aRes, out bool aErr, out string aTxt) && aRes && !aErr && aTxt == "done", test, "AgyClient result parse failed");
         VerifySyntheticTileReader(test);
         Check(UiaBridge.MatchLabelScore("zink", "zinc") >= 60, test, "UIA 1-char homophone zinc/zink failed");
         Check(UiaBridge.MatchLabelScore("search", "address and search bar") == 0, test, "taskbar Search must not match browser address bar");
@@ -709,6 +733,26 @@ static class CommandChecks
         };
         string condOut = AgentLoop.RunAsync("play until score reaches 1000, then stop", true, CancellationToken.None).GetAwaiter().GetResult();
         Check(condOut.Contains("Reached 1000", StringComparison.Ordinal) && condTurns == 2, test, $"Conditional Continuous failed: turns={condTurns} out={condOut}");
+
+        // 4. Multi-turn ctrl+l -> type URL -> enter must persist addressBarReady across turns.
+        var navKeys = new List<string>();
+        var navTyped = new List<string>();
+        Actions.PressKeyOverride = k => { navKeys.Add(k); return true; };
+        Actions.TypeTextOverride = (tx, _, _) => navTyped.Add(tx);
+        int navTurn = 0;
+        Model.ChatOverride = (_, _, _, _) =>
+        {
+            navTurn++;
+            return Task.FromResult((navTurn switch
+            {
+                1 => "{\"action\":\"press\",\"key\":\"ctrl+l\"}",
+                2 => "{\"steps\":[{\"action\":\"type\",\"text\":\"example.com\"},{\"action\":\"press\",\"key\":\"enter\"}]}",
+                _ => "{\"action\":\"done\",\"summary\":\"Opened example.com\",\"verified\":true}"
+            }, 5.0));
+        };
+        string navOut = AgentLoop.RunAsync("open example.com", true, CancellationToken.None).GetAwaiter().GetResult();
+        Check(navKeys.Contains("ctrl+l") && navTyped.Contains("example.com") && navKeys.Contains("enter") && navOut.Contains("example.com"), test,
+            $"Multi-turn address bar failed: keys={string.Join(",", navKeys)} typed={string.Join(",", navTyped)} out={navOut}");
         ResetHooks();
     }
 
@@ -730,6 +774,18 @@ static class CommandChecks
 
     static void VerifySyntheticTileReader(string test)
     {
+        Check(VisualTileReader.ParseTileToken("'i28") == 128 && VisualTileReader.ParseTileToken("O256") == 256 && VisualTileReader.ParseTileToken("!28") == 128 && VisualTileReader.ParseTileToken("2048") == 2048, test, "VisualTileReader homoglyph recovery failed");
+        Check(VisualTileReader.ParseTileToken("999") == 0, test, "VisualTileReader accepted non-power-of-two tile");
+        using (var grayTest = new Bitmap(1920, 1080, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+        {
+            using (var gg = Graphics.FromImage(grayTest)) gg.Clear(Color.FromArgb(120, 120, 120));
+            var gSw = System.Diagnostics.Stopwatch.StartNew();
+            byte[] thumb = null;
+            for (int k = 0; k < 20; k++) thumb = AgentLoop.DownsampleGray(grayTest);
+            gSw.Stop();
+            Check(thumb != null && thumb.Length == 64 * 36 && Math.Abs(thumb[0] - 120) <= 2, test, "DownsampleGray strided accuracy failed");
+            Program.Log($"DownsampleGray bench: {gSw.Elapsed.TotalMilliseconds / 20.0:0.00} ms/read (1920x1080)");
+        }
         VisualTileReader.ResetCache();
         int[] expected = { 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 0, 0, 0, 0, 0 };
         var palette = new Dictionary<int, (Color Bg, Color Fg)>
@@ -833,6 +889,90 @@ static class CommandChecks
             Program.Log($"VisualTileReader ROI bench: {rSw.Elapsed.TotalMilliseconds / 20.0:0.00} ms/read ({roiBmp.Width}x{roiBmp.Height})");
         }
         VisualTileReader.ResetCache();
+    }
+
+    static void SmartTurnAndRealLogChecks()
+    {
+        ResetHooks();
+        const string test = nameof(SmartTurnAndRealLogChecks);
+
+        // 1. Generalized split/dropped-zero 4-digit ASR repair (248gamelink.org -> 2048gamelink.org).
+        string repaired = SherpaAsr.FuseTranscripts(
+            "No, scroll down. Okay, do you see the 248gamelink.org?",
+            "No, sc scroll down, okay, do you see the the twenty forty eight gamelink dot org?");
+        Check(repaired.Contains("2048gamelink.org", StringComparison.OrdinalIgnoreCase), test, "dropped-zero repair failed: " + repaired);
+
+        // 2. Real disfluency & ASR-slip cleanups from logs.
+        string normLight = FuzzyCommands.Normalize("Play the game in light mode.");
+        Check(normLight.Contains("lightning mode", StringComparison.OrdinalIgnoreCase), test, "light mode slip failed: " + normLight);
+        string normLighting = FuzzyCommands.Normalize("Turn on lighting mode.");
+        Check(normLighting.Contains("lightning mode", StringComparison.OrdinalIgnoreCase), test, "lighting mode slip failed: " + normLighting);
+        string normRestart = FuzzyCommands.Normalize("Can you look can you search up 2048?");
+        Check(normRestart.Equals("Can you search up 2048?", StringComparison.OrdinalIgnoreCase), test, "mid-request restart failed: " + normRestart);
+
+        // 3. Brain routing regressions from real logs & screenshots.
+        int modelCalls = 0;
+        var goals = new List<string>();
+        Actions.ForegroundWindowOverride = () => (IntPtr)42;
+        Model.ChatOverride = (_, user, _, _) =>
+        {
+            modelCalls++;
+            goals.Add(user);
+            return Task.FromResult(("{\"action\":\"done\",\"summary\":\"ok\",\"verified\":true}", 1.0));
+        };
+
+        var b = new Brain(null);
+        b.Submit("Turn on lightning mode. Stop. Turn on lightning mode.");
+        WaitIdle(b, test);
+        Check(b.SpeedMode && modelCalls == 0, test, $"repeated lightning toggle wrong: speed={b.SpeedMode} calls={modelCalls}");
+
+        b.Submit("normal speed");
+        b.Submit("Can you use lightning?");
+        WaitIdle(b, test);
+        Check(b.SpeedMode && modelCalls == 0, test, $"use lightning question wrong: speed={b.SpeedMode} calls={modelCalls}");
+
+        b.Submit("normal speed");
+        b.Submit("Okay, go super fast. Go fast as fast as possible. Lightning mode.");
+        WaitIdle(b, test);
+        Check(b.SpeedMode && modelCalls == 0, test, $"multi speed phrase wrong: speed={b.SpeedMode} calls={modelCalls}");
+
+        // "Hello? Hi, Father." greets directly instead of hitting model.
+        int beforeHi = modelCalls;
+        b.Submit("Hello? Hi, Father.");
+        WaitIdle(b, test);
+        Check(modelCalls == beforeHi, test, "Hello? Hi, Father. unexpectedly hit model");
+
+        // Positional media seek ("click halfway into this video") routes to AgentLoop, never DoClick label lookup.
+        int beforeSeek = modelCalls;
+        b.Submit("Can you click halfway into this video?");
+        WaitIdle(b, test);
+        Check(modelCalls > beforeSeek, test, "click halfway into this video did not route to AgentLoop");
+
+        // 4. SmartTurnGate v3.2 runtime parity & latency check (fails soft only if ONNX model file missing).
+        if (SmartTurnGate.IsAvailable)
+        {
+            float zeroP = SmartTurnGate.RunInferenceOnFeaturesForTests(new float[80 * 800]);
+            Check(Math.Abs(zeroP - 0.9884648f) < 0.005f, test, $"SmartTurn zero parity mismatch: {zeroP}");
+            var sil = new float[16000 * 2];
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            float silP = SmartTurnGate.PredictEndProbability(sil);
+            long silMs = sw.ElapsedMilliseconds;
+            Check(silP > 0.85f, test, $"SmartTurn silence prob too low: {silP}");
+
+            // Continuous sine ending abruptly at buffer edge should score incomplete (< 0.30).
+            var tone = new float[16000 * 2];
+            for (int i = 0; i < tone.Length; i++)
+                tone[i] = 0.3f * MathF.Sin(2f * MathF.PI * 220f * i / 16000f);
+            sw.Restart();
+            float toneP = SmartTurnGate.PredictEndProbability(tone);
+            long toneMs = sw.ElapsedMilliseconds;
+            Check(toneP < 0.30f, test, $"SmartTurn abrupt tone prob too high: {toneP}");
+            Program.Log($"SmartTurnGate bench: zero={zeroP:0.0000} sil={silP:0.0000} ({silMs} ms) tone={toneP:0.0000} ({toneMs} ms)");
+        }
+        else
+        {
+            Program.Log("SmartTurnGate check skipped: model unavailable");
+        }
     }
 
     static void WaitIdle(Brain brain, string test)

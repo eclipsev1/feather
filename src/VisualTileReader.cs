@@ -563,7 +563,7 @@ internal static class VisualTileReader
                 double wx = word.BoundingRect.X + word.BoundingRect.Width * 0.5;
                 double wy = word.BoundingRect.Y + word.BoundingRect.Height * 0.5;
                 int rowIdx = Math.Clamp((int)Math.Floor((wy - padY + rowGap * 0.5) / (glyphH + rowGap)), 0, rows - 1);
-                string[] parts = word.Text.Split(['x', 'X', ',', '.', ' '], StringSplitOptions.RemoveEmptyEntries);
+                string[] parts = word.Text.Split(['x', 'X', ',', '.', ' ', '\'', '"', '`'], StringSplitOptions.RemoveEmptyEntries);
                 foreach (string part in parts)
                 {
                     int pv = ParseTileToken(part);
@@ -606,12 +606,13 @@ internal static class VisualTileReader
             char mapped = ch switch
             {
                 >= '0' and <= '9' => ch,
-                'O' or 'o' => '0',
-                'I' or 'l' or '|' => '1',
+                'O' or 'o' or 'D' => '0',
+                'I' or 'i' or 'l' or '|' or '!' => '1',
                 'Z' or 'z' => '2',
                 'S' or 's' => '5',
                 'G' or 'b' => '6',
                 'B' => '8',
+                'g' or 'q' => '9',
                 _ => '\0'
             };
             if (mapped != '\0') buf[n++] = mapped;

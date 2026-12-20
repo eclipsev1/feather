@@ -105,7 +105,7 @@ public static class Actions
     {
         var handler = ClickAtOverride;
         if (handler != null) { handler(x, y, right, doubleClick, ct); return; }
-        FeatherCursor.Pulse(null, 900);
+        FeatherCursor.NotifyClick(x, y, right);
         ct.ThrowIfCancellationRequested();
         int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
         if (vw <= 0 || vh <= 0) { vx = 0; vy = 0; vw = GetSystemMetrics(0); vh = GetSystemMetrics(1); }
@@ -153,22 +153,30 @@ public static class Actions
     public static void Drag(int fromX, int fromY, int toX, int toY, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        MouseMove(fromX, fromY);
-        Thread.Sleep(25);
+        GlideTo(fromX, fromY, 120, ct);
+        FeatherCursor.Pulse("Dragging", 950);
+        Thread.Sleep(24);
         ct.ThrowIfCancellationRequested();
         var down = new[] { new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTDOWN } } };
         SendInput((uint)down.Length, down, Marshal.SizeOf<INPUT>());
         try
         {
-            const int steps = 14;
-            for (int i = 1; i <= steps; i++)
+            double ddx = toX - fromX, ddy = toY - fromY;
+            double dist = Math.Sqrt(ddx * ddx + ddy * ddy);
+            int durationMs = Math.Clamp((int)Math.Round(140 + dist * 0.25), 160, 380);
+            var sw = Stopwatch.StartNew();
+            while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                int x = fromX + (toX - fromX) * i / steps;
-                int y = fromY + (toY - fromY) * i / steps;
+                double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / durationMs);
+                // Smooth cubic ease-in-out for natural drag motion.
+                double ease = t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) / 2.0;
+                int x = fromX + (int)Math.Round((toX - fromX) * ease);
+                int y = fromY + (int)Math.Round((toY - fromY) * ease);
                 MouseMove(x, y);
-                if (ct.CanBeCanceled) { if (ct.WaitHandle.WaitOne(10)) throw new OperationCanceledException(ct); }
-                else Thread.Sleep(10);
+                if (t >= 1.0) break;
+                if (ct.CanBeCanceled) { if (ct.WaitHandle.WaitOne(8)) throw new OperationCanceledException(ct); }
+                else Thread.Sleep(8);
             }
         }
         finally
@@ -960,20 +968,39 @@ public static class Actions
     public static void GlideTo(int x, int y, int durationMs, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        FeatherCursor.Pulse(null, 900);
+        FeatherCursor.Pulse(null, 950);
         POINT from = Cursor();
         int dx = x - from.X, dy = y - from.Y;
-        if (durationMs <= 0 || Math.Abs(dx) + Math.Abs(dy) < 6) { MouseMove(x, y); return; }
-        int steps = Math.Clamp(durationMs / 9, 4, 14);
-        for (int i = 1; i <= steps; i++)
+        double dist = Math.Sqrt((double)dx * dx + (double)dy * dy);
+        if (durationMs <= 0 || dist < 5) { MouseMove(x, y); return; }
+
+        // Scale glide time naturally by travel distance so short hops stay crisp and long sweeps feel fluid.
+        bool fastHint = durationMs <= 70;
+        int targetMs = fastHint
+            ? Math.Clamp((int)Math.Round(Math.Max(durationMs, 58 + dist * 0.085)), 58, 138)
+            : Math.Clamp((int)Math.Round(Math.Max(durationMs, 125 + dist * 0.165)), 125, 290);
+
+        // Subtle quadratic arc perpendicular to travel (zero bow on tiny hops, zero overshoot at endpoints).
+        double inv = 1.0 / dist;
+        double sign = dx >= 0 ? -1.0 : 1.0;
+        double bow = Math.Min(26.0, dist * 0.075) * sign;
+        double ctrlX = (from.X + x) * 0.5 + (-dy * inv) * bow;
+        double ctrlY = (from.Y + y) * 0.5 + (dx * inv) * bow;
+
+        var sw = Stopwatch.StartNew();
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
-            float t = i / (float)steps;
-            float ease = 1f - (1f - t) * (1f - t) * (1f - t);
-            MouseMove(from.X + (int)Math.Round(dx * ease), from.Y + (int)Math.Round(dy * ease));
-            int wait = Math.Max(1, durationMs / steps);
-            if (ct.CanBeCanceled) { if (ct.WaitHandle.WaitOne(wait)) throw new OperationCanceledException(ct); }
-            else Thread.Sleep(wait);
+            double rawT = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / targetMs);
+            // Smooth cubic-bezier ease-out-quart feel with gentle start acceleration.
+            double t = rawT < 0.5 ? 2.0 * rawT * rawT : 1.0 - Math.Pow(-2.0 * rawT + 2.0, 3.0) / 4.0;
+            double omt = 1.0 - t;
+            int px = (int)Math.Round(omt * omt * from.X + 2.0 * omt * t * ctrlX + t * t * x);
+            int py = (int)Math.Round(omt * omt * from.Y + 2.0 * omt * t * ctrlY + t * t * y);
+            MouseMove(px, py);
+            if (rawT >= 1.0) break;
+            if (ct.CanBeCanceled) { if (ct.WaitHandle.WaitOne(8)) throw new OperationCanceledException(ct); }
+            else Thread.Sleep(8);
         }
         MouseMove(x, y);
     }

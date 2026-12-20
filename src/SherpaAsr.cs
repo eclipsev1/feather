@@ -77,11 +77,16 @@ public sealed class SherpaAsr : IDisposable
     string partial = "";
     int samplesSinceDecode;
 
-    // Silero VAD framing buffer + active speech partial buffer
+    // Silero VAD framing buffer + Smart Turn continuation hold buffer
     readonly float[] vadFrame = new float[SileroWindowSamples];
     int vadFrameFill;
     bool sileroWasSpeaking;
     readonly List<float> activeSpeech = new(SampleRate * 4);
+    readonly List<float> pendingTurn = new(SampleRate * 4);
+    int pendingSilenceSamples;
+    const int SmartTurnHoldSamples = 11520; // 720 ms extra wait when Smart Turn says speaker paused mid-sentence
+    const int SmartTurnMaxMergeSamples = SampleRate * 13 / 2; // 6.5 s max merged hold
+    const float SmartTurnEndThreshold = 0.50F;
     int sileroSamplesSincePartial;
     bool partialEmittedForUtterance;
     bool lastParakeetCorroborated;
@@ -281,7 +286,7 @@ public sealed class SherpaAsr : IDisposable
             var cfg = new VadModelConfig();
             cfg.SileroVad.Model = path;
             cfg.SileroVad.Threshold = 0.45F;
-            cfg.SileroVad.MinSilenceDuration = 0.38F;
+            cfg.SileroVad.MinSilenceDuration = SmartTurnGate.IsAvailable ? 0.28F : 0.38F;
             cfg.SileroVad.MinSpeechDuration = 0.14F;
             cfg.SileroVad.WindowSize = SileroWindowSamples;
             cfg.SileroVad.MaxSpeechDuration = 8.0F;
@@ -667,7 +672,16 @@ public sealed class SherpaAsr : IDisposable
                 {
                     sileroWasSpeaking = true;
                     activeSpeech.Clear();
-                    CopyPreRollTo(activeSpeech);
+                    if (pendingTurn.Count > 0)
+                    {
+                        activeSpeech.AddRange(pendingTurn);
+                        pendingTurn.Clear();
+                        pendingSilenceSamples = 0;
+                    }
+                    else
+                    {
+                        CopyPreRollTo(activeSpeech);
+                    }
                     sileroSamplesSincePartial = 0;
                     partial = "";
                     partialEmittedForUtterance = false;
@@ -714,6 +728,17 @@ public sealed class SherpaAsr : IDisposable
             else
             {
                 PushPreRoll(vadFrame);
+                if (pendingTurn.Count > 0 && !sileroWasSpeaking)
+                {
+                    pendingSilenceSamples += SileroWindowSamples;
+                    if (pendingSilenceSamples >= SmartTurnHoldSamples)
+                    {
+                        float[] flushSeg = pendingTurn.ToArray();
+                        pendingTurn.Clear();
+                        pendingSilenceSamples = 0;
+                        EmitFinalizedSegment(flushSeg, partial, partials, finals);
+                    }
+                }
             }
 
             while (!sileroVad.IsEmpty())
@@ -729,44 +754,42 @@ public sealed class SherpaAsr : IDisposable
                     sileroVad.Pop();
                 }
 
-                string finalText = segmentSamples != null && segmentSamples.Length >= MinSpeechSamples
-                    ? DecodeFinalOrPartial(segmentSamples, allowCloud: true, lastParakeet: partial)
-                    : "";
-
-                long endNow = Stopwatch.GetTimestamp();
-                double finalFirstMs, finalLatencyMs = -1;
-                lock (stateGate)
+                // Merge with any held mid-sentence continuation segment.
+                float[] combined = segmentSamples;
+                if (pendingTurn.Count > 0 && segmentSamples != null && segmentSamples.Length > 0)
                 {
-                    endpointCount++;
-                    if (lastSpeechTimestamp >= 0) finalLatencyMs = ElapsedMs(lastSpeechTimestamp, endNow);
-                    if (finalText.Length > 0)
-                    {
-                        if (!firstPartialReported)
-                        {
-                            firstPartialReported = true;
-                            currentFirstPartialMs = firstSpeechTimestamp >= 0 ? ElapsedMs(firstSpeechTimestamp, endNow) : -1;
-                            lastFirstPartialMs = currentFirstPartialMs;
-                        }
-                        lastFinalMs = finalLatencyMs;
-                    }
-                    else
-                    {
-                        emptyEndpointCount++;
-                    }
-                    finalFirstMs = currentFirstPartialMs;
-                    firstSpeechTimestamp = -1;
-                    lastSpeechTimestamp = -1;
-                    firstPartialReported = false;
-                    currentFirstPartialMs = -1;
+                    var merged = new float[pendingTurn.Count + segmentSamples.Length];
+                    pendingTurn.CopyTo(0, merged, 0, pendingTurn.Count);
+                    Array.Copy(segmentSamples, 0, merged, pendingTurn.Count, segmentSamples.Length);
+                    pendingTurn.Clear();
+                    pendingSilenceSamples = 0;
+                    combined = merged;
                 }
 
-                if (finalText.Length > 0)
+                // Smart Turn v3.2 semantic endpoint check (~12-16 ms CPU):
+                // Hold mid-sentence pauses up to 720 ms instead of cutting users off.
+                bool canHold = SmartTurnGate.IsAvailable &&
+                               combined != null &&
+                               combined.Length >= SampleRate / 2 &&
+                               combined.Length < SmartTurnMaxMergeSamples &&
+                               !(!string.IsNullOrWhiteSpace(partial) && IsInstantExactCommand(partial, Actions.MatchesKnownAppName));
+                if (canHold)
                 {
-                    if (!partialEmittedForUtterance)
-                        partials.Add(new Result(finalText, finalFirstMs, -1));
-                    finals.Add(new Result(finalText, finalFirstMs, finalLatencyMs));
+                    float endProb = SmartTurnGate.PredictEndProbability(combined);
+                    if (endProb < SmartTurnEndThreshold)
+                    {
+                        pendingTurn.AddRange(combined);
+                        pendingSilenceSamples = 0;
+                        sileroWasSpeaking = false;
+                        activeSpeech.Clear();
+                        sileroSamplesSincePartial = 0;
+                        Program.Log($"SmartTurn hold ({combined.Length / (float)SampleRate:0.00}s, endProb={endProb:0.000})");
+                        continue;
+                    }
+                    Program.Log($"SmartTurn commit ({combined.Length / (float)SampleRate:0.00}s, endProb={endProb:0.000})");
                 }
 
+                EmitFinalizedSegment(combined, partial, partials, finals);
                 sileroWasSpeaking = false;
                 activeSpeech.Clear();
                 sileroSamplesSincePartial = 0;
@@ -776,9 +799,59 @@ public sealed class SherpaAsr : IDisposable
         }
     }
 
+    void EmitFinalizedSegment(float[] segmentSamples, string parakeetDraft, List<Result> partials, List<Result> finals)
+    {
+        string finalText = segmentSamples != null && segmentSamples.Length >= MinSpeechSamples
+            ? DecodeFinalOrPartial(segmentSamples, allowCloud: true, lastParakeet: parakeetDraft)
+            : "";
+
+        long endNow = Stopwatch.GetTimestamp();
+        double finalFirstMs, finalLatencyMs = -1;
+        lock (stateGate)
+        {
+            endpointCount++;
+            if (lastSpeechTimestamp >= 0) finalLatencyMs = ElapsedMs(lastSpeechTimestamp, endNow);
+            if (finalText.Length > 0)
+            {
+                if (!firstPartialReported)
+                {
+                    firstPartialReported = true;
+                    currentFirstPartialMs = firstSpeechTimestamp >= 0 ? ElapsedMs(firstSpeechTimestamp, endNow) : -1;
+                    lastFirstPartialMs = currentFirstPartialMs;
+                }
+                lastFinalMs = finalLatencyMs;
+            }
+            else
+            {
+                emptyEndpointCount++;
+            }
+            finalFirstMs = currentFirstPartialMs;
+            firstSpeechTimestamp = -1;
+            lastSpeechTimestamp = -1;
+            firstPartialReported = false;
+            currentFirstPartialMs = -1;
+        }
+
+        if (finalText.Length > 0)
+        {
+            if (!partialEmittedForUtterance)
+                partials.Add(new Result(finalText, finalFirstMs, -1));
+            finals.Add(new Result(finalText, finalFirstMs, finalLatencyMs));
+        }
+        partialEmittedForUtterance = false;
+    }
+
+    internal static float[] LastUtteranceAudio { get; private set; }
+
     string DecodeFinalOrPartial(float[] rawSamples, bool allowCloud, string lastParakeet = "")
     {
         if (rawSamples == null || rawSamples.Length < MinSpeechSamples) return "";
+        if (allowCloud && rawSamples.Length >= SampleRate)
+            LastUtteranceAudio = (float[])rawSamples.Clone();
+        // Zero-VRAM CAM++ speaker verification: silent no-op until user enrolls a voiceprint ("enroll my voice").
+        // Runs before Whisper/Parakeet fast-path so background YouTube/Discord voices never trigger commands.
+        if (allowCloud && SpeakerGate.IsEnrolled && !SpeakerGate.ShouldAccept(rawSamples))
+            return "";
         float[] prepared = PrepareAudio(rawSamples);
         if (prepared == null) return "";
 
@@ -1229,11 +1302,18 @@ public sealed class SherpaAsr : IDisposable
         return false;
     }
 
+    static bool HasAnyLetterOrDigit(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        foreach (char c in s) if (char.IsLetterOrDigit(c)) return true;
+        return false;
+    }
+
     internal static string FuseTranscripts(string whisperText, string parakeetText, Func<string, bool> matchesKnownApp = null)
     {
         string w = (whisperText ?? "").Trim();
         string p = (parakeetText ?? "").Trim();
-        if (w.Length == 0) return IsOutroGhost(p) ? "" : p;
+        if (w.Length == 0 || !HasAnyLetterOrDigit(w)) return (IsOutroGhost(p) || !HasAnyLetterOrDigit(p)) ? "" : p;
         bool cliche = IsShortCliche(w);
         bool outro = IsOutroGhost(w);
         bool nonAscii = HasNonAsciiLetter(w);
@@ -1305,12 +1385,16 @@ public sealed class SherpaAsr : IDisposable
             w = System.Text.RegularExpressions.Regex.Replace(w, @"^(?:note|know|not)\b", "No,", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
-        // Repair Whisper hyphenated split digits (e.g. "24-8") using Parakeet's spoken two-pair number (e.g. "twenty forty eight" -> "2048").
-        if (System.Text.RegularExpressions.Regex.IsMatch(w, @"\b\d{1,2}-\d\b"))
+        // Repair Whisper split/dropped-zero digits (e.g. "24-8", "248gamelink", "24A") using Parakeet's spoken pair number ("twenty forty eight" -> "2048").
         {
             string digits = TryExtractFourDigitSpoken(p);
-            if (digits != null)
-                w = System.Text.RegularExpressions.Regex.Replace(w, @"\b\d{1,2}-\d\b", digits);
+            if (digits != null && digits.Length == 4)
+            {
+                string collapsed = digits[1] == '0' ? $"{digits[0]}{digits[2]}{digits[3]}" : digits;
+                string rxSplit = $@"\b\d{{1,2}}-\d\b|\b{System.Text.RegularExpressions.Regex.Escape(collapsed)}(?=[a-zA-Z\s.,!?]|$)|\b{digits[0]}{digits[2]}[aA]\b";
+                if (System.Text.RegularExpressions.Regex.IsMatch(w, rxSplit))
+                    w = System.Text.RegularExpressions.Regex.Replace(w, rxSplit, digits);
+            }
         }
         // Smart command-clarity comparison: when Whisper garbles a common command word (e.g. "open the Nintab?")
         // while Parakeet hears clean English command phrasing ("open the new tab?"), prefer Parakeet.
@@ -1418,13 +1502,20 @@ public sealed class SherpaAsr : IDisposable
             "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode" or
             "turn on lightning mode" or "turn on lightning" or "turn lightning mode on" or "turn lightning on" or
             "turn off lightning mode" or "turn off lightning" or "turn lightning mode off" or "turn lightning off" or
-            "normal speed" or "go faster" or "go fastest" or "speed up" or
+            "normal speed" or "normal mode" or "go faster" or "go fastest" or "speed up" or "slow down" or
+            "volume up" or "volume down" or "turn it up" or "turn it down" or "louder" or "quieter" or
+            "mute" or "unmute" or "mute this app" or "unmute this app" or "pause" or "resume" or
+            "pause the video" or "pause the music" or "next track" or "next song" or "previous track" or "previous song" or
+            "skip halfway" or "skip halfway in the video" or "go halfway" or "take a screenshot" or "screenshot" or
+            "show desktop" or "switch window" or "alt tab" or "close tab" or "close the tab" or
             "stop" or "stop it" or "stop that" or "stop playing" or "cancel" or "cancel that" or
             "stop working" or "stop listening" or "pause listening" or "go to sleep")
             return true;
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"^(?:set|turn|put)\s+(?:the\s+)?volume(?:\s+(?:down|up))?\s+to\s+\d{1,3}(?:\s*percent)?$"))
+            return true;
         if (matchesKnownApp != null)
         {
-            var m = System.Text.RegularExpressions.Regex.Match(t, @"^(?:open|launch|focus|switch\s+to)\s+([a-z0-9][a-z0-9\s\-]{2,20})$");
+            var m = System.Text.RegularExpressions.Regex.Match(t, @"^(?:open|launch|focus|switch\s+to|close|kill)\s+([a-z0-9][a-z0-9\s\-]{2,20})$");
             if (m.Success && matchesKnownApp(m.Groups[1].Value.Trim())) return true;
         }
         return false;
@@ -1679,6 +1770,8 @@ public sealed class SherpaAsr : IDisposable
             vadFrameFill = 0;
             sileroWasSpeaking = false;
             activeSpeech.Clear();
+            pendingTurn.Clear();
+            pendingSilenceSamples = 0;
             sileroSamplesSincePartial = 0;
             preRollCount = 0;
             preRollPos = 0;

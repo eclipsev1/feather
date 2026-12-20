@@ -99,16 +99,19 @@ function setState(value){
   if(resting){setAudioLevel(0);closeEntry()}
   layout();
   if(changed){
-    play(statusLabel,[{opacity:.3},{opacity:1}],165);
-    if(state==='interrupted')play(orb,[{scale:.92},{scale:1}],145);
-    if(state==='success')play(orb,[{scale:1},{scale:1.085},{scale:1}],410);
+    play(statusLabel,[{opacity:.28,transform:'translateY(2px)'},{opacity:1,transform:'translateY(0)'}],180);
+    if(state==='interrupted')play(orb,[{scale:.92},{scale:1}],155);
+    if(state==='success')play(orb,[{scale:1},{scale:1.10},{scale:1}],420);
     emit('state',{state});
   }
   return true;
 }
 function setAction(description){
-  model.action=String(description??'').trim();
+  const next=String(description??'').trim();
+  const changed=next!==model.action;
+  model.action=next;
   setState('acting');
+  if(changed&&next)play(statusLabel,[{opacity:.35,transform:'translateY(1.5px)'},{opacity:1,transform:'translateY(0)'}],170);
 }
 function interrupt(){
   closeEntry();
@@ -122,13 +125,15 @@ function closeEntry(){
   statusLabel.hidden=false;
   layout();
 }
+let openedAt=0;
 function enter(){
   if(!field.hidden){closeEntry();return}
   if(stopButton.classList.contains('resume'))setState('listening');
+  openedAt=performance.now();
   statusLabel.hidden=true;field.hidden=false;layout();field.focus({preventScroll:true});
 }
 field.oninput=layout;
-field.onblur=closeEntry;
+field.onblur=()=>{if(performance.now()-openedAt<260){field.focus({preventScroll:true});return}closeEntry()};
 field.onkeydown=e=>{
   if(e.key==='Enter'&&!e.isComposing){
     const text=field.value.trim();
