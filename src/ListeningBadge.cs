@@ -10,10 +10,9 @@ internal sealed class ListeningBadge : IDisposable
 {
     internal const int Size = 100;
     const int Center = Size / 2;
-    const int TextureSize = 60;
+    const int OrbDrawSize = 54;
 
-    sealed record Tokens(float CenterY, double Radius, double[][] Harmonics, string[] Blue,
-        string[] Gold, int PillTop, int PillWidth, int PillHeight, string Surface, string Font,
+    sealed record Tokens(float CenterY, int PillTop, int PillWidth, int PillHeight, string Surface, string Font,
         float TypeSize, int ControlOffset, int ControlSize, string Control, string Ink);
     internal sealed record Timing(int Attack, int Release, int Breath, int FastBreath,
         int Pulse, int Ring, int Caption);
@@ -28,8 +27,8 @@ internal sealed class ListeningBadge : IDisposable
     internal static readonly Timing Motion = Read<Timing>("motion");
     static readonly float PillY = Spec.PillTop + Spec.PillHeight / 2f;
     static readonly float ButtonX = Center + Spec.ControlOffset;
-    readonly Bitmap pearl = MakePearl(Spec.Blue);
-    readonly Bitmap amber = MakePearl(Spec.Gold);
+    static readonly ImageAttributes AmberTint = BuildAmberTint();
+    readonly Bitmap orbArt = LoadFeatherArt();
     readonly Font font = new(Spec.Font, Spec.TypeSize, GraphicsUnit.Pixel);
     readonly SolidBrush surface = new(ColorTranslator.FromHtml(Spec.Surface));
     readonly SolidBrush button = new(ColorTranslator.FromHtml(Spec.Control));
@@ -43,6 +42,31 @@ internal sealed class ListeningBadge : IDisposable
     // The 16 px icon gets a full 28 px target; don't steal input from the desktop outside the pill.
     internal static bool OnButton(float x, float y) =>
         Math.Abs(x - ButtonX) <= 14 && Math.Abs(y - PillY) <= 14;
+
+    static Bitmap LoadFeatherArt()
+    {
+        try
+        {
+            string file = Path.Combine(AppContext.BaseDirectory, "ui", "assets", "App.png");
+            return File.Exists(file) ? new Bitmap(file) : null;
+        }
+        catch { return null; }
+    }
+
+    static ImageAttributes BuildAmberTint()
+    {
+        var attrs = new ImageAttributes();
+        var matrix = new ColorMatrix(new[]
+        {
+            new[] { 1.15f, 0.28f, 0.05f, 0f, 0f },
+            new[] { 0.45f, 0.78f, 0.12f, 0f, 0f },
+            new[] { 0.08f, 0.16f, 0.22f, 0f, 0f },
+            new[] { 0f,    0f,    0f,    1f, 0f },
+            new[] { 0.12f, 0.05f, 0f,    0f, 1f },
+        });
+        attrs.SetColorMatrix(matrix);
+        return attrs;
+    }
 
     internal void Draw(Graphics g, float scale, string label, bool resume, bool fast,
         float phase, float level, float pulse, bool hover, bool pressed)
@@ -71,75 +95,44 @@ internal sealed class ListeningBadge : IDisposable
             g.FillPath(ink, stop);
         }
 
-        // Move the shell independently so the pointer and stop target stay anchored.
+        // Render Feather's own orb art (never a scalloped cloud or pointer logo).
         var state = g.Save();
         float wave = MathF.Sin(phase);
         float swell = 1 + 0.014f * wave + 0.065f * level + 0.05f * pulse;
         g.TranslateTransform(Center, Spec.CenterY);
-        g.RotateTransform(4 * wave + 9 * level);
-        g.ScaleTransform(swell, swell + 0.035f * level);
+        g.RotateTransform(2.5f * wave + 6f * level);
+        g.ScaleTransform(swell, swell + 0.025f * level);
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.PixelOffsetMode = PixelOffsetMode.Half;
-        g.DrawImage(fast ? amber : pearl, -TextureSize / 2, -TextureSize / 2, TextureSize, TextureSize);
+        var dest = new Rectangle(-OrbDrawSize / 2, -OrbDrawSize / 2, OrbDrawSize, OrbDrawSize);
+        if (orbArt != null)
+        {
+            if (fast) g.DrawImage(orbArt, dest, 0, 0, orbArt.Width, orbArt.Height, GraphicsUnit.Pixel, AmberTint);
+            else g.DrawImage(orbArt, dest);
+        }
+        else
+        {
+            DrawFallbackFeather(g, fast);
+        }
         g.Restore(state);
-
-        g.TranslateTransform(Center, Spec.CenterY);
-        using var cursor = new GraphicsPath();
-        cursor.AddBezier(-7.3f, -3.1f, -8.5f, -7, -5.7f, -9.4f, -2.1f, -8);
-        cursor.AddLine(-2.1f, -8, 6.5f, -4.7f);
-        cursor.AddBezier(6.5f, -4.7f, 10.3f, -3.2f, 10.1f, 1.4f, 6.4f, 2.4f);
-        cursor.AddBezier(6.4f, 2.4f, 3, 3.1f, 3, 3.1f, 2.4f, 6.4f);
-        cursor.AddBezier(2.4f, 6.4f, 1.7f, 10.5f, -3.3f, 10.8f, -4.6f, 6.7f);
-        cursor.CloseFigure();
-        using var core = new LinearGradientBrush(new PointF(-7, -8), new PointF(4, 9),
-            fast ? Color.FromArgb(94, 63, 27) : Color.FromArgb(58, 71, 83),
-            fast ? Color.FromArgb(66, 42, 19) : Color.FromArgb(41, 51, 65));
-        g.FillPath(core, cursor);
     }
 
-    // Fit the six scallops once at 4x, rather than scaling up a cutout of the screenshot.
-    static Bitmap MakePearl(string[] palette)
+    static void DrawFallbackFeather(Graphics g, bool fast)
     {
-        var stops = palette.Select(ColorTranslator.FromHtml).ToArray();
-        double[] heights = { -22, -12, 0, 9, 23 };
-        const int density = 4;
-        var texture = new Bitmap(TextureSize * density, TextureSize * density, PixelFormat.Format32bppPArgb);
-        for (int j = 0; j < texture.Height; j++)
-        {
-            double y = (j + 0.5) / density - TextureSize / 2;
-            int band = 0;
-            while (band < stops.Length - 2 && y > heights[band + 1]) band++;
-            double t = Math.Clamp((y - heights[band]) / (heights[band + 1] - heights[band]), 0, 1);
-            var a = stops[band];
-            var b = stops[band + 1];
-            for (int i = 0; i < texture.Width; i++)
-            {
-                double x = (i + 0.5) / density - TextureSize / 2;
-                double theta = 6 * Math.Atan2(y, x);
-                double radius = Spec.Radius;
-                for (int k = 0; k < Spec.Harmonics.Length; k++)
-                {
-                    var term = Spec.Harmonics[k];
-                    radius += term[0] * Math.Cos((k + 1) * theta + term[1]);
-                }
-                double d = Math.Sqrt(x * x + y * y);
-                double edge = radius - d;
-                if (edge < -1) continue;
-                double alpha = Math.Clamp(0.5 + edge * 0.66, 0, 1);
-                double rim = Math.Clamp((d - 14) / 12, 0, 1);
-                double light = 0.46 * rim * rim + 0.14 * Math.Clamp(1 - edge / 5, 0, 1);
-                int Channel(int lo, int hi) => (int)Math.Round((lo + (hi - lo) * t) * (1 - light) + 255 * light);
-                texture.SetPixel(i, j, Color.FromArgb((int)(255 * alpha),
-                    Channel(a.R, b.R), Channel(a.G, b.G), Channel(a.B, b.B)));
-            }
-        }
-        return texture;
+        float r = OrbDrawSize * 0.46f;
+        using var bg = new LinearGradientBrush(new PointF(0, -r), new PointF(0, r),
+            fast ? Color.FromArgb(255, 224, 130) : Color.FromArgb(121, 207, 255),
+            fast ? Color.FromArgb(230, 145, 55) : Color.FromArgb(134, 150, 255));
+        g.FillEllipse(bg, -r, -r, 2 * r, 2 * r);
+        using var pen = new Pen(Color.FromArgb(230, 17, 35, 57), 2.4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        g.DrawBezier(pen, -9f, 11f, -3f, 2f, 3f, -5f, 10f, -11f);
+        g.DrawBezier(pen, -5f, 4f, -1f, -6f, 5f, -10f, 10f, -11f);
+        g.DrawBezier(pen, -5f, 4f, 4f, 3f, 8f, -3f, 10f, -11f);
     }
 
     public void Dispose()
     {
-        pearl.Dispose();
-        amber.Dispose();
+        orbArt?.Dispose();
         font.Dispose();
         surface.Dispose();
         button.Dispose();

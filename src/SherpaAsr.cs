@@ -1140,6 +1140,11 @@ public sealed class SherpaAsr : IDisposable
         lastParakeetCorroborated = false;
         string finalText = voicedSamples >= MinSpeechSamples ? DecodeFinalOrPartial(slice, allowCloud: true, lastParakeet: partial) : "";
         bool parakeetCorroborated = lastParakeetCorroborated && uttMaxRms >= 0.010F;
+        if (finalText.Length > 0 && !parakeetCorroborated && uttAvgRms < 0.0030F && uttMaxRms < 0.015F)
+        {
+            Program.Log($"asr dropped faint rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
+            finalText = "";
+        }
         if (finalText.Length > 0 && !parakeetCorroborated && IsLikelyHallucination(finalText, uttAvgRms, uttMaxRms, noiseFloorRms))
         {
             Program.Log($"asr dropped hallucination rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
@@ -1241,7 +1246,15 @@ public sealed class SherpaAsr : IDisposable
         if (cliche && !TranscriptsAgree(w, p) && p.Length <= 12) return "";
         if (HasRepeatedPhrase(w) && !HasRepeatedPhrase(p)) return IsBackchannelOrFiller(p) ? "" : p;
         if (wBare == "you" && StripPunctLower(p) != "you") return "";
-        if (p.Length == 0) return w;
+        if (p.Length == 0)
+            return wBare is "im" or "i" or "ive" or "id" or "ill" or "youre" or "thats" or "its" or "and" or "but" or "so" or "the" ? "" : w;
+
+        // If Parakeet heard a crisp directed request while Whisper drifted into self-monologue on the same tail
+        // (e.g. "Can you actually go to Brave Browser and open YouTube?" vs "I think I should go to Brave browser..."), keep Parakeet.
+        if (TranscriptsAgree(w, p) &&
+            System.Text.RegularExpressions.Regex.IsMatch(p, @"^(?:(?:can|could|would|will)\s+you|please\s+(?:open|go|type|write|click|search|play|close|scroll|switch)|(?:open|go\s+to|type|write|click|search|play|close|scroll|switch\s+to))\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(w, @"^(?:i\s+(?:think|should|guess|just|want|mean)|you\s+think|maybe\s+i)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            return p;
 
         // If Parakeet clearly heard an app name installed/open on this PC while Whisper misheard a command verb/object
         // (e.g. "I'll be in helium." vs Whisper "Open kill him.", or "Open helium." vs "You can kill him."), prefer Parakeet
@@ -1332,7 +1345,7 @@ public sealed class SherpaAsr : IDisposable
         string bare = StripPunctLower(text);
         if (bare.Length < 8) return false;
         string[] w = bare.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        for (int n = 1; n <= 5; n++)
+        for (int n = 1; n <= 12; n++)
         {
             for (int i = 0; i + n * 3 <= w.Length; i++)
             {
@@ -1409,7 +1422,7 @@ public sealed class SherpaAsr : IDisposable
             "subscribe" or "okay" or "ok" or "yeah" or "yes" or "no" or "huh" or "oh" or "ah" or "uh" or "um" or
             "hmm" or "wow" or "whoa" or "hello" or "hey" or "hi" or "music" or "silence" or "applause" or
             "ill see you next time" or "see you next time" or "see you in the next video" or "see you soon" or
-            "take care" or "have a good one" or "i dont know" or "im not sure")
+            "take care" or "have a good one" or "i dont know" or "im not sure" or "im sorry" or "sorry")
             return true;
         return text != null && text.Contains('\n') && IsRepeatedCliche(text);
     }

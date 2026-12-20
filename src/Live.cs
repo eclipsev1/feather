@@ -96,7 +96,7 @@ internal sealed class LiveContext : IDisposable
                 byte[] image = await Task.Run(() =>
                 {
                     using var bitmap = capture();
-                    return EncodeJpeg(bitmap, 768, 76);
+                    return EncodeJpeg(bitmap, 1280, 80);
                 }, ct);
                 if (ct.IsCancellationRequested || sharing != session) break;
                 if (latest == null || !image.AsSpan().SequenceEqual(latest))
@@ -196,7 +196,10 @@ internal sealed class LiveContext : IDisposable
             var screenSession = sharing;
             byte[] image = screenSession == null ? null : latest ?? await screenSession.FirstFrame.Task.WaitAsync(ct);
             bool onDemandScreen = false;
-            // Always attach a fresh live screenshot (~2 ms JPEG encode) so Feather always sees the desktop
+            Task<List<UiaBridge.ElementInfo>> uiaTask = current.Final && Actions.ForegroundWindowOverride == null
+                ? UiaBridge.ListAsync(Actions.ForegroundWindow(), 48, ct)
+                : Task.FromResult(new List<UiaBridge.ElementInfo>());
+            // Always attach a fresh live screenshot (~5 ms JPEG encode) so Feather always sees crisp on-screen text
             // without requiring a separate Screen Share toggle.
             if (image == null && capture != null)
             {
@@ -205,7 +208,7 @@ internal sealed class LiveContext : IDisposable
                     image = await Task.Run(() =>
                     {
                         using var bitmap = capture();
-                        return bitmap == null ? null : EncodeJpeg(bitmap, 640, 66);
+                        return bitmap == null ? null : EncodeJpeg(bitmap, 1280, 82);
                     }, ct);
                     onDemandScreen = image != null;
                 }
@@ -217,10 +220,25 @@ internal sealed class LiveContext : IDisposable
             try { recent = AgentLoop.FormatRecentTurns(); } catch { }
             string openApps = "";
             try { openApps = Actions.ListOpenApps(); } catch { }
+            string uiLabels = "";
+            try
+            {
+                var els = await uiaTask.ConfigureAwait(false);
+                if (els != null && els.Count > 0)
+                {
+                    var names = els.Select(e => (e.Name ?? "").Trim().Replace('\r', ' ').Replace('\n', ' '))
+                        .Where(s => s.Length > 0 && s.Length <= 60).Distinct(StringComparer.OrdinalIgnoreCase).Take(32);
+                    uiLabels = string.Join(" | ", names);
+                    if (uiLabels.Length > 900) uiLabels = uiLabels.Substring(0, 900);
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
             string audio = voice.PlaybackText;
             var promptSb = new StringBuilder();
             if (recent.Length > 0 && recent != "none") promptSb.Append("Recent chat:\n").Append(recent).Append('\n');
             if (openApps.Length > 0 && openApps != "none") promptSb.Append("Open apps: ").Append(openApps).Append('\n');
+            if (uiLabels.Length > 0) promptSb.Append("Visible UI labels (exact text): ").Append(uiLabels).Append('\n');
             if (audio.Length > 0) promptSb.Append("Computer audio (context only): ").Append(audio).Append('\n');
             promptSb.Append("User: ").Append(current.Text);
             string prompt = promptSb.ToString();
@@ -344,7 +362,7 @@ internal sealed class LiveContext : IDisposable
         using var scaled = new Bitmap(w, h, PixelFormat.Format24bppRgb);
         using (var g = Graphics.FromImage(scaled))
         {
-            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.DrawImage(src, 0, 0, w, h);
         }

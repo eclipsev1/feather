@@ -464,6 +464,60 @@ internal sealed class FeatherWidget : Form
         var previous = Region;
         Region = shape;
         previous?.Dispose();
+        UpdateCachedVisual();
+    }
+
+    readonly object visualGate = new();
+    Rectangle cachedBounds;
+    bool cachedVisible;
+    float cachedScale = 1f;
+    int cachedPillWidth = 84;
+
+    void UpdateCachedVisual()
+    {
+        lock (visualGate)
+        {
+            cachedBounds = Bounds;
+            cachedVisible = Visible;
+            cachedScale = scaleFactor > 0 ? scaleFactor : 1f;
+            cachedPillWidth = pillWidth > 0 ? pillWidth : 84;
+        }
+    }
+
+    internal bool ContainsVisual(int screenX, int screenY)
+    {
+        Rectangle b;
+        bool vis;
+        float s;
+        int pwCss;
+        lock (visualGate) { b = cachedBounds; vis = cachedVisible; s = cachedScale; pwCss = cachedPillWidth; }
+        if (!vis || !b.Contains(screenX, screenY)) return false;
+        float lx = screenX - b.Left, ly = screenY - b.Top;
+        float cx = b.Width / 2f, cy = b.Height / 2f;
+        // Orb circle (~54 px centered vertically above the pill) + pill capsule.
+        float orbCx = cx, orbCy = cy - (WidgetHeight / 2f - 27f) * s, orbR = (OrbSize / 2f + 2f) * s;
+        float dx = lx - orbCx, dy = ly - orbCy;
+        if (dx * dx + dy * dy <= orbR * orbR) return true;
+        float pw = pwCss * s, ph = PillHeight * s;
+        return lx >= cx - pw / 2f - 2f && lx <= cx + pw / 2f + 2f &&
+               ly >= cy + 10f * s - 2f && ly <= cy + 10f * s + ph + 2f;
+    }
+
+    internal string VisualBoundsSummary()
+    {
+        lock (visualGate) return $"bounds={cachedBounds} vis={cachedVisible} pill={cachedPillWidth}";
+    }
+
+    protected override void OnLocationChanged(EventArgs e)
+    {
+        base.OnLocationChanged(e);
+        UpdateCachedVisual();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        UpdateCachedVisual();
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -486,6 +540,7 @@ internal sealed class FeatherWidget : Form
         base.OnVisibleChanged(e);
         if (Visible && !placed) RestoreOrPlaceTopCenter();
         if (Visible) ApplyShape();
+        UpdateCachedVisual();
     }
 
     protected override void WndProc(ref Message m)

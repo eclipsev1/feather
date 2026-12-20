@@ -328,8 +328,8 @@ internal static class AgentLoop
                     : Task.FromResult(new List<UiaBridge.ElementInfo>());
                 using Bitmap shot = Actions.CaptureScreen();
                 byte[] beforeThumb = DownsampleGray(shot);
-                int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 704;
-                int imgQuality = lastBatchWasArrows ? 60 : 65;
+                int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 1024;
+                int imgQuality = lastBatchWasArrows ? 60 : 78;
                 byte[] jpeg;
                 string inspectNote = "";
                 if (pendingInspectCrop is Rectangle ir && ir.Width >= 20 && ir.Height >= 20)
@@ -575,6 +575,7 @@ internal static class AgentLoop
                                     Overlay.I?.Annotate(cx, cy);
                                     Program.Log($"pointer {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 32)}' -> ({cx},{cy})");
                                 }
+                                if (!pointOnly) focusedAddressBar = IsAddressBarElement(foreground, el);
                                 anyAction = true;
                                 batchMutated |= !pointOnly;
                                 consecutiveFailures = 0;
@@ -586,13 +587,6 @@ internal static class AgentLoop
                             case "type_id":
                             {
                                 if (string.IsNullOrEmpty(act.Text)) { AddHistory(recentHistory, $"{executedCount}) empty text"); break; }
-                                if (!userAskedType)
-                                {
-                                    const string clarify = "Did you want me to type that, or do something else?";
-                                    RecordTurn(goal, clarify);
-                                    AnnotationBoard.I?.ShowResponse(clarify);
-                                    return clarify;
-                                }
                                 if (act.Id < 1 || act.Id > uiElements.Count)
                                 {
                                     AddHistory(recentHistory, $"{executedCount}) invalid id {act.Id}");
@@ -600,6 +594,14 @@ internal static class AgentLoop
                                     break;
                                 }
                                 var el = uiElements[act.Id - 1];
+                                bool isAddrBar = IsAddressBarElement(foreground, el);
+                                if (!userAskedType && !(isAddrBar && AllowsNavigate(effectiveGoal)))
+                                {
+                                    const string clarify = "Did you want me to type that, or do something else?";
+                                    RecordTurn(goal, clarify);
+                                    AnnotationBoard.I?.ShowResponse(clarify);
+                                    return clarify;
+                                }
                                 bool setOk = Actions.ForegroundWindowOverride == null &&
                                              await UiaBridge.TrySetElementValueAsync(foreground, el, act.Text, sct).ConfigureAwait(false);
                                 if (!setOk)
@@ -615,9 +617,9 @@ internal static class AgentLoop
                                     Actions.GlideTo(safePt.Value.x, safePt.Value.y, fastRun ? 30 : 55, sct);
                                     Actions.ClickAt(safePt.Value.x, safePt.Value.y, false, 1, sct);
                                     Actions.TypeText(act.Text, 0, sct);
-                                    if (Regex.IsMatch(el.Name, @"address|search", RegexOptions.IgnoreCase)) focusedAddressBar = true;
+                                    if (isAddrBar || Regex.IsMatch(el.Name, @"address|search", RegexOptions.IgnoreCase)) focusedAddressBar = true;
                                 }
-                                else if (Regex.IsMatch(el.Name, @"address|search", RegexOptions.IgnoreCase)) focusedAddressBar = true;
+                                else if (isAddrBar || Regex.IsMatch(el.Name, @"address|search", RegexOptions.IgnoreCase)) focusedAddressBar = true;
                                 Program.Log($"agent type_id [{act.Id}] uia={setOk} '{Clip(el.Name, 24)}'");
                                 anyAction = true;
                                 batchMutated = true;
@@ -1498,6 +1500,17 @@ internal static class AgentLoop
     internal static bool AllowsTyping(string goal) =>
         Regex.IsMatch(goal ?? "", @"\b(?:type|write|paste|fill|put|input|message|reply|search|google|look\s+up|rename|draft|compose|send)\b", RegexOptions.IgnoreCase);
 
+    internal static bool AllowsNavigate(string goal) =>
+        Regex.IsMatch(goal ?? "", @"\b(?:open|go\s+to|visit|navigate|launch|load)\b", RegexOptions.IgnoreCase);
+
+    internal static bool IsAddressBarElement(IntPtr fg, UiaBridge.ElementInfo el)
+    {
+        if (el == null) return false;
+        if (Actions.ForegroundWindowOverride == null && !Actions.IsBrowserWindow(fg)) return false;
+        if (el.Type is not ("" or "Edit" or "ComboBox")) return false;
+        return Regex.IsMatch(el.Name ?? "", @"^(?:address(?:\s+and\s+search)?\s+bar|omnibox|url\s*bar|location\s*bar|search\s+or\s+enter\s+(?:web\s+)?address)$|\b(?:address\s+and\s+search|omnibox|url\s*bar|location\s*bar|search\s+or\s+enter\s+(?:web\s+)?address)\b", RegexOptions.IgnoreCase);
+    }
+
     internal static bool AllowsEnterAfterType(string goal) =>
         Regex.IsMatch(goal ?? "", @"\b(?:send|submit|press\s+enter|hit\s+enter|search|google|look\s+up|go\s+to|navigate|open|message|reply)\b", RegexOptions.IgnoreCase);
 
@@ -1640,9 +1653,12 @@ internal static class AgentLoop
         return null;
     }
 
-    static bool IsOnFeatherOrb(int x, int y) =>
+    internal static bool IsOnFeatherOrb(int x, int y) =>
         Overlay.I != null && Overlay.I.Visible && Overlay.I.Widget != null &&
-        Overlay.I.Widget.Visible && Overlay.I.Widget.Bounds.Contains(x, y);
+        Overlay.I.Widget.ContainsVisual(x, y);
+
+    internal static string DescribeFeatherOrb() =>
+        Overlay.I?.Widget?.VisualBoundsSummary() ?? "none";
 
     static string FormatElements(List<UiaBridge.ElementInfo> items)
     {

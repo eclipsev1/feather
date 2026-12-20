@@ -1,6 +1,6 @@
 # Third-party notices
 
-Feather's own source, `scripts/dexter/dexter_host.py`, and UI assets are MIT-licensed (see LICENSE). Models are not bundled.
+Feather's own source, `scripts/dexter/dexter_host.py`, and UI assets are MIT-licensed (see `LICENSE`). Models are not bundled.
 
 Runtime packages and assets used by the Windows app:
 
@@ -9,7 +9,7 @@ Runtime packages and assets used by the Windows app:
 - NAudio (NAudio.Wasapi, NAudio.WinMM) — MIT
 - System.Speech — MIT
 - sherpa-onnx and its .NET runtime packages — Apache-2.0
-- Feather UI artwork and cursor/icon assets — generated for this project
+- Feather UI artwork and cursor/icon assets — created for this project
 
 Local models fetched separately (see `scripts/fetch-models.ps1`):
 

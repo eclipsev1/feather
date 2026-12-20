@@ -378,29 +378,35 @@ public sealed class Brain
         // Say/type are terminal: their payload is data, never a nested command.
         // Preserve the pre-existing "tell me the time" skill, which would otherwise look like a say payload.
         string payloadCandidate = Segment(n, start, end);
-        var mWriteIn = Regex.Match(payloadCandidate, @"^(?:type|write)\s+(.+?)\s+(?:in|into|to)\s+(.+)$");
-        if (mWriteIn.Success && final)
+        bool isQuotedType = Regex.IsMatch(payloadCandidate, "^(?:type|write)\\s+[\"'“”]") ||
+                            Regex.IsMatch(payloadCandidate, @"^(?:type|write)\s+(?:open\s+)?quote\s+", RegexOptions.IgnoreCase);
+        var mWriteIn = Regex.Match(payloadCandidate, @"^(?:type|write)\s+(.+?)\s+(?:in|into|to|on|at)\s+(.+)$");
+        if (mWriteIn.Success && final && !isQuotedType)
         {
             string textToType = mWriteIn.Groups[1].Value.Trim();
             string targetPhrase = mWriteIn.Groups[2].Value.Trim();
-            // Pronoun targets ("type hi in it", "type hello in there") go to the stateful AgentLoop.
-            if (Regex.IsMatch(targetPhrase, @"^(?:it|that|there|this|the\s+(?:box|chat|field|input|window|search))\b"))
+            // Pronoun/deictic targets ("type hi in it", "type it in right there") go to the stateful AgentLoop.
+            bool deicticTarget = Regex.IsMatch(targetPhrase, @"^(?:it|that|there|this|here|(?:right|over)\s+(?:there|here)|the\b|that\b|this\b|my\b)");
+            bool pronounPayload = Regex.IsMatch(textToType, @"^(?:it|that|this|them|those)$");
+            if (!deicticTarget && !pronounPayload)
             {
-                string goal = RawFrom(n, start);
-                Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
-                return;
+                string appArg = CleanAppArg(targetPhrase);
+                string resolvedWrite = ResolveApp(appArg);
+                if (resolvedWrite != null)
+                {
+                    bool alreadyOpenWrite = WasOpenedThisUtterance(resolvedWrite);
+                    FireSync("open-type:" + resolvedWrite + ":" + textToType, ct => DoOpenAndType(resolvedWrite, textToType, ct, alreadyOpenWrite), direct);
+                    return;
+                }
             }
-            string appArg = CleanAppArg(targetPhrase);
-            string resolvedWrite = ResolveApp(appArg);
-            if (resolvedWrite != null)
-            {
-                bool alreadyOpenWrite = WasOpenedThisUtterance(resolvedWrite);
-                FireSync("open-type:" + resolvedWrite + ":" + textToType, ct => DoOpenAndType(resolvedWrite, textToType, ct, alreadyOpenWrite), direct);
-                return;
-            }
+            string goal = RawFrom(n, start);
+            Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
+            return;
         }
-        // "type in it" / "type in the chat" -> stateful visual AgentLoop (never literally type "in it").
-        if (final && Regex.IsMatch(payloadCandidate, @"^(?:type|write)\s+(?:in|into)\s+(?:it|that|there|this|the\b)"))
+        // Unquoted target-only / deictic phrases ("type in youtube", "type in the chat", "type it right there")
+        // go to the stateful visual AgentLoop — never literally type those words unless quoted.
+        if (final && !isQuotedType &&
+            Regex.IsMatch(payloadCandidate, @"^(?:type|write)\s+(?:(?:in|into|inside|on|at)\s+\S|(?:it|that|this)\s+(?:(?:right|over)\s+)?(?:there|here)\b)"))
         {
             string goal = RawFrom(n, start);
             Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
@@ -1303,8 +1309,7 @@ public sealed class Brain
                 ct.ThrowIfCancellationRequested();
                 if (pt != null)
                 {
-                    bool onOrb = Overlay.I != null && Overlay.I.Visible && Overlay.I.Widget != null &&
-                                 Overlay.I.Widget.Visible && Overlay.I.Widget.Bounds.Contains(pt.Value.x, pt.Value.y);
+                    bool onOrb = AgentLoop.IsOnFeatherOrb(pt.Value.x, pt.Value.y);
                     if (!onOrb)
                     {
                         FeatherCursor.Pulse("Clicking " + Clip(target), 1000, SpeedMode);
@@ -1329,7 +1334,7 @@ public sealed class Brain
                         if (changed && SpeedMode) Speak("done", true, ct);
                         return;
                     }
-                    Program.Log($"DoClick '{target}' skipped feather orb at ({pt.Value.x},{pt.Value.y})");
+                    Program.Log($"DoClick '{target}' skipped feather orb at ({pt.Value.x},{pt.Value.y}) ({AgentLoop.DescribeFeatherOrb()})");
                 }
             }
         }

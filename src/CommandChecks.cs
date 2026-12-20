@@ -245,6 +245,42 @@ static class CommandChecks
         Check(typedUnexpected.Count == 0 && asked.Contains("type using my keyboard", StringComparison.OrdinalIgnoreCase), test,
             "capability question was misrouted to typing: typed=" + string.Join(",", typedUnexpected) + " asked=" + asked);
 
+        // Unquoted deictic/target type must route to AgentLoop (never literally TypeText); quoted type stays literal.
+        var prevChat = Model.ChatOverride;
+        var prevClick = Actions.ClickAtOverride;
+        var prevType = Actions.TypeTextOverride;
+        int agentCalls = 0;
+        typedUnexpected.Clear();
+        Actions.TypeTextOverride = (txt, _, _) => typedUnexpected.Add(txt);
+        Actions.ClickAtOverride = (_, _, _, _, _) => { };
+        Model.ChatOverride = (_, _, _, _) => { agentCalls++; return Task.FromResult(("{\"action\":\"done\",\"summary\":\"ok\"}", 5.0)); };
+        try
+        {
+            foreach (string phrase in new[]
+            {
+                "type in example",
+                "type it in right there",
+                "type it right there",
+                "type cats in example",
+                "No, I meant type in example."
+            })
+            {
+                brain.Submit(phrase);
+                WaitIdle(brain, test);
+            }
+            Check(typedUnexpected.Count == 0, test, "deictic/target type typed literally: " + string.Join(" | ", typedUnexpected));
+            Check(agentCalls >= 5, test, "expected >=5 AgentLoop calls for deictic type, got " + agentCalls);
+            brain.Submit("type \"in example\"");
+            WaitIdle(brain, test);
+            Check(typedUnexpected.Count == 1 && typedUnexpected[0] == "in example", test, "quoted literal type broke: " + string.Join(",", typedUnexpected));
+        }
+        finally
+        {
+            Model.ChatOverride = prevChat;
+            Actions.ClickAtOverride = prevClick;
+            Actions.TypeTextOverride = prevType;
+        }
+
         // Agent safety guards: never allow unprompted typing or unprompted Enter after type.
         Check(!AgentLoop.AllowsTyping("Delete the use of my keyboard."), test, "AllowsTyping allowed delete command");
         Check(!AgentLoop.AllowsTyping("Okay, save, hello, I have a feather."), test, "AllowsTyping allowed save/hello");
@@ -252,6 +288,10 @@ static class CommandChecks
         Check(!AgentLoop.AllowsEnterAfterType("type hi in the chat box"), test, "AllowsEnterAfterType allowed unprompted enter");
         Check(AgentLoop.AllowsEnterAfterType("send hi in chat"), test, "AllowsEnterAfterType blocked explicit send");
         Check(AgentLoop.AllowsEnterAfterType("search cats on google"), test, "AllowsEnterAfterType blocked search");
+        Check(AgentLoop.AllowsNavigate("open example site"), test, "AllowsNavigate missed open");
+        Check(!AgentLoop.AllowsNavigate("click close"), test, "AllowsNavigate falsely matched close");
+        Check(AgentLoop.IsAddressBarElement(IntPtr.Zero, new UiaBridge.ElementInfo { Name = "Address and search bar", Type = "Edit" }), test, "address bar not recognized");
+        Check(!AgentLoop.IsAddressBarElement(IntPtr.Zero, new UiaBridge.ElementInfo { Name = "Billing address", Type = "Edit" }), test, "Billing address falsely matched address bar");
         Check(!AgentLoop.AllowsKillApp("open notepad and type hello"), test, "AllowsKillApp allowed unprompted kill");
         Check(AgentLoop.AllowsKillApp("close discord"), test, "AllowsKillApp blocked close");
 
@@ -332,6 +372,10 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Oh no! I'm confused! I'm confused! I'm confused!", "Oh, yeah.") == "", test, "Whisper repetition loop leak (10:07:42)");
         Check(SherpaAsr.FuseTranscripts("Thank you.\n Thank you.", "Yeah.") == "", test, "newline repeated cliche leak (10:14:55)");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Okay, I don't know.") == "", test, "Thank you + unrelated phrase leak (10:15:03)");
+        Check(SherpaAsr.FuseTranscripts("I'm", "") == "", test, "dangling 'I'm' leak (10:49:18)");
+        Check(SherpaAsr.FuseTranscripts("I think I should go to the browser and open the site.", "Can you actually go to the browser and open the site?") == "Can you actually go to the browser and open the site?", test, "Parakeet request lost to Whisper drift (10:49:09)");
+        Check(SherpaAsr.HasRepeatedPhrase("I'm not sure how to do this. I'm not sure how to do this. I'm not sure how to do this."), test, "7-word repetition loop leak (10:51:39)");
+        Check(SherpaAsr.IsShortCliche("I'm sorry."), test, "I'm sorry cliche missed (10:51:19)");
         Check(SherpaAsr.IsInstantExactCommand("Open helium", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)), test, "Parakeet fast-path missed Open helium");
         Check(SherpaAsr.IsInstantExactCommand("Scroll down"), test, "Parakeet fast-path missed Scroll down");
         Check(!SherpaAsr.IsInstantExactCommand("Stop when you reach 1000"), test, "Parakeet fast-path must not grab conditional stop");
