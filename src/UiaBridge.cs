@@ -56,7 +56,7 @@ internal static class UiaBridge
     internal static async Task<List<ElementInfo>> ListAsync(IntPtr foreground, int max = 36, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => ListCore(foreground, max), 220, ct), ct).ConfigureAwait(false)
+        return await Task.Run(() => OnMta(() => ListCore(foreground, max), 150, ct), ct).ConfigureAwait(false)
             ?? new List<ElementInfo>();
     }
 
@@ -80,9 +80,24 @@ internal static class UiaBridge
             typeCond,
             new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
             new PropertyCondition(AutomationElement.IsEnabledProperty, true));
+        // Fetch all properties in ONE cross-process COM snapshot instead of ~6 RPCs per element.
+        var cacheReq = new CacheRequest
+        {
+            TreeScope = TreeScope.Element,
+            AutomationElementMode = AutomationElementMode.Full
+        };
+        cacheReq.Add(AutomationElement.ControlTypeProperty);
+        cacheReq.Add(AutomationElement.IsOffscreenProperty);
+        cacheReq.Add(AutomationElement.IsEnabledProperty);
+        cacheReq.Add(AutomationElement.IsPasswordProperty);
+        cacheReq.Add(AutomationElement.NameProperty);
+        cacheReq.Add(AutomationElement.BoundingRectangleProperty);
         AutomationElementCollection all;
-        try { all = root.FindAll(TreeScope.Descendants, filter); }
-        catch { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+        using (cacheReq.Activate())
+        {
+            try { all = root.FindAll(TreeScope.Descendants, filter); }
+            catch { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+        }
         int count = Math.Min(all.Count, 240);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var vs = Actions.VirtualScreen;
@@ -92,13 +107,14 @@ internal static class UiaBridge
             try { e = all[i]; } catch { continue; }
             try
             {
-                var type = e.Current.ControlType;
-                if (e.Current.IsOffscreen || !e.Current.IsEnabled || e.Current.IsPassword) continue;
-                string name = (e.Current.Name ?? "").ReplaceLineEndings(" ").Trim();
+                var cur = e.Cached;
+                var type = cur.ControlType;
+                if (cur.IsOffscreen || !cur.IsEnabled || cur.IsPassword) continue;
+                string name = (cur.Name ?? "").ReplaceLineEndings(" ").Trim();
                 if (name.Length == 0 && type == ControlType.Edit) name = "text field";
                 if (name.Length == 0) continue;
                 if (name.Length > 52) name = name[..51] + "…";
-                System.Windows.Rect r = e.Current.BoundingRectangle;
+                System.Windows.Rect r = cur.BoundingRectangle;
                 if (double.IsInfinity(r.Width) || double.IsNaN(r.Width) || double.IsInfinity(r.Height) || double.IsNaN(r.Height) || r.Width < 6 || r.Height < 6) continue;
                 int rx = (int)Math.Round(r.X), ry = (int)Math.Round(r.Y), rw = (int)Math.Round(r.Width), rh = (int)Math.Round(r.Height);
                 int cx = rx + rw / 2, cy = ry + rh / 2;

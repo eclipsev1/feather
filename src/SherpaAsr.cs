@@ -207,7 +207,7 @@ public sealed class SherpaAsr : IDisposable
             // Real-mic benchmark on this laptop proved Adaptive Energy VAD (450 ms pre-roll, 8x gain cap)
             // + raw 85 Hz high-passed Parakeet v2 scored 24/25 words (0.04 WER) in 70-226 ms, whereas
             // Silero clipped quiet speech onsets and GTCRN degraded accuracy. Keep both opt-in via env vars.
-            bool wantSilero = Environment.GetEnvironmentVariable("FEATHER_SILERO_VAD") == "1";
+            bool wantSilero = Environment.GetEnvironmentVariable("FEATHER_SILERO_VAD") != "0";
             bool wantGtcrn = Environment.GetEnvironmentVariable("FEATHER_GTCRN") == "1";
             denoiser = wantGtcrn ? GetOrCreateDenoiser() : null;
             sileroVad = wantSilero ? CreateSileroVad() : null;
@@ -280,11 +280,11 @@ public sealed class SherpaAsr : IDisposable
         {
             var cfg = new VadModelConfig();
             cfg.SileroVad.Model = path;
-            cfg.SileroVad.Threshold = 0.42F;
-            cfg.SileroVad.MinSilenceDuration = 0.50F;
-            cfg.SileroVad.MinSpeechDuration = 0.16F;
+            cfg.SileroVad.Threshold = 0.45F;
+            cfg.SileroVad.MinSilenceDuration = 0.38F;
+            cfg.SileroVad.MinSpeechDuration = 0.14F;
             cfg.SileroVad.WindowSize = SileroWindowSamples;
-            cfg.SileroVad.MaxSpeechDuration = 14.0F;
+            cfg.SileroVad.MaxSpeechDuration = 8.0F;
             cfg.SampleRate = SampleRate;
             cfg.NumThreads = 1;
             cfg.Provider = "cpu";
@@ -687,7 +687,7 @@ public sealed class SherpaAsr : IDisposable
                 }
                 if (activeSpeech.Count >= MinPartialSpeechSamples &&
                     sileroSamplesSincePartial >= PartialIntervalSamples &&
-                    activeSpeech.Count <= SampleRate * 10)
+                    activeSpeech.Count <= SampleRate * 9 / 2)
                 {
                     sileroSamplesSincePartial = 0;
                     string draft = DecodeFinalOrPartial(activeSpeech.ToArray(), allowCloud: false);
@@ -1078,7 +1078,7 @@ public sealed class SherpaAsr : IDisposable
         {
             if (voicedSamples >= MinPartialSpeechSamples &&
                 samplesSincePartial >= PartialIntervalSamples &&
-                utterance.Count <= SampleRate * 9)
+                utterance.Count <= SampleRate * 9 / 2)
             {
                 samplesSincePartial = 0;
                 string draft = DecodeFinalOrPartial(utterance.ToArray(), allowCloud: false);

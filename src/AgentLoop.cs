@@ -1248,10 +1248,21 @@ internal static class AgentLoop
     {
         string[] order = BuildReflexOrder(emittedArrows);
         var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Rectangle fgRect = Rectangle.Empty;
+        if (Actions.ForegroundWindowOverride == null && Actions.WindowRect(expectedFg, out var wr))
+        {
+            var r = new Rectangle(wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top);
+            if (r.Width >= 100 && r.Height >= 100) fgRect = r;
+        }
         byte[] currentThumb = startThumb;
+        if (fgRect.Width >= 100)
+        {
+            using Bitmap b0 = Actions.CaptureRegion(fgRect);
+            currentThumb = DownsampleGray(b0);
+        }
         var sw = Stopwatch.StartNew();
         int moves = 0, presses = 0, primaryToggle = 0;
-        while (moves < 12 && presses < 16 && sw.ElapsedMilliseconds < 2200 && PendingHints.IsEmpty && !ct.IsCancellationRequested)
+        while (moves < 16 && presses < 20 && sw.ElapsedMilliseconds < 2200 && PendingHints.IsEmpty && !ct.IsCancellationRequested)
         {
             if (Actions.ForegroundWindowOverride == null)
             {
@@ -1267,8 +1278,8 @@ internal static class AgentLoop
 
             if (!Actions.PressKey(key, ct)) break;
             presses++;
-            await Task.Delay(28, ct).ConfigureAwait(false);
-            using Bitmap after = Actions.CaptureScreen();
+            await Task.Delay(18, ct).ConfigureAwait(false);
+            using Bitmap after = fgRect.Width >= 100 ? Actions.CaptureRegion(fgRect) : Actions.CaptureScreen();
             byte[] nextThumb = DownsampleGray(after);
             double delta = FrameDelta(currentThumb, nextThumb);
             if (delta >= 0.0025)

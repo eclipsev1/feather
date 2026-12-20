@@ -178,7 +178,7 @@ internal static class CodexClient
         catch { }
     }
 
-    internal static async Task<(string text, double ms)> TryChatAsync(string system, string user, byte[] jpeg, CancellationToken ct, bool jsonFormat = true)
+    internal static async Task<(string text, double ms)> TryChatAsync(string system, string user, byte[] jpeg, CancellationToken ct, bool jsonFormat = true, Action<string> onDelta = null)
     {
         if (!IsEnabled || Environment.TickCount64 < Interlocked.Read(ref cooldownUntil))
             return ("", 0);
@@ -264,6 +264,7 @@ internal static class CodexClient
 
             var sb = new StringBuilder();
             long inTok = 0, cachedTok = 0, outTok = 0;
+            double ttftMs = -1;
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadlineCts.CancelAfter(TimeSpan.FromSeconds(40));
 
@@ -292,7 +293,13 @@ internal static class CodexClient
                     else if (method == "item/agentMessage/delta" && prms.ValueKind == JsonValueKind.Object &&
                              prms.TryGetProperty("delta", out var dEl) && dEl.ValueKind == JsonValueKind.String)
                     {
-                        sb.Append(dEl.GetString());
+                        string piece = dEl.GetString();
+                        if (!string.IsNullOrEmpty(piece))
+                        {
+                            if (ttftMs < 0) ttftMs = sw.Elapsed.TotalMilliseconds;
+                            sb.Append(piece);
+                            onDelta?.Invoke(piece);
+                        }
                     }
                     else if (method == "thread/tokenUsage/updated" && prms.ValueKind == JsonValueKind.Object &&
                              prms.TryGetProperty("tokenUsage", out var tu) && tu.TryGetProperty("last", out var last))
@@ -324,7 +331,7 @@ internal static class CodexClient
                         }
                         string answer = sb.ToString().Trim();
                         double ms = sw.Elapsed.TotalMilliseconds;
-                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, {ms:0} ms, cached={cachedTok}/{inTok} out={outTok}{(reused ? " reused" : "")})");
+                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, ttft={(ttftMs >= 0 ? $"{ttftMs:0}" : "?")} total={ms:0} ms, cached={cachedTok}/{inTok} out={outTok}{(reused ? " reused" : "")})");
                         return (answer, ms);
                     }
                 }
