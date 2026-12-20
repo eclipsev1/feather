@@ -261,14 +261,23 @@ internal static class CodexClient
                     {
                         bool willRetry = prms.TryGetProperty("willRetry", out var wr) && wr.ValueKind == JsonValueKind.True;
                         if (willRetry) sb.Clear();
-                        else throw new InvalidOperationException("Codex returned an error");
+                        else
+                        {
+                            string detail = prms.GetRawText();
+                            if (detail.Length > 320) detail = detail[..320];
+                            throw new InvalidOperationException("Codex returned an error: " + detail);
+                        }
                     }
                     else if (method == "turn/completed")
                     {
                         completed = true;
                         if (prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("turn", out var tDone) &&
                             tDone.TryGetProperty("status", out var stEl) && stEl.GetString() == "failed")
-                            throw new InvalidOperationException("Codex turn failed");
+                        {
+                            string detail = tDone.GetRawText();
+                            if (detail.Length > 320) detail = detail[..320];
+                            throw new InvalidOperationException("Codex turn failed: " + detail);
+                        }
                         string answer = sb.ToString().Trim();
                         double ms = sw.Elapsed.TotalMilliseconds;
                         Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, {ms:0} ms, cached={cachedTok}/{inTok} out={outTok}{(reused ? " reused" : "")})");

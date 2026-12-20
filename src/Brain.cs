@@ -293,7 +293,7 @@ public sealed class Brain
             QuitRequested?.Invoke();
             return;
         }
-        if (final && Regex.IsMatch(initial.TrimEnd('.', '!', '?'), @"^(?:(?:bye|by|goodbye)(?:\s+(?:bye|feather|heather|father|further|finder|lightning|saturday|now|then))?|go\s+to\s+sleep|pause(?:\s+listening)?)$"))
+        if (final && IsByeText(initial))
         {
             if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
             StopAll();
@@ -301,14 +301,10 @@ public sealed class Brain
                 AnnotationBoard.I?.ShowResponse("Paused.");
             return;
         }
-        if (IsStopText(initial.TrimEnd('.')))
+        if (final && IsStopText(initial))
         {
-            bool possibleCorrectionPrefix = initial == "wait" || initial == "hold on";
-            if ((final || !possibleCorrectionPrefix) && (final || initial.Length <= 10 || initial.StartsWith("stop ", StringComparison.Ordinal)))
-            {
-                if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
-                StopAll();
-            }
+            if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
+            StopAll();
             return;
         }
 
@@ -777,13 +773,25 @@ public sealed class Brain
                Regex.IsMatch(s, @"\b(?:and then|then|and)\b.*\b(?:open|type|click|press|search|write|save|close|scroll|drag|play|playing)\b");
     }
 
-    static bool IsStopText(string t)
+    static readonly Regex ConditionalStopClauseRx = new(
+        @"\b(?:when|once|after|until|before|if|as\s+soon\s+as|at\s+(?:score|\d)|reach(?:ing|es)?|hit(?:ting|s)?|get(?:ting|s)?\s+to)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    internal static bool IsByeText(string raw)
     {
-        if (t == "stop" || t == "stop it" || t == "cancel" || t == "abort" || t == "never mind" || t == "nevermind" ||
-            t == "shut up" || t == "be quiet" || t == "quiet" || t == "wait" || t == "hold on" || t == "wait wait" ||
-            t == "stop stop" || t == "stop everything")
-            return true;
-        return t.StartsWith("stop ", StringComparison.Ordinal) && t.Length < 16;
+        string t = Regex.Replace((raw ?? "").Trim().TrimEnd('.', '!', '?', ',', ' '), @"\s+", " ").ToLowerInvariant();
+        if (t.Length == 0 || ConditionalStopClauseRx.IsMatch(t)) return false;
+        return Regex.IsMatch(t, @"^(?:(?:bye|by|goodbye)(?:\s+(?:bye|feather|heather|father|further|finder|lightning|saturday|now|then))?|go\s+to\s+sleep|pause(?:\s+listening)?)$");
+    }
+
+    internal static bool IsStopText(string raw)
+    {
+        string t = Regex.Replace((raw ?? "").Trim().TrimEnd('.', '!', '?', ',', ' '), @"\s+", " ").ToLowerInvariant();
+        if (t.Length == 0 || ConditionalStopClauseRx.IsMatch(t)) return false;
+        return t is "stop" or "stop it" or "stop that" or "stop now" or "stop please" or
+               "stop talking" or "stop listening" or "stop playing" or "stop stop" or "stop everything" or
+               "cancel" or "cancel it" or "cancel that" or "abort" or "never mind" or "nevermind" or
+               "shut up" or "be quiet" or "quiet" or "wait" or "hold on" or "wait wait";
     }
 
     static bool HasWord(string text, string word) => Regex.IsMatch(text, @"\b" + Regex.Escape(word) + @"\b");
