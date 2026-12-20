@@ -1,0 +1,166 @@
+const $=id=>document.getElementById(id);
+const body=document.body;
+const model={state:'listening',lightning:false,level:0,action:''};
+const reduced=()=>matchMedia('(prefers-reduced-motion: reduce)').matches;
+const native=location.hash==='#overlay'||new URLSearchParams(location.search).has('overlay');
+if(!native)body.classList.add('preview');
+const orb=$('orb'),widget=$('widget'),pill=$('pill'),statusLabel=$('status'),field=$('prompt');
+const stopButton=$('stop');
+function emit(name,detail={}){
+  window.dispatchEvent(new CustomEvent('feather:'+name,{detail}));
+}
+// Precompute continuous light with subpixel coverage. No stepped radial stops.
+// A fixed, high-frequency threshold avoids both contour bands and temporal noise.
+function cornerLight(){
+  const surface=document.createElement('canvas');
+  const w=surface.width=600,h=surface.height=480;
+  const ctx=surface.getContext('2d');
+  const img=ctx.createImageData(w,h),pixels=img.data;
+  let seed=863;
+  const rand=()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/4294967296);
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      const u=x/w,v=y/h,i=(y*w+x)*4;
+      const edge=Math.exp(-6.8*(u*u+v*v)-1.65*u*v);
+      const pool=Math.exp(-3.6*(u*u+v*v));
+      const alpha=(47*edge+12*pool)*(1-u**4)*(1-v**4);
+      const dust=(rand()+rand()-1)*3.7*Math.min(1,alpha*.3);
+      pixels[i]=255; pixels[i+1]=191+22*edge; pixels[i+2]=101+31*edge;
+      pixels[i+3]=Math.floor(alpha+dust+rand());
+    }
+  }
+  ctx.putImageData(img,0,0);
+  $('sun').style.setProperty('--light','url('+surface.toDataURL()+')');
+  for(let k=0;k<4;k++)$('sun').append(document.createElement('i'));
+}
+cornerLight();
+
+function play(target,frames,ms){
+  target.getAnimations().filter(a=>!(a instanceof CSSTransition)).forEach(a=>a.cancel());
+  if(!reduced()&&frames.length)target.animate(frames,{duration:ms,easing:'cubic-bezier(.23,.68,.24,1)'});
+}
+function setSpeedMode(enabled){
+  const fast=Boolean(enabled);
+  if(model.lightning===fast)return;
+  model.lightning=fast;
+  body.classList.toggle('gold',fast);
+  play($('pulse'),fast?[{opacity:0,scale:.5},{opacity:.65,scale:1.05,offset:.36},{opacity:0,scale:1.6}]:[],780);
+  play($('sun'),fast?[{opacity:0},{opacity:.98,offset:.46},{opacity:.67}]:[],1180);
+  play(orb,fast?[{scale:1},{scale:.97,offset:.16},{scale:1.075,offset:.44},{scale:1}]:[],600);
+  emit('speed',{enabled:fast});
+}
+// Receive one utterance at a time. Only finalized text is actionable.
+function setTranscript(text,isFinal=true){
+  if(!isFinal)return;
+  const s=String(text??'').toLowerCase().replace(/[’']/g,'').replace(/[^a-z0-9]+/g,' ').trim();
+  const slower=/\b(?:slow (?:it )?down|go slow(?:er)?|normal (?:mode|speed)|standard (?:mode|speed)|regular speed|(?:turn |switch )?(?:off|disable|stop|cancel|exit|end) lightning|lightning(?: mode)? off|back to normal|no more lightning)\b/;
+  const faster=/\b(?:go (?:even )?(?:faster|fastest|lightning|fast)|(?:do|make|run|work|move) (?:it |this )?(?:even )?faster|as fast as (?:you can|possible)|speed (?:it )?up|lightning (?:mode|on)|(?:enable|activate|turn on) lightning|fastest mode)\b|^(?:faster|fastest|lightning)(?: please)?$/;
+  let choice;
+  for(const part of s.split(/\b(?:then|actually|instead|but)\b/)){
+    if(/\b(?:dont|never|do not|not)\b/.test(part))continue;
+    if(slower.test(part))choice=false;
+    else if(faster.test(part))choice=true;
+  }
+  if(choice!==undefined)setSpeedMode(choice);
+  return choice;
+}
+function setAudioLevel(level){model.level=clamp(Number(level)||0)}
+const ruler=document.createElement('canvas').getContext('2d');
+ruler.font='600 11px "Segoe UI",system-ui,sans-serif';
+let position={x:.5,y:.5},width=84;
+function layout(){
+  const room=Math.max(68,innerWidth-10);
+  const label=model.action||profiles[model.state][0];
+  const typical={Listening:84,Working:82,'Connecting...':106};
+  const size=Object.hasOwn(typical,label)?typical[label]:Math.max(68,Math.ceil(ruler.measureText(label).width)+39);
+  width=Math.min(room,field.hidden?Math.min(200,size):clamp(50+ruler.measureText(field.value).width,112,213));
+  pill.style.width=width+'px';
+  const edge=width/2+4;
+  widget.style.left=clamp(position.x*innerWidth,edge,innerWidth-edge)+'px';
+  widget.style.top=clamp(position.y*innerHeight,42,innerHeight-42)+'px';
+}
+let settle;
+function setState(value){
+  const name=String(value).toLowerCase();
+  const state=name==='working'?'acting':name;
+  if(!Object.hasOwn(profiles,state))return false;
+  clearTimeout(settle);
+  if(state!=='acting')model.action='';
+  const changed=state!==model.state;
+  body.dataset.state=model.state=state;
+  const resting=['paused','interrupted','idle','error'].includes(state);
+  stopButton.classList.toggle('resume',resting);
+  stopButton.setAttribute('aria-label',resting?'Resume listening':'Stop');
+  statusLabel.textContent=model.action||profiles[state][0];
+  if(resting){setAudioLevel(0);closeEntry()}
+  layout();
+  if(changed){
+    play(statusLabel,[{opacity:.3},{opacity:1}],165);
+    if(state==='interrupted')play(orb,[{scale:.92},{scale:1}],145);
+    if(state==='success')play(orb,[{scale:1},{scale:1.085},{scale:1}],410);
+    emit('state',{state});
+  }
+  return true;
+}
+function setAction(description){
+  model.action=String(description??'').trim();
+  setState('acting');
+}
+function interrupt(){
+  closeEntry();
+  setState('interrupted');
+  setSpeedMode(false);
+  settle=setTimeout(()=>setState('paused'),520);
+  emit('interrupt');
+}
+function closeEntry(){
+  field.hidden=true;field.value='';
+  statusLabel.hidden=false;
+  layout();
+}
+function enter(){
+  if(!field.hidden){closeEntry();return}
+  if(stopButton.classList.contains('resume'))setState('listening');
+  statusLabel.hidden=true;field.hidden=false;layout();field.focus({preventScroll:true});
+}
+field.oninput=layout;
+field.onblur=closeEntry;
+field.onkeydown=e=>{
+  if(e.key==='Enter'&&!e.isComposing){
+    const text=field.value.trim();
+    closeEntry();
+    if(text){setTranscript(text,true);emit('command',{text})}
+  }
+};
+stopButton.onpointerdown=e=>e.preventDefault();
+stopButton.onclick=()=>{
+  if(stopButton.classList.contains('resume')){setState('listening');emit('resume')}
+  else interrupt();
+};
+let drag,moved=false;
+orb.onpointerdown=e=>{
+  if(e.button!==0)return;
+  moved=false;
+  drag={x:e.clientX,y:e.clientY,cx:widget.offsetLeft,cy:widget.offsetTop};
+  orb.setPointerCapture(e.pointerId);
+};
+orb.onpointermove=e=>{
+  if(!drag)return;
+  const x=e.clientX-drag.x,y=e.clientY-drag.y;
+  if(Math.hypot(x,y)<4&&!moved)return;
+  moved=true;
+  position.x=clamp((drag.cx+x)/innerWidth);
+  position.y=clamp((drag.cy+y)/innerHeight);
+  layout();
+};
+orb.onlostpointercapture=()=>drag=null;
+orb.onclick=e=>{if(!moved||!e.detail)enter();moved=false};
+addEventListener('resize',layout);
+addEventListener('keydown',e=>{
+  if(e.key==='Escape'){if(field.hidden)interrupt();else closeEntry()}
+});
+const api=Object.freeze({setState,setAudioLevel,setSpeedMode,setTranscript,setAction,interrupt,getState:()=>({...model})});
+window.Feather=api;
+Object.assign(window,api);
+setState('listening');
+startMotion(body,model,reduced);

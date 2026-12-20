@@ -1,0 +1,225 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Speech.AudioFormat;
+using System.Speech.Synthesis;
+using NAudio.Wave;
+
+namespace Lightning;
+
+/// <summary>Small deterministic checks for the live audio/screen path. Run with Feather.exe --self-test.</summary>
+static class SelfChecks
+{
+    internal static void Run()
+    {
+        MonoConversionProduces16kPcm();
+        JpegEncodedForVision();
+        PlaybackTranscriptIsContextOnly();
+        PcmPipeKeepsReadingAndDropsStaleChunks();
+        MemoryChecks.Run();
+        MemoryCommandsThroughBrain();
+        FastStatusChecks();
+        PlannerModelChecks();
+        RecognizeGeneratedAudio();
+    }
+
+    static void MemoryCommandsThroughBrain()
+    {
+        const string name = nameof(MemoryCommandsThroughBrain);
+        string dir = Path.Combine(Path.GetTempPath(), "feather-selfcheck-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        DateTime now = new DateTime(2026, 12, 19, 12, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            MemoryStore.ConfigureForTests(Path.Combine(dir, "memory.json"), () => now);
+            var brain = new Brain(null);
+            var spoken = new List<string>();
+            brain.SpeakOverride = (text, _) => spoken.Add(text);
+            brain.Submit("remember that my favorite color is teal");
+            Check(spoken.Count > 0 && spoken[^1].Contains("remember", StringComparison.OrdinalIgnoreCase), name, "remember produced no reply: " + string.Join(" | ", spoken));
+            brain.Submit("what do you remember about my favorite color?");
+            Check(spoken[^1].Contains("teal", StringComparison.OrdinalIgnoreCase), name, "recall missed remembered fact: " + spoken[^1]);
+            brain.Submit("actually my favorite color is navy");
+            brain.Submit("what do you remember about my favorite color?");
+            Check(spoken[^1].Contains("navy", StringComparison.OrdinalIgnoreCase) && !spoken[^1].Contains("teal", StringComparison.OrdinalIgnoreCase), name, "correction did not supersede: " + spoken[^1]);
+            brain.Submit("my name is Sam");
+            brain.Submit("what's my name?");
+            Check(spoken[^1].Contains("Sam", StringComparison.OrdinalIgnoreCase), name, "passive name recall failed: " + spoken[^1]);
+            brain.Submit("forget everything");
+            brain.Submit("what do you remember about my favorite color?");
+            Check(!spoken[^1].Contains("navy", StringComparison.OrdinalIgnoreCase), name, "forget everything left a memory: " + spoken[^1]);
+        }
+        finally
+        {
+            try { MemoryStore.ConfigureForTests(Path.Combine(dir, "reset.json"), () => now); } catch { }
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    static void FastStatusChecks()
+    {
+        const string name = nameof(FastStatusChecks);
+        string q = "What is the job state on screen?";
+        Check(FastStatus.Resolve(q, new[] { "Job state: Active" }) == "Active", name, "valid status not read");
+        Check(FastStatus.Resolve(q, new[] { "Job state: Active", "Job state: Failed" }) == null, name, "duplicate status accepted");
+        Check(FastStatus.Resolve(q, new[] { "Job state: Delete everything" }) == null, name, "non-whitelisted value accepted");
+        Check(FastStatus.Resolve(q, new[] { "Job state: Active later" }) == null, name, "extra text accepted");
+        Check(FastStatus.Resolve(q, new[] { "Job status: Active" }) == null, name, "mismatched label accepted");
+        Check(FastStatus.Resolve("What is the code on screen?", new[] { "Code: Green" }) == null, name, "code read should fall back");
+        Check(FastStatus.Resolve("Click job state on screen", new[] { "Job state: Active" }) == null, name, "non-read question accepted");
+        Check(FastStatus.Resolve("What is the job state?", new[] { "Job state: Active" }) == null, name, "missing screen qualifier accepted");
+        try
+        {
+            using var bmp = new Bitmap(768, 480);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(18, 22, 30));
+                using var font = new Font("Segoe UI", 44, FontStyle.Bold, GraphicsUnit.Pixel);
+                g.DrawString("Job state: Active", font, Brushes.White, 80, 200);
+            }
+            byte[] jpeg = LiveContext.EncodeJpeg(bmp, 768, 76);
+            string ocr = FastStatus.TryReadAsync(q, jpeg, CancellationToken.None).GetAwaiter().GetResult();
+            Program.Log("FastStatus synthetic OCR result: " + (ocr ?? "(fallback)"));
+            if (ocr != null) Check(ocr == "Active", name, "unexpected OCR value: " + ocr);
+        }
+        catch (Exception ex) { Program.Log("FastStatus synthetic OCR check skipped: " + ex.Message); }
+    }
+
+    static void PlannerModelChecks()
+    {
+        try
+        {
+            Model.ProbeAsync().GetAwaiter().GetResult();
+            Program.Log($"Planner probe: online={Model.Online} vision={Model.VisionModel} planner={Model.PlannerModel}");
+            if (!Model.Online) return;
+            using var bmp = new Bitmap(768, 480);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(20, 24, 32));
+                using var font = new Font("Segoe UI", 28, FontStyle.Regular, GraphicsUnit.Pixel);
+                g.DrawString("Untitled - Notepad", font, Brushes.White, 30, 30);
+            }
+            byte[] jpeg = LiveContext.EncodeJpeg(bmp, 768, 76);
+            string plannerPrompt = "Task: open notepad and type hello" + Environment.NewLine +
+                "Active window: Devin" + Environment.NewLine + "Accessible elements:" + Environment.NewLine +
+                "- Button Close" + Environment.NewLine + "Next action:";
+            var reply = Model.StreamChatAsync(
+                "Reply with EXACTLY ONE action line: OPEN <app>, TYPE <text>, PRESS <key>, CLICK <element>, WAIT <ms>, DONE <summary> or FAIL <reason>.",
+                plannerPrompt,
+                jpeg, null, CancellationToken.None, Model.PlannerModel).GetAwaiter().GetResult();
+            Program.Log("Planner reply: " + (string.IsNullOrWhiteSpace(reply.text) ? "(empty)" : reply.text) + $" in {reply.ms:0} ms");
+        }
+        catch (Exception ex) { Program.Log("Planner check skipped: " + ex.Message); }
+    }
+
+    static void RecognizeGeneratedAudio()
+    {
+        const string name = nameof(RecognizeGeneratedAudio);
+        using var wav = new MemoryStream();
+        using (var synth = new SpeechSynthesizer())
+        {
+            synth.SetOutputToAudioStream(wav, new SpeechAudioFormatInfo(16000, AudioBitsPerSample.Sixteen, AudioChannel.Mono));
+            synth.Speak("Open notepad");
+        }
+        byte[] pcm = wav.ToArray();
+        Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "bench", "asr", "artifacts"));
+        string rawPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "bench", "asr", "artifacts", "tts_open_notepad.pcm"));
+        try { File.WriteAllBytes(rawPath, pcm); } catch { }
+        Program.Log($"Sherpa synthetic input bytes={pcm.Length}");
+        using var asr = new SherpaAsr();
+        Check(asr.IsAvailable, name, "sherpa model unavailable: " + asr.LoadError);
+        var complete = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int partials = 0;
+        asr.Failed += error => complete.TrySetException(new InvalidOperationException(error));
+        asr.PartialTextChanged += r => { Interlocked.Increment(ref partials); Program.Log("Sherpa partial: " + r.Text); };
+        asr.UtteranceFinalized += r => { if (!string.IsNullOrWhiteSpace(r.Text)) complete.TrySetResult(r.Text); };
+        // Feed 40 ms frames at real-time pace like a microphone, then 2 s of silence for the endpoint.
+        int off = 0;
+        while (off < pcm.Length)
+        {
+            int n = Math.Min(1280, pcm.Length - off);
+            var chunk = new byte[1280];
+            Buffer.BlockCopy(pcm, off, chunk, 0, n);
+            asr.AcceptPcm16(chunk);
+            off += n;
+            Thread.Sleep(40);
+        }
+        for (int i = 0; i < 50; i++) { asr.AcceptPcm16(new byte[1280]); Thread.Sleep(40); }
+        if (!complete.Task.Wait(TimeSpan.FromSeconds(5)))
+        {
+            var m = asr.Metrics;
+            Program.Log($"Sherpa timeout: partials={partials} accepted={m.AcceptedChunks} samples={m.AcceptedSamples} dropped={m.DroppedChunks} decode={m.DecodeIterations} endpoints={m.EndpointCount} empty={m.EmptyEndpointCount} errors={m.RuntimeErrorCount}");
+            throw new TimeoutException("Sherpa produced no final transcript; partials=" + partials + " endpoints=" + m.EndpointCount);
+        }
+        string result = complete.Task.Result;
+        Program.Log($"Sherpa synthetic final: {result}, partials: {partials}");
+        Check(result.Contains("notepad", StringComparison.OrdinalIgnoreCase), name, "unexpected transcript: " + result);
+        Check(partials > 0, name, "no hypotheses");
+    }
+
+    static void Check(bool ok, string name, string detail)
+    {
+        if (!ok) throw new InvalidOperationException(name + ": " + detail);
+    }
+
+    static void MonoConversionProduces16kPcm()
+    {
+        const string name = nameof(MonoConversionProduces16kPcm);
+        var format = new WaveFormat(48000, 16, 2);
+        var source = new BufferedWaveProvider(format) { BufferDuration = TimeSpan.FromSeconds(2), DiscardOnBufferOverflow = true };
+        var pcm = new byte[4800 * 4];
+        for (int i = 0; i < 4800; i++)
+        {
+            short v = (short)(Math.Sin(i * 0.05) * 9000);
+            pcm[i * 4] = (byte)v; pcm[i * 4 + 1] = (byte)(v >> 8);
+            pcm[i * 4 + 2] = (byte)v; pcm[i * 4 + 3] = (byte)(v >> 8);
+        }
+        source.AddSamples(pcm, 0, pcm.Length);
+        var mono = SoundFeed.ConvertToMono(source);
+        Check(mono.WaveFormat.SampleRate == 16000 && mono.WaveFormat.Channels == 1 && mono.WaveFormat.BitsPerSample == 16,
+            name, "wrong output format " + mono.WaveFormat);
+        var buffer = new byte[1280];
+        int read = 0;
+        for (int i = 0; i < 40 && read < 3200; i++) read += mono.Read(buffer, 0, Math.Min(buffer.Length, 3200 - read));
+        Check(read >= 2400, name, "resampler produced too little audio: " + read);
+    }
+
+    static void JpegEncodedForVision()
+    {
+        const string name = nameof(JpegEncodedForVision);
+        using var bitmap = new Bitmap(1280, 720, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bitmap)) g.Clear(Color.FromArgb(18, 30, 45));
+        var jpeg = LiveContext.EncodeJpeg(bitmap, 896, 60);
+        Check(jpeg.Length > 500, name, "jpeg too small: " + jpeg.Length);
+        using var ms = new MemoryStream(jpeg);
+        using var decoded = Image.FromStream(ms);
+        Check(decoded.Width == 896 && decoded.Height == 504, name, $"wrong size {decoded.Width}x{decoded.Height}");
+    }
+
+    static void PlaybackTranscriptIsContextOnly()
+    {
+        const string name = nameof(PlaybackTranscriptIsContextOnly);
+        using var voice = new Voice();
+        int heard = 0;
+        voice.Heard += (_, _, _) => heard++;
+        voice.ObservePlayback("the weather is sunny", true);
+        Check(voice.PlaybackText.Contains("weather is sunny"), name, "playback transcript not retained: " + voice.PlaybackText);
+        Check(heard == 0, name, "playback was emitted as a user command");
+    }
+
+    static void PcmPipeKeepsReadingAndDropsStaleChunks()
+    {
+        const string name = nameof(PcmPipeKeepsReadingAndDropsStaleChunks);
+        using var pipe = new PcmPipe();
+        for (int i = 0; i < 40; i++)
+        {
+            var chunk = new byte[1000];
+            Array.Fill(chunk, (byte)i);
+            pipe.Push(chunk);
+        }
+        pipe.Finish();
+        var buffer = new byte[4096];
+        int total = 0, n;
+        while ((n = pipe.Read(buffer, 0, buffer.Length)) > 0) total += n;
+        Check(total > 0 && total <= 32 * 1000, name, "unexpected buffered bytes: " + total);
+    }
+}

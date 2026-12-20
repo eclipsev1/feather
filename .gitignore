@@ -1,0 +1,8 @@
+bin/
+obj/
+models/
+bench/
+.vs/
+*.user
+*.suo
+HANDOFF.md

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Feather</title>
+<link rel="icon" type="image/svg+xml" href="assets/Feather.svg">
+<link rel="stylesheet" href="overlay.css">
+</head>
+<body data-state="listening">
+<div id="sun" aria-hidden="true"></div>
+<main id="widget">
+ <button id="orb" aria-label="Feather. Click to type a speed command, drag to move">
+  <span id="pulse"></span>
+  <svg id="crystal" xmlns="http://www.w3.org/2000/svg" width="54" height="54" viewBox="-27 -27 54 54" overflow="visible" fill="none" aria-hidden="true">
+ <defs>
+  <path id="drop" d="M-25.7 4.4C-26.3 -8.4 -15.7 -19.6 -1.5 -23.5C6.7 -25.8 15.9 -28.3 20.7 -23.6C25.4 -19 26.7 -7.8 25.4 1.3C23.4 15.2 14.8 25.8 .2 26C-14.2 26.2 -25.1 17.7 -25.7 4.4Z"/>
+  <clipPath id="surface"><use href="#drop"/></clipPath>
+  <linearGradient id="frost" x1="0" y1="0" x2="0" y2="1">
+   <stop stop-color="#9cf2f9"/><stop offset=".315" stop-color="#63d4fa"/><stop offset=".5" stop-color="#49affd"/><stop offset=".667" stop-color="#4788f7"/><stop offset="1" stop-color="#949eff"/>
+  </linearGradient>
+  <radialGradient id="haze"><stop stop-color="#fff" stop-opacity=".28"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+  <filter id="mist" x="-60%" y="-60%" width="220%" height="220%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="3.1"/></filter>
+ </defs>
+ <use href="#drop" fill="url(#frost)" opacity=".99"/>
+ <g clip-path="url(#surface)">
+  <g id="refraction"><ellipse cx="-11" cy="-12" rx="18" ry="17" fill="url(#haze)"/></g>
+  <use href="#drop" stroke="white" stroke-width="7.3" filter="url(#mist)" opacity=".64"/>
+  <use href="#drop" stroke="#fff" stroke-width="1.4" opacity=".28"/>
+ </g>
+ <path id="plume" fill="#112339" opacity=".92" d="M-10.95 11.28C-9.79 8.25 -8.24 5.57 -6.38 3.13C-1.92 -2.78 3.15 -6.66 7.57 -9.06C2.39 -7.41 -3.07 -3.9 -8.33 2.31C-8.58 -.12 -8.10 -2.80 -6.89 -5.04L-6.44 -2.97C-5.63 -7.54 -.94 -10.67 4.62 -11.74C7.07 -12.21 9.52 -12.26 11.87 -12.04C12.49 -11.98 12.73 -11.49 12.63 -10.88C12.22 -8.24 11.32 -5.28 10.36 -3.42C9.69 -2.11 7.51 -1.17 4.24 -.62L8.70 -.44C7.39 1.96 4.62 3.31 .14 3.56L3.27 4.31C1.21 5.97 -2.47 6.74 -6.08 6.24C-7.17 7.56 -8.49 9.98 -9.37 11.96C-9.89 13.08 -11.42 12.48 -10.95 11.28Z"/>
+</svg>
+ </button>
+ <div id="pill">
+  <span role="status" id="status">Listening</span>
+  <input id="prompt" aria-label="Speed command" placeholder="Go faster…" autocomplete="off" spellcheck="false" maxlength="120" hidden>
+  <button id="stop" aria-label="Stop"><span></span></button>
+ </div>
+</main>
+<script src="motion.js"></script>
+<script src="overlay.js"></script>
+</body>
+</html>

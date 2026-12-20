@@ -1,0 +1,10 @@
+{
+  "Source": "Chosen for Lightning. The still reference has no timing data. Milliseconds; exponential attack / release on the live microphone.",
+  "Attack": 65,
+  "Release": 200,
+  "Breath": 4400,
+  "FastBreath": 1700,
+  "Pulse": 180,
+  "Ring": 530,
+  "Caption": 2400
+}

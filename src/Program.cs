@@ -1,0 +1,100 @@
+using System.Runtime.InteropServices;
+
+namespace Lightning;
+
+static class Program
+{
+    public static void Log(string msg)
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lightning");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "lightning.log"), $"{DateTime.Now:HH:mm:ss.fff} {msg}{Environment.NewLine}");
+        }
+        catch { }
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args.Contains("--self-test"))
+        {
+            try
+            {
+                CommandChecks.Run();
+                SelfChecks.Run();
+                Log("SELF TEST PASS");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log("SELF TEST FAIL " + ex);
+                return 1;
+            }
+        }
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log("UNHANDLED " + e.ExceptionObject);
+        ApplicationConfiguration.Initialize();
+        if (args.Contains("--smoke")) return Smoke.Run(args.Contains("--devices"));
+        using var mutex = new Mutex(true, "Feather_SingleInstance", out bool first);
+        if (!first) return 0;
+        Log("start");
+        using var controller = new Controller();
+        controller.Start();
+        _ = Task.Run(() => SherpaAsr.Prewarm());
+        Application.Run(new ApplicationContext());
+        return 0;
+    }
+}
+
+/// <summary>Low-level keyboard hook: Esc twice within 600 ms stops everything.</summary>
+sealed class EscHook : IDisposable
+{
+    delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, HookProc fn, IntPtr mod, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct Device { public ushort page, usage; public uint flags; public IntPtr target; }
+    [DllImport("user32.dll")] static extern bool RegisterRawInputDevices(Device[] devices, uint count, uint size);
+
+    readonly Action onDouble;
+    readonly HookProc proc;
+    IntPtr hook = IntPtr.Zero;
+    long lastEsc = -10000;
+
+    public EscHook(Action onDouble) { this.onDouble = onDouble; proc = Callback; }
+
+    public bool Install(IntPtr receiver)
+    {
+        if (hook == IntPtr.Zero)
+        {
+            hook = SetWindowsHookEx(13, proc, IntPtr.Zero, 0);
+            if (hook == IntPtr.Zero) Program.Log("EscHook SetWindowsHookEx failed err=" + Marshal.GetLastWin32Error());
+        }
+        var devices = new Device[] { new() { page = 1, usage = 2, flags = 0x100, target = receiver },
+            new() { page = 1, usage = 6, flags = 0x100, target = receiver } };
+        bool raw = RegisterRawInputDevices(devices, 2, (uint)Marshal.SizeOf<Device>());
+        if (!raw) Program.Log("EscHook RegisterRawInputDevices failed err=" + Marshal.GetLastWin32Error() + " receiver=" + receiver);
+        return hook != IntPtr.Zero && raw;
+    }
+
+    IntPtr Callback(int code, IntPtr wParam, IntPtr lParam)
+    {
+        if (code >= 0 && (wParam == (IntPtr)0x0100 || wParam == (IntPtr)0x0104))
+        {
+            if (Marshal.ReadInt32(lParam) == 0x1B && (Marshal.ReadInt32(lParam, 8) & 0x10) == 0)
+            {
+                long now = Environment.TickCount64;
+                if (now - lastEsc < 600)
+                {
+                    lastEsc = -10000;
+                    try { onDouble(); } catch (Exception ex) { Program.Log("EscHook callback: " + ex.Message); }
+                }
+                else lastEsc = now;
+            }
+        }
+        return CallNextHookEx(hook, code, wParam, lParam);
+    }
+
+    public void Dispose() { if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; } }
+}
