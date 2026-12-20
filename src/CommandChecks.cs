@@ -279,6 +279,27 @@ static class CommandChecks
         Check(UiaBridge.TryFindElementInList(els, "YouTube tab", out var yt) && yt.Name == "YouTube", test, "TryFindElementInList missed YouTube tab");
         Check(UiaBridge.TryFindElementInList(els, "message input box", out var msg) && msg.Type == "Edit", test, "TryFindElementInList missed Edit box");
 
+        // Conversational play/search commands must route to AgentLoop (never Live.cs or hardcoded google.com/search).
+        opened.Clear();
+        asked = "";
+        int routeHits = 0;
+        Model.ChatOverride = (_, _, _, _) =>
+        {
+            routeHits++;
+            _ = Task.Run(() => brain.Interrupt());
+            return Task.FromResult(("{\"action\":\"wait\",\"ms\":100}", 5.0));
+        };
+        Actions.CaptureScreenOverride = () => new Bitmap(64, 36);
+        brain.Submit("Okay, now as fast as you possibly can, go lightning, play, 2048 continuously.");
+        WaitIdle(brain, test);
+        brain.Submit("Yes, I want you to play 2048 continuously, that's what I want done.");
+        WaitIdle(brain, test);
+        brain.Submit("Search OpenAI launch video.");
+        WaitIdle(brain, test);
+        Check(asked.Length == 0 && routeHits >= 3, test, $"play/search routing failed: asked='{asked}' routeHits={routeHits}");
+        Check(!opened.Any(u => u.Contains("google.com/search", StringComparison.OrdinalIgnoreCase)), test, "search hijacked to Google URL");
+        Model.ChatOverride = null;
+
         // TTS robot voice must stay permanently disabled.
         using var voice = new Voice();
         voice.AutoSpeak = true;

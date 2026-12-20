@@ -77,6 +77,7 @@ internal static class AgentLoop
         "what is the status on screen? -> {\"action\":\"say\",\"text\":\"It shows Active.\"}\n" +
         "Rules:\n" +
         "- Never jump blindly for unknown websites, videos, or recent events: use discover first OR open/focus a browser and search visibly via ctrl+l or the search box.\n" +
+        "- If a site or app is ALREADY open on screen (e.g. YouTube, Spotify, Gmail, GitHub) and the user says to search, click ITS search box — do NOT press ctrl+l unless navigating to a different site.\n" +
         "- Use click_id ONLY when the user asked for that exact listed element.\n" +
         "- Honor USER STEERING immediately (it overrides the earlier plan).\n" +
         "- In Goal mode, never set verified:true after only opening an app; finish the whole task and confirm on screen.\n" +
@@ -538,6 +539,7 @@ internal static class AgentLoop
                                 batchMutated |= ok;
                                 if (ok && k == "ctrl+l") focusedAddressBar = true;
                                 if (!ok) consecutiveFailures++; else { consecutiveFailures = 0; idleSw.Restart(); }
+                                Program.Log($"agent press '{act.Key}' ok={ok} fg={fg}");
                                 AddHistory(recentHistory, $"{executedCount}) pressed '{act.Key}'");
                                 if (k is "enter" or "return" or "alt+tab" or "win")
                                 {
@@ -622,6 +624,7 @@ internal static class AgentLoop
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested && stepCts.IsCancellationRequested)
                 {
+                    Program.Log("agent step pivoted via Steer");
                     pivotedMidBatch = true;
                 }
                 finally
@@ -680,8 +683,14 @@ internal static class AgentLoop
             AnnotationBoard.I?.ShowResponse(doneText);
             return doneText;
         }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Program.Log("agent error: " + ex);
+            throw;
+        }
         finally
         {
+            Program.Log($"agent exit mode={mode} anyAction={anyAction} executed={executedCount}");
             Interlocked.Decrement(ref runningCount);
         }
     }

@@ -594,7 +594,8 @@ public sealed class Brain
             }
         }
 
-        var mSearch = Regex.Match(t, @"^(?:search|google|look up|search for)\s+(.+)$");
+        // Only explicit "google <query>" jumps straight to Google; "search <query>" goes to AgentLoop so it uses the active site/app's own search bar!
+        var mSearch = Regex.Match(t, @"^google\s+(.+)$");
         if (mSearch.Success && final)
         {
             string q = mSearch.Groups[1].Value.Trim();
@@ -740,12 +741,20 @@ public sealed class Brain
     {
         string s = (raw ?? "").Trim().ToLowerInvariant();
         if (s.Length == 0) return false;
-        s = Regex.Replace(s, @"^(?:(?:yeah|yes|ok|okay|alright|hey|um|uh|oh|so|well|now|no|nah|nope|you aren'?t|you didn'?t|you don'?t)[,.\s]+)+", "");
-        s = Regex.Replace(s, @"^(?:feather|father|further|finder|jarvis|lightning)[,.\s]+", "");
-        s = Regex.Replace(s, @"^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+|now\s+)+", "");
+        // Strip repeated conversational lead-ins, speed phrases, and confirmation prefixes.
+        for (int i = 0; i < 4; i++)
+        {
+            string next = Regex.Replace(s,
+                @"^(?:(?:yeah|yes|yep|ok|okay|alright|hey|um|uh|oh|so|well|now|no|nah|nope|you aren'?t|you didn'?t|you don'?t|go lightning|lightning mode|as fast as you(?: possibly)? can|i want you to|want you to|can you not)[,.\s]+)+", "");
+            next = Regex.Replace(next, @"^(?:feather|heather|father|further|finder|jarvis|lightning)[,.\s]+", "");
+            next = Regex.Replace(next, @"^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+|now\s+)+", "");
+            if (next == s) break;
+            s = next;
+        }
         if (Regex.IsMatch(s, @"^(?:what|why|how|who|when|where|which|is|are|do|does|did|see|hear)\b")) return false;
-        // Catch conversational mid-sentence requests ("Okay, oh, can you open YouTube?", "No you aren't, open a new game link.").
-        if (Regex.IsMatch(s, @"\b(?:can you|could you|please|now)\s+(?:open|launch|start|click|type|write|close|kill|find|search|play|go to|switch)\b"))
+        // Catch conversational mid-sentence requests ("Okay, oh, can you open YouTube?", "Yes, I want you to play 2048 continuously").
+        if (Regex.IsMatch(s, @"\b(?:can you|could you|please|now|want you to|go lightning)\s+(?:open|launch|start|click|type|write|close|kill|find|search|play|go to|switch)\b") ||
+            Regex.IsMatch(s, @"\bplay\b.*\b(?:continuously|until\s+i\s+stop|for me)\b"))
             return true;
         if (s.EndsWith('?') && !Regex.IsMatch(s, @"^(?:open|launch|click|tap|type|write|press|scroll|drag|close|play|search|go to)\b")) return false;
         if (Regex.IsMatch(s, @"^(?:open|launch|start|create|make|write|type|press|click|double click|right click|tap|point|show me where|scroll|drag|slide|hover|check|uncheck|toggle|move|copy|paste|save|download|upload|rename|fill|set|change|turn|enable|disable|add|remove|find|go to|navigate|switch|close|kill|quit|terminate|minimize|maximize|select|delete|play|build|edit|send|post|search|google|look up|call|schedule|book|order)\b"))
@@ -917,9 +926,11 @@ public sealed class Brain
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            Program.Log("work canceled: " + CurrentTask);
         }
         catch (Exception ex)
         {
+            Program.Log("work error (" + CurrentTask + "): " + ex);
             if (!ct.IsCancellationRequested) Overlay.I?.Log("error: " + ex.Message, 0, false);
         }
         finally
