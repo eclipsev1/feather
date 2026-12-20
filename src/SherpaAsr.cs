@@ -798,10 +798,13 @@ public sealed class SherpaAsr : IDisposable
                 string pText = lastParakeet ?? "";
                 bool cliche = IsShortCliche(localWhisper);
                 bool nonAscii = HasNonAsciiLetter(localWhisper);
-                if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii) && offlineRecognizer != null)
+                float rawAvg = Rms(rawSamples);
+                bool ultraQuiet = rawAvg < 0.0025F;
+                if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii || ultraQuiet) && offlineRecognizer != null)
                     pText = DecodeOfflineParakeet(prepared);
-                string fused = FuseTranscripts(localWhisper, pText);
-                Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' -> '{fused}'");
+                // Any ultra-quiet room noise where Parakeet hears nothing is a Whisper hallucination.
+                string fused = ultraQuiet && string.IsNullOrWhiteSpace(pText) ? "" : FuseTranscripts(localWhisper, pText);
+                Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' rms={rawAvg:0.0000} -> '{fused}'");
                 return fused;
             }
         }
@@ -1216,6 +1219,13 @@ public sealed class SherpaAsr : IDisposable
         if (nonAscii && p.Length > 0 && !HasNonAsciiLetter(p)) return p;
         if ((cliche || nonAscii) && p.Length == 0) return "";
         if (p.Length == 0) return w;
+
+        // Repair Whisper "Hope and <app>" when Parakeet clearly heard "Open <app>".
+        if (System.Text.RegularExpressions.Regex.IsMatch(p, @"^open\s+\S", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(w, @"^hope\s+and\s+\S", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            w = System.Text.RegularExpressions.Regex.Replace(w, @"^hope\s+and\s+", "Open ", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
 
         // Repair Whisper "Note/Know/Not <target>" when Parakeet clearly heard a "No, ..." correction.
         if (System.Text.RegularExpressions.Regex.IsMatch(p, @"^(?:no|nope)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&

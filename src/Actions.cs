@@ -403,6 +403,23 @@ public static class Actions
         string want = CleanName(matchedName);
         if (want.Length == 0) return false;
 
+        // Generic "browser" -> focus any already-running browser window instead of alphabetically launching Opera.
+        if (want is "browser" or "web browser" or "internet" or "the browser")
+        {
+            foreach (string b in new[] { "brave", "chrome", "msedge", "firefox", "vivaldi", "opera" })
+            {
+                if (FocusWindowByName(b)) { matchedName = b; return true; }
+            }
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice");
+                string progId = (key?.GetValue("ProgId") as string ?? "").ToLowerInvariant();
+                foreach (string b in new[] { "brave", "chrome", "edge", "firefox", "vivaldi", "opera" })
+                    if (progId.Contains(b)) { want = b; break; }
+            }
+            catch { }
+        }
+
         // 1. Dynamic Windows StartApps catalog (covers all 300+ Win32, Electron, Squirrel, and Store apps like Helium & Discord).
         var apps = EnsureStartAppsLoaded();
         (string Name, string AppId)? best = null;

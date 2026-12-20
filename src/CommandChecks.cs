@@ -320,6 +320,8 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Hei föður.", "Hey feather.") == "Hey feather.", test, "non-ascii fusion failed");
         Check(SherpaAsr.FuseTranscripts("Note 2048.", "No, twenty forty eight.") == "No, 2048.", test, "leading Note->No fusion failed");
         Check(SherpaAsr.FuseTranscripts("Search 24-8.", "Surge twenty forty eight.") == "Search 2048.", test, "split-digit fusion failed");
+        Check(SherpaAsr.FuseTranscripts("Hope and brave.", "Open brave.") == "Open brave.", test, "Hope and->Open fusion failed");
+        Check(UiaBridge.MatchLabelScore("zink", "zinc") >= 60, test, "UIA 1-char homophone zinc/zink failed");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "") == "", test, "uncorroborated cliche was not dropped");
         Check(!SherpaAsr.IsLikelyHallucination("Hello.", 0.0055f, 0.0320f, 0.0008f), test, "dropped real Hello");
         Check(!SherpaAsr.IsLikelyHallucination("Open notepad.", 0.0030f, 0.0180f, 0.0008f), test, "dropped real command");

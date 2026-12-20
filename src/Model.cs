@@ -118,12 +118,42 @@ public static class Model
         if (!Online || string.IsNullOrEmpty(VisionModel)) return null;
         var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
         int W = Math.Max(1, vs.Width), H = Math.Max(1, vs.Height);
-        string prompt =
-            $"Locate the center of \"{target}\" on this screen. Return JSON: {{\"point\": [x, y]}} using 0-1000 normalized coordinates.";
+        // Stage 1: coarse locate at 1280 px (much sharper small text than 896 px).
+        var coarse = await QueryPointAsync(
+            $"Locate the center of \"{target}\" on this screen. Return JSON: {{\"point\": [x, y]}} using 0-1000 normalized coordinates.",
+            LiveContext.EncodeJpeg(screen, 1280, 78), target, ct).ConfigureAwait(false);
+        if (coarse == null) return null;
+        int px = vs.Left + (int)Math.Round(coarse.Value.nx * W / 1000.0);
+        int py = vs.Top + (int)Math.Round(coarse.Value.ny * H / 1000.0);
+        Program.Log($"Model.GroundAsync '{target}' stage1 norm=({coarse.Value.nx},{coarse.Value.ny}) px=({px},{py}) vs={W}x{H}");
+
+        // Stage 2: 1:1 native-resolution fovea crop (eliminates 1-row-off clicks on dense lists like Discord DMs).
+        if (screen.Width > 420 && screen.Height > 260)
+        {
+            const int cw = 384, ch = 224;
+            int sx = Math.Clamp((int)Math.Round(coarse.Value.nx * screen.Width / 1000.0) - cw / 2, 0, screen.Width - cw);
+            int sy = Math.Clamp((int)Math.Round(coarse.Value.ny * screen.Height / 1000.0) - ch / 2, 0, screen.Height - ch);
+            using var crop = screen.Clone(new Rectangle(sx, sy, cw, ch), screen.PixelFormat);
+            var fine = await QueryPointAsync(
+                $"This is a zoomed-in crop. Locate the EXACT center of \"{target}\". Return JSON: {{\"point\": [x, y]}} using 0-1000 normalized coordinates inside this crop.",
+                LiveContext.EncodeJpeg(crop, cw, 88), target + " (crop)", ct).ConfigureAwait(false);
+            if (fine != null)
+            {
+                double fx = sx + fine.Value.nx * cw / 1000.0;
+                double fy = sy + fine.Value.ny * ch / 1000.0;
+                int fpx = vs.Left + (int)Math.Round(fx * W / screen.Width);
+                int fpy = vs.Top + (int)Math.Round(fy * H / screen.Height);
+                Program.Log($"Model.GroundAsync '{target}' stage2 crop=({sx},{sy},{cw}x{ch}) norm=({fine.Value.nx},{fine.Value.ny}) -> px=({fpx},{fpy})");
+                return (fpx, fpy);
+            }
+        }
+        return (px, py);
+    }
+
+    static async Task<(int nx, int ny)?> QueryPointAsync(string prompt, byte[] jpeg, string label, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
-        byte[] jpeg = LiveContext.EncodeJpeg(screen, 896, 76);
         string b64 = Convert.ToBase64String(jpeg);
-        ct.ThrowIfCancellationRequested();
         var body = new
         {
             model = VisionModel,
@@ -147,13 +177,10 @@ public static class Model
             using var doc = JsonDocument.Parse(txt);
             string ans = doc.RootElement.GetProperty("message").GetProperty("content").GetString() ?? "";
             var m = Regex.Match(ans, @"\[?\s*(\d{1,4})\s*[, ]\s*(\d{1,4})\s*\]?");
-            if (!m.Success) { Program.Log($"Model.GroundAsync '{target}' unparsed raw={ans}"); return null; }
+            if (!m.Success) { Program.Log($"Model.GroundAsync '{label}' unparsed raw={ans}"); return null; }
             int nx = int.Parse(m.Groups[1].Value), ny = int.Parse(m.Groups[2].Value);
             if (nx < 0 || ny < 0 || nx > 1000 || ny > 1000) return null;
-            int px = vs.Left + (int)Math.Round(nx * W / 1000.0);
-            int py = vs.Top + (int)Math.Round(ny * H / 1000.0);
-            Program.Log($"Model.GroundAsync '{target}' raw={ans.ReplaceLineEndings(" ")} -> norm=({nx},{ny}) px=({px},{py}) vs={W}x{H}");
-            return (px, py);
+            return (nx, ny);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

@@ -147,7 +147,7 @@ internal static class UiaBridge
                 if (score == 0) continue;
                 var type = e.Current.ControlType;
                 if (type != ControlType.Button && type != ControlType.Hyperlink && type != ControlType.MenuItem &&
-                    type != ControlType.ListItem && type != ControlType.TabItem && type != ControlType.CheckBox &&
+                    type != ControlType.ListItem && type != ControlType.TreeItem && type != ControlType.TabItem && type != ControlType.CheckBox &&
                     type != ControlType.RadioButton && type != ControlType.Edit && type != ControlType.ComboBox) continue;
                 System.Windows.Rect r = e.Current.BoundingRectangle;
                 if (double.IsNaN(r.Width) || r.Width < 2 || r.Height < 2) continue;
@@ -257,7 +257,7 @@ internal static class UiaBridge
         return hit != null && bestScore >= 60;
     }
 
-    static int MatchLabelScore(string label, string normalized)
+    internal static int MatchLabelScore(string label, string normalized)
     {
         if (label.Length == 0 || normalized.Length == 0) return 0;
         if (label == normalized) return 100;
@@ -266,6 +266,7 @@ internal static class UiaBridge
         string[] labelTokens = label.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (wantTokens.Length == 0 || labelTokens.Length == 0) return 0;
         int matched = 0, significant = 0;
+        bool fuzzyUsed = false;
         foreach (string w in wantTokens)
         {
             if (w is "on" or "the" or "my" or "button" or "icon" or "app" or "window" or "browser") continue;
@@ -278,10 +279,19 @@ internal static class UiaBridge
                     matched++;
                     break;
                 }
+                // Match homophone / 1-char ASR slips (e.g. "zinc" <-> "zink") on exact UIA items.
+                if (w.Length >= 4 && l.Length >= 4 && Math.Abs(w.Length - l.Length) <= (w.Length >= 6 ? 1 : 0) &&
+                    FuzzyCommands.Distance(w, l) == 1)
+                {
+                    matched++;
+                    fuzzyUsed = true;
+                    break;
+                }
             }
         }
         if (significant == 0 || matched == 0) return 0;
-        return matched == significant ? 55 : (matched * 2 >= significant ? 35 : 0);
+        if (matched == significant) return fuzzyUsed ? 60 : 55;
+        return matched * 2 >= significant ? 35 : 0;
     }
 
     internal static (string Name, int X, int Y, bool IsDesktop)? FindShellTarget(string name)
