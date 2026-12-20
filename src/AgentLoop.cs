@@ -33,6 +33,7 @@ internal static class AgentLoop
     static readonly ConcurrentQueue<string> PendingHints = new();
     static readonly object RunGate = new();
     static volatile int runningCount;
+    static long globalDiscoverBlockedUntil;
     static volatile CancellationTokenSource activeStepCts;
     static volatile TaskCompletionSource<bool> pendingApproval;
     static IntPtr pendingApprovalHwnd;
@@ -190,7 +191,7 @@ internal static class AgentLoop
         string activeGoal = goal;
         string scratchpad = "";
         string lastDiscovery = "";
-        bool discoverBlocked = false;
+        bool discoverBlocked = Environment.TickCount64 < Interlocked.Read(ref globalDiscoverBlockedUntil);
         var triedDiscoveries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string lastActionSig = "";
         int unchangedStreak = 0;
@@ -288,7 +289,8 @@ internal static class AgentLoop
                 userSb.Append("Recent steps: ").Append(recentHistory.Count == 0 ? "none" : string.Join("; ", recentHistory)).Append('\n');
                 userSb.Append("Next JSON:");
 
-                var result = await Model.StreamChatAsync(SystemPrompt, userSb.ToString(), jpeg, null, ct, Model.PlannerModel, jsonFormat: true).ConfigureAwait(false);
+                bool allowExt = mode != RunMode.Continuous || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_CONTINUOUS") == "1";
+                var result = await Model.StreamChatAsync(SystemPrompt, userSb.ToString(), jpeg, null, ct, Model.PlannerModel, jsonFormat: true, allowExternal: allowExt).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 if (string.IsNullOrWhiteSpace(result.text))
                     return "Couldn't get a response from Ollama.";
@@ -360,7 +362,11 @@ internal static class AgentLoop
                                 if (Actions.ForegroundWindowOverride == null)
                                     AnnotationBoard.I?.ShowResponse("Searching: " + Clip(q, 54));
                                 var (hits, blocked) = await Knowledge.DiscoverAsync(q, 5, sct).ConfigureAwait(false);
-                                if (blocked) discoverBlocked = true;
+                                if (blocked)
+                                {
+                                    discoverBlocked = true;
+                                    Interlocked.Exchange(ref globalDiscoverBlockedUntil, Environment.TickCount64 + 300_000);
+                                }
                                 lastDiscovery = Knowledge.FormatResults(hits, blocked);
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) discover '{Clip(q, 26)}' ({hits.Count} hits{(blocked ? ", blocked — use browser" : "")})");

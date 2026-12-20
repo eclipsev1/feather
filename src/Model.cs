@@ -217,7 +217,7 @@ public static class Model
     }
 
     internal static async Task<(string text, long prefill, long decode, double ms)> StreamChatAsync(
-        string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct, string modelOverride = null, bool jsonFormat = false)
+        string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct, string modelOverride = null, bool jsonFormat = false, bool allowExternal = true)
     {
         ct.ThrowIfCancellationRequested();
         var chatHook = ChatOverride;
@@ -226,7 +226,7 @@ public static class Model
             var r = await chatHook(system, user, jpeg, ct).ConfigureAwait(false);
             return (r.text, 0, 0, r.ms);
         }
-        if (jsonFormat || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_LIVE") == "1")
+        if (allowExternal && (jsonFormat || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_LIVE") == "1"))
         {
             var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(ext.text))
@@ -375,14 +375,14 @@ public static class Model
                 : new object[]
                 {
                     new { type = "text", text = user },
-                    new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg) } },
+                    new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg), detail = "low" } },
                 };
             object body = jsonFormat
                 ? new
                 {
                     model,
                     temperature = 0,
-                    max_tokens = 260,
+                    max_tokens = 110,
                     response_format = new { type = "json_object" },
                     messages = new object[]
                     {
