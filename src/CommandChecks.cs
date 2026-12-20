@@ -335,9 +335,23 @@ static class CommandChecks
 
         Check(AgentLoop.InferMode("click Send") == AgentLoop.RunMode.Command, test, "click Send should be Command");
         Check(AgentLoop.InferMode("Open Braven play 2048.") == AgentLoop.RunMode.Goal, test, "merged brave+play should be Goal");
+        Check(AgentLoop.InferMode("start playing the game.") == AgentLoop.RunMode.Continuous, test, "start playing should be Continuous");
         Check(AgentLoop.InferMode("write an email to Sam") == AgentLoop.RunMode.Goal, test, "write email should be Goal");
+        Check(AgentLoop.IsUnrequestedPopupOrReset("Restore", "search game 2048"), test, "unrequested Restore should be blocked");
+        Check(AgentLoop.IsUnrequestedPopupOrReset("N or R New Game", "start playing the game"), test, "unrequested New Game should be blocked");
+        Check(!AgentLoop.IsUnrequestedPopupOrReset("New Game", "start a new game"), test, "requested New Game must be allowed");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
+
+        // Fullscreen / misheard "Full screen 8." must route to AgentLoop, never Live.cs.
+        string fsAsked = "";
+        int fsHits = 0;
+        var fsBrain = new Brain(null);
+        fsBrain.Question += (q, _) => fsAsked = q;
+        Model.ChatOverride = (_, _, _, _) => { fsHits++; _ = Task.Run(() => fsBrain.Interrupt()); return Task.FromResult(("{\"action\":\"wait\",\"ms\":100}", 5.0)); };
+        fsBrain.Submit("Full screen 8.");
+        WaitIdle(fsBrain, test);
+        Check(fsAsked.Length == 0 && fsHits >= 1, test, $"Full screen 8 leaked to Question='{fsAsked}' hits={fsHits}");
 
         // 1. Goal mode must not exit on unverified step-1 done summary, and mid-run Steer must pivot without canceling.
         int turns = 0;

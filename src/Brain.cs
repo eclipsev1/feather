@@ -694,6 +694,7 @@ public sealed class Brain
         if (Regex.IsMatch(t, @"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?(?:page|tab))?$")) { FireQuick("key:refresh", "refresh", _ => Actions.PressKey("ctrl+r"), direct); return; }
         if (Regex.IsMatch(t, @"^zoom\s+in$")) { FireQuick("key:zoomin", "zoom in", _ => Actions.PressKey("ctrl+="), direct); return; }
         if (Regex.IsMatch(t, @"^zoom\s+out$")) { FireQuick("key:zoomout", "zoom out", _ => Actions.PressKey("ctrl+-"), direct); return; }
+        if (Regex.IsMatch(t, @"^(?:(?:go|make\s+it|put\s+it|exit)\s+)?full\s*screen(?:\s+(?:it|this|that|the\s+(?:game|page|video|window)))?$")) { FireQuick("key:fullscreen", "fullscreen", _ => Actions.PressKey("f11"), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+(?:down|a\s+bit\s+down)$")) { FireQuick("scroll:down", "scroll down", _ => Actions.Scroll(-480), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+(?:up|a\s+bit\s+up)$")) { FireQuick("scroll:up", "scroll up", _ => Actions.Scroll(480), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+to\s+(?:the\s+)?top$")) { FireQuick("key:top", "top", _ => Actions.Tap(0x24), direct); return; }
@@ -757,10 +758,10 @@ public sealed class Brain
             Regex.IsMatch(s, @"\bplay\b.*\b(?:continuously|until\s+i\s+stop|for me)\b"))
             return true;
         if (s.EndsWith('?') && !Regex.IsMatch(s, @"^(?:open|launch|click|tap|type|write|press|scroll|drag|close|play|search|go to)\b")) return false;
-        if (Regex.IsMatch(s, @"^(?:open|launch|start|create|make|write|type|press|click|double click|right click|tap|point|show me where|scroll|drag|slide|hover|check|uncheck|toggle|move|copy|paste|save|download|upload|rename|fill|set|change|turn|enable|disable|add|remove|find|go to|navigate|switch|close|kill|quit|terminate|minimize|maximize|select|delete|play|build|edit|send|post|search|google|look up|call|schedule|book|order)\b"))
+        if (Regex.IsMatch(s, @"^(?:open|launch|start|create|make|write|type|press|click|double click|right click|tap|point|show me where|scroll|drag|slide|hover|check|uncheck|toggle|move|copy|paste|save|download|upload|rename|fill|set|change|turn|enable|disable|add|remove|find|go to|navigate|switch|close|kill|quit|terminate|minimize|maximize|full\s*screen|fullscreen|select|delete|play|playing|build|edit|send|post|search|google|look up|call|schedule|book|order|swipe|restore|retry|reload|restart|dismiss|skip|accept|confirm|continue|resume)\b"))
             return true;
-        return Regex.IsMatch(s, @"\b(?:click it|click the|click on|open it|open a new|type in|scroll down|scroll up)\b") ||
-               Regex.IsMatch(s, @"\b(?:and then|then|and)\b.*\b(?:open|type|click|press|search|write|save|close|scroll|drag|play)\b");
+        return Regex.IsMatch(s, @"\b(?:click it|click the|click on|open it|open a new|type in|scroll down|scroll up|full\s*screen|fullscreen|start playing|keep playing)\b") ||
+               Regex.IsMatch(s, @"\b(?:and then|then|and)\b.*\b(?:open|type|click|press|search|write|save|close|scroll|drag|play|playing)\b");
     }
 
     static bool IsStopText(string t)
