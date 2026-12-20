@@ -19,8 +19,8 @@ internal sealed class FeatherWidget : Form
 {
     internal const string HostName = "feather.resource";
     internal const string Origin = "https://" + HostName;
-    const int CssWidth = 240, CssHeight = 84;   // pill max 213 + layout slack, widget 76 + clamp margin
-    const int OrbSize = 54, PillHeight = 28, WidgetHeight = 76;
+    const int CssWidth = 420, CssHeight = 56;   // horizontal obsidian bar up to 396 px + shadow slack
+    const int PillHeight = 44;
     const int WS_EX_NOACTIVATE = 0x08000000;
     const int WS_EX_TOPMOST = 0x00000008;
     const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -442,25 +442,12 @@ internal sealed class FeatherWidget : Form
         if (!IsHandleCreated && !IsDisposed) CreateHandle();
         float scale = scaleFactor;
         float cx = Width / 2f, cy = Height / 2f;
-        float orbLeft = cx - OrbSize / 2f * scale, orbTop = cy - WidgetHeight / 2f * scale;
-
-        using var path = new GraphicsPath();
-        // Contour units map 1:1 onto css px offset by (27,27) inside the orb box.
-        // 16 points: one anchor plus five cubics of three points each.
-        PointF Pt(int point) => new(orbLeft + (27 + Contour[2 * point]) * scale,
-            orbTop + (27 + Contour[2 * point + 1]) * scale);
-        path.StartFigure();
-        for (int k = 0; k < 5; k++)
-            path.AddBezier(Pt(3 * k), Pt(3 * k + 1), Pt(3 * k + 2), Pt(3 * k + 3));
-        path.CloseFigure();
-
-        float pw = pillWidth * scale, ph = PillHeight * scale;
-        var pill = new RectangleF(cx - pw / 2, cy + 10 * scale, pw, ph);
+        float pw = Math.Clamp(pillWidth, 162, 396) * scale + 2f;
+        float ph = PillHeight * scale + 2f;
+        var pill = new RectangleF(cx - pw / 2f, cy - ph / 2f, pw, ph);
         using var pillPath = new GraphicsPath();
-        pillPath.AddRoundedRectangle(pill, new SizeF(ph / 2, ph / 2));
-
-        var shape = new Region(path);
-        shape.Union(pillPath);
+        pillPath.AddRoundedRectangle(pill, new SizeF(ph / 2f, ph / 2f));
+        var shape = new Region(pillPath);
         var previous = Region;
         Region = shape;
         previous?.Dispose();
@@ -471,7 +458,7 @@ internal sealed class FeatherWidget : Form
     Rectangle cachedBounds;
     bool cachedVisible;
     float cachedScale = 1f;
-    int cachedPillWidth = 84;
+    int cachedPillWidth = 172;
 
     void UpdateCachedVisual()
     {
@@ -480,7 +467,7 @@ internal sealed class FeatherWidget : Form
             cachedBounds = Bounds;
             cachedVisible = Visible;
             cachedScale = scaleFactor > 0 ? scaleFactor : 1f;
-            cachedPillWidth = pillWidth > 0 ? pillWidth : 84;
+            cachedPillWidth = pillWidth > 0 ? pillWidth : 172;
         }
     }
 
@@ -494,13 +481,8 @@ internal sealed class FeatherWidget : Form
         if (!vis || !b.Contains(screenX, screenY)) return false;
         float lx = screenX - b.Left, ly = screenY - b.Top;
         float cx = b.Width / 2f, cy = b.Height / 2f;
-        // Orb circle (~54 px centered vertically above the pill) + pill capsule.
-        float orbCx = cx, orbCy = cy - (WidgetHeight / 2f - 27f) * s, orbR = (OrbSize / 2f + 2f) * s;
-        float dx = lx - orbCx, dy = ly - orbCy;
-        if (dx * dx + dy * dy <= orbR * orbR) return true;
-        float pw = pwCss * s, ph = PillHeight * s;
-        return lx >= cx - pw / 2f - 2f && lx <= cx + pw / 2f + 2f &&
-               ly >= cy + 10f * s - 2f && ly <= cy + 10f * s + ph + 2f;
+        float pw = Math.Clamp(pwCss, 162, 396) * s + 4f, ph = PillHeight * s + 4f;
+        return lx >= cx - pw / 2f && lx <= cx + pw / 2f && ly >= cy - ph / 2f && ly <= cy + ph / 2f;
     }
 
     internal string VisualBoundsSummary()
@@ -596,10 +578,8 @@ internal sealed class FeatherWidget : Form
 
     // Supplied brand cursor over the Feather UI only; the system cursor is never touched.
     const style = document.createElement('style');
-    style.textContent = '*{cursor:url("assets/Feather.cur"),url("CURSOR_DATA") 26 3,auto!important}'
-      + 'button:focus-visible{outline:none!important}'
-      + '#pill:focus-within{box-shadow:inset 0 0 0 .6px #ffffff16,0 2px 5px #0002!important}'
-      + '.gold #pill:focus-within{box-shadow:inset 0 0 0 .6px #ffffff16,0 2px 5px #0002!important}';
+    style.textContent = '*{cursor:url("assets/Feather.cur"),url("CURSOR_DATA") 4 3,auto!important}'
+      + 'button:focus-visible{outline:none!important}';
     document.head.append(style);
     document.addEventListener('pointerup', () => {
       setTimeout(() => { const a = document.activeElement; if (a && a.tagName === 'BUTTON') a.blur(); }, 0);

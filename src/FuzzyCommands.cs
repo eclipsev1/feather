@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace Lightning;
 
-/// <summary>Conservative cleanup for casual/mumbled ASR output; never invents commands.</summary>
+/// <summary>Conservative cleanup for casual, stuttered, or mumbled ASR output; never invents commands.</summary>
 internal static class FuzzyCommands
 {
     const RegexOptions Rx = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
@@ -19,12 +19,52 @@ internal static class FuzzyCommands
         if (string.IsNullOrWhiteSpace(raw)) return raw ?? "";
         string text = raw.Trim();
         // Never rewrite the literal payload of type/write/say commands.
-        if (Regex.IsMatch(text, @"^(?:please\s+)?(?:type|write|say|speak)", Rx)) return text;
+        if (Regex.IsMatch(text, @"^(?:please\s+)?(?:type|write|say|speak)\s+", Rx)) return text;
+        text = CleanDisfluencies(text);
         // Drop spoken fillers at the start of a request.
-        text = Regex.Replace(text, @"^(?:(?:uh+|um+|erm+|hmm+|like|so|okay|ok|well)\s+)+", "", Rx).Trim();
+        text = Regex.Replace(text, @"^(?:(?:uh+|um+|erm+|hmm+|like|so|okay|ok|well|yeah|yes|yep)\s*[,.\s]*)+", "", Rx).Trim();
         foreach (var (pattern, replacement) in Phrases)
             text = Regex.Replace(text, pattern, replacement, Rx);
         return text;
+    }
+
+    /// <summary>
+    /// Cleans human stutters, hesitation fillers, self-correction restarts, and short Whisper garbage lead-ins
+    /// without altering intentional multi-step or conditional requests.
+    /// </summary>
+    internal static string CleanDisfluencies(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string s = raw.Trim();
+
+        // 1. Drop short Whisper lead-in fragment before a clear directed command sentence (e.g. "I'll conceal him. Can you click on X?").
+        var leadSplit = Regex.Match(s, @"^([^.?!]{2,36})[.?!]\s+((?:can|could|would|will)\s+you\s+\S.+|please\s+\S.+|(?:open|click|go\s+to|search|find|play|mute|unmute|set|turn|skip|seek|scroll|close|kill|focus|switch)\s+\S.+)$", Rx);
+        if (leadSplit.Success &&
+            leadSplit.Groups[1].Value.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length <= 5 &&
+            !Regex.IsMatch(leadSplit.Groups[1].Value, @"\b(?:when|until|if|once|after|before|stop|don't|dont|not)\b", Rx))
+        {
+            s = leadSplit.Groups[2].Value.Trim();
+        }
+
+        // 2. Self-correction restart ("open a new thing, uh, open X" / "click the, wait, click Y" / "open brave, actually open chrome").
+        var restart = Regex.Match(s, @"^(.+?)[,;.\s]+(?:uh+|um+|erm+|i\s+mean|i\s+meant|actually|wait|no|nah|instead)[,;.\s]+((?:open|launch|click|tap|go\s+to|search|find|play|scroll|close|kill|focus|switch\s+to|mute|unmute|set|turn|skip|seek)\b.+)$", Rx);
+        if (restart.Success &&
+            !Regex.IsMatch(restart.Groups[1].Value, @"\b(?:and\s+then|until|when|stop\s+when)\b", Rx))
+        {
+            s = restart.Groups[2].Value.Trim();
+        }
+        // Repeated verb restart across a sentence boundary ("open a new thing. Open X." -> "Open X.").
+        var sentRestart = Regex.Match(s, @"^(open|click|go\s+to|search|play|scroll|close|kill|turn|set)\s+[^.?!]{2,40}[.?!]\s+(\1\s+\S.+)$", Rx);
+        if (sentRestart.Success)
+            s = sentRestart.Groups[2].Value.Trim();
+
+        // 3. Remove mid-utterance hesitation sounds ("uh", "um", "erm", "uhh", "umm").
+        s = Regex.Replace(s, @"(?<=\s|^)(?:uh+|um+|erm+|hmm+)(?=\s|$|[,.])", " ", Rx);
+        // 4. Collapse consecutive immediate stuttered word duplicates ("open open" -> "open", "the the" -> "the").
+        s = Regex.Replace(s, @"\b([a-z]{2,})\s+\1\b", "$1", Rx);
+        s = Regex.Replace(s, @"\s+([,.?!])", "$1");
+        s = Regex.Replace(s, @"\s+", " ").Trim();
+        return s;
     }
 
     internal static int Distance(string a, string b)

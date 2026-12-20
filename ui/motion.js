@@ -1,65 +1,70 @@
-// Geometry in device-independent pixels.
-// Parameters are label, phase rate, breathing depth, contour travel and mic gain.
+// Telemetry ring & voice meter motion for Feather's Obsidian Arc HUD bar.
 const profiles = {
-  connecting:  ['Connecting...',1.56,.013,.32,0],
-  idle:        ['Idle',        0.98, .008, .16, 0],
-  listening:   ['Listening',   1.35, .012, .28, 1],
-  thinking:    ['Thinking',    2.52, .018, .99, 0],
-  acting:      ['Working',     3.78, .021, .87, 0],
-  interrupted: ['Stopped',     0,   0,    0,   0],
-  success:     ['Done',        1.2, .007, .12, 0],
-  error:       ['Try again',   1,   .009, .14, 0],
-  paused:      ['Paused',      0,   0,    0,   0]
+  connecting:  ['Initializing', 1.15, 0],
+  idle:        ['Ready',        0.25, 0],
+  listening:   ['Listening',    0.65, 1],
+  thinking:    ['Thinking',     2.10, 0],
+  acting:      ['Working',      2.80, 0],
+  interrupted: ['Stopped',      0.00, 0],
+  success:     ['Done',         0.55, 0],
+  error:       ['Check status', 0.25, 0],
+  paused:      ['Paused',       0.00, 0]
 };
-const blues = ['#9cf2f9','#63d4fa','#49affd','#4788f7','#949eff','#112339'];
-const quiet = ['#b4d2e6','#98bbd4','#87a6cb','#7a96c2','#a2b8d9','#232d39'];
-const golds = ['#fff2ca','#ffe4a6','#ffca74','#efa55d','#ffd198','#39230e'];
-const clamp=(n,a=0,b=1)=>Math.min(b,Math.max(a,n));
-// Absolute cubic Bézier anchors. Control point offsets animate the glass,
-// while the plume stays legible and the tip holds its direction.
-const contour=[-25.7,4.4,-26.3,-8.4,-15.7,-19.6,-1.5,-23.5,6.7,-25.8,15.9,-28.3,20.7,-23.6,25.4,-19,26.7,-7.8,25.4,1.3,23.4,15.2,14.8,25.8,.2,26,-14.2,26.2,-25.1,17.7,-25.7,4.4];
-function outline(t,warp,sound) {
-  const a=Math.cos(t*.93)*warp,b=Math.sin(t*1.13)*warp,c=Math.sin(t*.81)*warp;
-  const offsets=[-b,a,-b,a,a,b,c,b,c,b,a,-c-sound,a,-c-sound,a,-c-sound,b,-a,b,-a,b,-a,-c,a,-c,a,-c,a,-b,a,-b,a];
-  const pts=contour.map((x,i)=>(x+offsets[i]).toFixed(2));
-  return 'M'+pts.slice(0,2).join(' ')+'C'+pts.slice(2).join(' ')+'Z';
-}
-function startMotion(root, model, reduced){
-  const q=s=>root.querySelector(s);
-  const path=q('#drop'), lens=q('#refraction'), crystal=q('#crystal'), mark=q('#plume');
-  const colors=[...root.querySelectorAll('#frost stop'),mark];
-  const rgb=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));
-  const normal=blues.map(rgb),fast=golds.map(rgb),rest=quiet.map(rgb);
-  let phase=0,level=0,warp=0,mute=-1,gold=-1,last=0,prevKey='',prevPath='',prevTransform='';
-  function draw(now){
-    const elapsed=Math.min(60,now-last);
-    const {state,lightning}=model, still=reduced();
-    const key=state+lightning+still;
-    const speed=lightning?1:0;
-    const desat=['connecting','paused','idle','interrupted'].includes(state)?1:0;
-    const [label,rate,breathe,strength,react]=profiles[state];
-    if(key===prevKey && Math.abs(speed-gold)<.001 && Math.abs(desat-mute)<.001 && (!rate || (still && !react)))return;
-    if(elapsed<15 && prevKey===key)return;
-    last=now;prevKey=key;
-    const glide=(a,b,ms)=>a+(b-a)*(1-Math.exp(-elapsed/ms));
-    const target=react*model.level;
-    level=!rate?0:glide(level,target,target>level?44:136);
-    if(gold<0 || Math.abs(speed-gold)>.0001 || Math.abs(desat-mute)>.0001){
-      mute=mute<0||still||Math.abs(desat-mute)<.002?desat:glide(mute,desat,108);
-      gold=gold<0||still||Math.abs(speed-gold)<.002?speed:glide(gold,speed,166);
-      colors.forEach((el,i)=>el.setAttribute(el===mark?'fill':'stop-color','rgb('+normal[i].map((v,k)=>Math.round((v+(rest[i][k]-v)*mute)*(1-gold)+fast[i][k]*gold)).join(',')+')'));
+const teals = ['#2dd4bf', '#38bdf8', '#2dd4bf'];
+const golds = ['#fbbf24', '#f59e0b', '#fbbf24'];
+const mutes = ['#64748b', '#94a3b8', '#64748b'];
+const clamp = (n, a = 0, b = 1) => Math.min(b, Math.max(a, n));
+
+function startMotion(root, model, reduced) {
+  const outer = root.querySelector('#ringOuter');
+  const inner = root.querySelector('#ringInner');
+  const stops = [...root.querySelectorAll('#fArc stop')];
+  const plumeBot = root.querySelector('#plume path:nth-child(2)');
+  const bars = [...root.querySelectorAll('#meter i')];
+  let angle = 0, level = 0, last = 0, prevMode = '';
+
+  function applyPalette(mode) {
+    if (mode === prevMode) return;
+    prevMode = mode;
+    const pal = mode === 'gold' ? golds : mode === 'muted' ? mutes : teals;
+    if (stops.length >= 2) {
+      stops[0].setAttribute('stop-color', pal[0]);
+      stops[1].setAttribute('stop-color', pal[1]);
     }
-    if(!still)phase+=elapsed*.001*rate*(1+.51*gold);
-    warp=still||!rate?0:glide(warp,strength*(1+gold*.36)+level*.68,142);
-    const d=outline(phase,warp,still?0:level);
-    if(d!==prevPath)path.setAttribute('d',prevPath=d);
-    const amount=still?0:Math.sin(phase)*breathe+level*.082;
-    const bob=still||!rate?0:Math.sin(phase*.86)*.4;
-    const transform='translateY('+bob.toFixed(2)+'px) scale('+(1+amount).toFixed(4)+')';
-    if(transform!==prevTransform)crystal.style.transform=prevTransform=transform;
-    if(!still && rate)lens.setAttribute('transform','translate('+(Math.cos(phase)*3*warp).toFixed(2)+' '+(Math.sin(phase*1.35)*4*warp).toFixed(2)+')');
-    
+    if (plumeBot) plumeBot.setAttribute('fill', pal[2]);
   }
-  function loop(now){draw(now);requestAnimationFrame(loop)}
-  requestAnimationFrame(loop);
+
+  function frame(now) {
+    const dt = last ? Math.min(60, now - last) : 16;
+    last = now;
+    const still = reduced();
+    const { state, lightning } = model;
+    const [, rate, react] = profiles[state] || profiles.listening;
+    const mode = lightning ? 'gold' : ['paused', 'interrupted', 'idle'].includes(state) ? 'muted' : 'teal';
+    applyPalette(mode);
+
+    const targetLevel = react ? model.level : (state === 'thinking' || state === 'acting' ? 0.42 : 0);
+    const k = 1 - Math.exp(-dt / (targetLevel > level ? 45 : 130));
+    level += (targetLevel - level) * k;
+
+    if (!still && rate > 0) {
+      angle = (angle + dt * 0.045 * rate * (lightning ? 1.55 : 1)) % 360;
+      if (outer) outer.style.transform = `rotate(${angle.toFixed(1)}deg)`;
+      if (inner) inner.style.transform = `rotate(${(-angle * 0.65).toFixed(1)}deg)`;
+    }
+
+    if (bars.length === 3) {
+      for (let i = 0; i < 3; i++) {
+        const wave = still || rate === 0 ? 0.15 : 0.45 + 0.55 * Math.abs(Math.sin(now * 0.006 * Math.max(0.8, rate) + i * 1.15));
+        const h = state === 'listening'
+          ? 1 + clamp(level * 2.7 * (0.75 + i * 0.12), 0, 2.5)
+          : state === 'thinking' || state === 'acting'
+            ? 1 + wave * 1.85
+            : 1;
+        bars[i].style.transform = `scaleY(${h.toFixed(2)})`;
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
 }

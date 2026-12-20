@@ -8,12 +8,11 @@ public enum MicState { Starting, Listening, Paused, Unavailable }
 
 internal sealed class ListeningBadge : IDisposable
 {
-    internal const int Size = 100;
+    internal const int Size = 164;
     const int Center = Size / 2;
-    const int OrbDrawSize = 54;
+    const int PillW = 152, PillH = 40, PillTop = 18;
+    const int OrbDrawSize = 28;
 
-    sealed record Tokens(float CenterY, int PillTop, int PillWidth, int PillHeight, string Surface, string Font,
-        float TypeSize, int ControlOffset, int ControlSize, string Control, string Ink);
     internal sealed record Timing(int Attack, int Release, int Breath, int FastBreath,
         int Pulse, int Ring, int Caption);
 
@@ -23,25 +22,21 @@ internal sealed class ListeningBadge : IDisposable
         return JsonSerializer.Deserialize<T>(file);
     }
 
-    static readonly Tokens Spec = Read<Tokens>("tokens");
     internal static readonly Timing Motion = Read<Timing>("motion");
-    static readonly float PillY = Spec.PillTop + Spec.PillHeight / 2f;
-    static readonly float ButtonX = Center + Spec.ControlOffset;
+    static readonly float PillY = PillTop + PillH / 2f;
+    static readonly float ButtonX = Center + PillW / 2f - 18f;
     static readonly ImageAttributes AmberTint = BuildAmberTint();
     readonly Bitmap orbArt = LoadFeatherArt();
-    readonly Font font = new(Spec.Font, Spec.TypeSize, GraphicsUnit.Pixel);
-    readonly SolidBrush surface = new(ColorTranslator.FromHtml(Spec.Surface));
-    readonly SolidBrush button = new(ColorTranslator.FromHtml(Spec.Control));
-    readonly SolidBrush ink = new(ColorTranslator.FromHtml(Spec.Ink));
-    readonly StringFormat centered = new(StringFormat.GenericTypographic)
+    readonly Font font = new("Segoe UI Semibold", 12f, GraphicsUnit.Pixel);
+    readonly SolidBrush ink = new(Color.FromArgb(241, 245, 249));
+    readonly StringFormat leftFmt = new(StringFormat.GenericDefault)
     {
-        Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
-        FormatFlags = StringFormatFlags.NoWrap
+        Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center,
+        Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap
     };
 
-    // The 16 px icon gets a full 28 px target; don't steal input from the desktop outside the pill.
     internal static bool OnButton(float x, float y) =>
-        Math.Abs(x - ButtonX) <= 14 && Math.Abs(y - PillY) <= 14;
+        Math.Abs(x - ButtonX) <= 15 && Math.Abs(y - PillY) <= 15;
 
     static Bitmap LoadFeatherArt()
     {
@@ -72,38 +67,25 @@ internal sealed class ListeningBadge : IDisposable
         float phase, float level, float pulse, bool hover, bool pressed)
     {
         g.ScaleTransform(scale, scale);
-        float h = Spec.PillHeight, w = Spec.PillWidth;
-        using (var path = new GraphicsPath())
+        Color accent = fast ? Color.FromArgb(251, 191, 36) : resume ? Color.FromArgb(100, 116, 139) : Color.FromArgb(45, 212, 191);
+        float px = Center - PillW / 2f;
+        var rect = new RectangleF(px, PillTop, PillW, PillH);
+        using (var path = RoundedRect(rect, PillH / 2f))
+        using (var bg = new LinearGradientBrush(rect, Color.FromArgb(242, 15, 23, 36), Color.FromArgb(246, 8, 12, 20), LinearGradientMode.Vertical))
+        using (var rim = new Pen(Color.FromArgb(fast ? 130 : 88, accent.R, accent.G, accent.B), 1f))
         {
-            path.AddArc(Center - w / 2, Spec.PillTop, h, h, 90, 180);
-            path.AddArc(Center + w / 2 - h, Spec.PillTop, h, h, -90, 180);
-            path.CloseFigure();
-            g.FillPath(surface, path);
-        }
-        g.DrawString(label, font, Brushes.White, new PointF(Center - 9, PillY + 0.4f), centered);
-        float r = Spec.ControlSize / 2f + (pressed ? -0.7f : hover ? 0.8f : 0);
-        g.FillEllipse(hover ? Brushes.White : button, ButtonX - r, PillY - r, 2 * r, 2 * r);
-        if (resume)
-        {
-            g.FillPolygon(ink, new PointF[] { new(ButtonX - 2, PillY - 3.6f),
-                new(ButtonX + 3.6f, PillY), new(ButtonX - 2, PillY + 3.6f) });
-        }
-        else
-        {
-            using var stop = new GraphicsPath();
-            stop.AddRoundedRectangle(new RectangleF(ButtonX - 3, PillY - 3, 6, 6), new SizeF(1.4f, 1.4f));
-            g.FillPath(ink, stop);
+            g.FillPath(bg, path);
+            g.DrawPath(rim, path);
         }
 
-        // Render Feather's own orb art (never a scalloped cloud or pointer logo).
+        // Left rotating Feather arc emblem
         var state = g.Save();
-        float wave = MathF.Sin(phase);
-        float swell = 1 + 0.014f * wave + 0.065f * level + 0.05f * pulse;
-        g.TranslateTransform(Center, Spec.CenterY);
-        g.RotateTransform(2.5f * wave + 6f * level);
-        g.ScaleTransform(swell, swell + 0.025f * level);
+        float orbX = px + 6f + OrbDrawSize / 2f;
+        float swell = 1 + 0.015f * MathF.Sin(phase) + 0.04f * level + 0.03f * pulse;
+        g.TranslateTransform(orbX, PillY);
+        g.RotateTransform(fast ? phase * 18f : phase * 4f);
+        g.ScaleTransform(swell, swell);
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        g.PixelOffsetMode = PixelOffsetMode.Half;
         var dest = new Rectangle(-OrbDrawSize / 2, -OrbDrawSize / 2, OrbDrawSize, OrbDrawSize);
         if (orbArt != null)
         {
@@ -112,31 +94,50 @@ internal sealed class ListeningBadge : IDisposable
         }
         else
         {
-            DrawFallbackFeather(g, fast);
+            using var ring = new Pen(accent, 2f);
+            g.DrawEllipse(ring, -11, -11, 22, 22);
         }
         g.Restore(state);
+
+        // Status text
+        g.DrawString(label, font, ink, new RectangleF(px + 41f, PillTop, PillW - 74f, PillH), leftFmt);
+
+        // Stop / Resume micro button
+        float r = 11f + (pressed ? -0.8f : hover ? 0.6f : 0f);
+        using var btnFill = new SolidBrush(Color.FromArgb(hover ? 42 : 20, 255, 255, 255));
+        using var btnRim = new Pen(Color.FromArgb(resume ? 180 : 75, resume ? accent.R : 255, resume ? accent.G : 255, resume ? accent.B : 255), 1f);
+        g.FillEllipse(btnFill, ButtonX - r, PillY - r, 2 * r, 2 * r);
+        g.DrawEllipse(btnRim, ButtonX - r, PillY - r, 2 * r, 2 * r);
+        if (resume)
+        {
+            using var playBrush = new SolidBrush(accent);
+            g.FillPolygon(playBrush, new PointF[] { new(ButtonX - 2.5f, PillY - 4f), new(ButtonX + 4f, PillY), new(ButtonX - 2.5f, PillY + 4f) });
+        }
+        else
+        {
+            using var stopBrush = new SolidBrush(Color.FromArgb(241, 245, 249));
+            using var stop = RoundedRect(new RectangleF(ButtonX - 3.2f, PillY - 3.2f, 6.4f, 6.4f), 1.4f);
+            g.FillPath(stopBrush, stop);
+        }
     }
 
-    static void DrawFallbackFeather(Graphics g, bool fast)
+    static GraphicsPath RoundedRect(RectangleF r, float rad)
     {
-        float r = OrbDrawSize * 0.46f;
-        using var bg = new LinearGradientBrush(new PointF(0, -r), new PointF(0, r),
-            fast ? Color.FromArgb(255, 224, 130) : Color.FromArgb(121, 207, 255),
-            fast ? Color.FromArgb(230, 145, 55) : Color.FromArgb(134, 150, 255));
-        g.FillEllipse(bg, -r, -r, 2 * r, 2 * r);
-        using var pen = new Pen(Color.FromArgb(230, 17, 35, 57), 2.4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-        g.DrawBezier(pen, -9f, 11f, -3f, 2f, 3f, -5f, 10f, -11f);
-        g.DrawBezier(pen, -5f, 4f, -1f, -6f, 5f, -10f, 10f, -11f);
-        g.DrawBezier(pen, -5f, 4f, 4f, 3f, 8f, -3f, 10f, -11f);
+        float d = Math.Min(rad * 2, Math.Min(r.Width, r.Height));
+        var p = new GraphicsPath();
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
     }
 
     public void Dispose()
     {
         orbArt?.Dispose();
         font.Dispose();
-        surface.Dispose();
-        button.Dispose();
         ink.Dispose();
-        centered.Dispose();
+        leftFmt.Dispose();
     }
 }

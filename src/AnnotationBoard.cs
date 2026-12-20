@@ -4,8 +4,8 @@ using System.Drawing.Imaging;
 namespace Lightning;
 
 /// <summary>
-/// Click-through on-screen text and drawing layer (Skydive-style visual communication).
-/// Voice/agent commands can show, resize, move, erase and draw; the HUD stays out of model captures.
+/// Click-through HUD response card and on-screen drawing layer.
+/// Measures and pads text cleanly so multi-line replies never clip, and stays invisible to model captures.
 /// </summary>
 internal sealed class AnnotationBoard : IDisposable
 {
@@ -32,7 +32,7 @@ internal sealed class AnnotationBoard : IDisposable
     bool disposed;
     long lastRenderAt;
 
-    readonly System.Windows.Forms.Timer autoHide = new() { Interval = 9000 };
+    readonly System.Windows.Forms.Timer autoHide = new() { Interval = 9500 };
 
     static readonly Rectangle ScreenRect = new(
         Screen.PrimaryScreen.Bounds.Left, Screen.PrimaryScreen.Bounds.Top,
@@ -53,8 +53,9 @@ internal sealed class AnnotationBoard : IDisposable
             autoHide.Stop();
             lock (gate)
             {
-                if (strokes.Count > 0) { text = ""; lastResponse = ""; hasCard = false; }
-                else { text = ""; lastResponse = ""; hasCard = false; }
+                text = "";
+                lastResponse = "";
+                hasCard = false;
             }
             Render();
         };
@@ -80,20 +81,23 @@ internal sealed class AnnotationBoard : IDisposable
         if (value.Length == 0) return;
         Post(() =>
         {
+            int holdMs;
             lock (gate)
             {
                 if (value == lastResponse && hasCard) return;
-                if (value.Length > 900) value = value[..900];
+                if (value.Length > 2200) value = value[..2199].TrimEnd() + "…";
                 scale = 1f;
-                cardX = -1; // auto-center under orb
-                cardY = -1; // auto-anchor below orb
+                cardX = -1; // auto-center under HUD bar
+                cardY = -1;
                 hasCard = true;
                 text = value;
                 lastResponse = value;
-                cardColor = Color.FromArgb(245, 247, 252);
+                cardColor = Color.FromArgb(241, 245, 249);
                 cardBackground = true;
+                holdMs = Math.Clamp(6500 + value.Length * 45, 8000, 22000);
             }
             autoHide.Stop();
+            autoHide.Interval = holdMs;
             autoHide.Start();
             Render();
         });
@@ -107,13 +111,13 @@ internal sealed class AnnotationBoard : IDisposable
         {
             lock (gate)
             {
-                if (value.Length > 900) value = value[..900];
+                if (value.Length > 2200) value = value[..2199].TrimEnd() + "…";
                 text = value;
                 lastResponse = value;
                 hasCard = true;
                 scale = Math.Clamp(size, 0.5f, 3f);
                 cardX = x;
-                cardY = y < 0 ? 118 : y;
+                cardY = y < 0 ? 78 : y;
                 cardColor = ParseColor(color);
                 cardBackground = background;
             }
@@ -122,7 +126,7 @@ internal sealed class AnnotationBoard : IDisposable
         });
     }
 
-    Color cardColor = Color.FromArgb(245, 247, 252);
+    Color cardColor = Color.FromArgb(241, 245, 249);
     bool cardBackground = true;
 
     internal void RepositionIfAnchored()
@@ -188,7 +192,7 @@ internal sealed class AnnotationBoard : IDisposable
         });
     }
 
-    internal void DrawShape(string shape, string color = "gold", bool marker = false, float size = 1f)
+    internal void DrawShape(string shape, string color = "teal", bool marker = false, float size = 1f)
     {
         shape = (shape ?? "").ToLowerInvariant();
         Post(() =>
@@ -207,7 +211,7 @@ internal sealed class AnnotationBoard : IDisposable
             var stroke = new Stroke
             {
                 Shape = shape, Points = pts, Color = ParseColor(color),
-                Marker = marker, Width = marker ? 12f : 4f
+                Marker = marker, Width = marker ? 12f : 3.5f
             };
             lock (gate) { strokes.Add(stroke); if (strokes.Count > 60) strokes.RemoveAt(0); }
             Render();
@@ -265,20 +269,18 @@ internal sealed class AnnotationBoard : IDisposable
         }
     }
 
-    static Color ParseColor(string name)
+    static Color ParseColor(string name) => (name ?? "").Trim().ToLowerInvariant() switch
     {
-        return (name ?? "").Trim().ToLowerInvariant() switch
-        {
-            "black" or "ink" => Color.FromArgb(12, 16, 24),
-            "gold" or "yellow" or "amber" => Color.FromArgb(255, 214, 125),
-            "red" => Color.FromArgb(255, 112, 112),
-            "green" => Color.FromArgb(130, 240, 160),
-            "blue" or "cyan" => Color.FromArgb(120, 205, 255),
-            "orange" => Color.FromArgb(255, 168, 92),
-            "pink" => Color.FromArgb(255, 150, 200),
-            _ => Color.White
-        };
-    }
+        "black" or "ink" => Color.FromArgb(12, 16, 24),
+        "gold" or "yellow" or "amber" => Color.FromArgb(251, 191, 36),
+        "red" => Color.FromArgb(251, 113, 133),
+        "green" => Color.FromArgb(74, 222, 128),
+        "teal" or "cyan" => Color.FromArgb(45, 212, 191),
+        "blue" => Color.FromArgb(56, 189, 248),
+        "orange" => Color.FromArgb(251, 146, 60),
+        "pink" => Color.FromArgb(244, 114, 182),
+        _ => Color.FromArgb(241, 245, 249)
+    };
 
     void Render()
     {
@@ -307,34 +309,46 @@ internal sealed class AnnotationBoard : IDisposable
             }
             window ??= new LayerWindow();
 
+            bool fast = Overlay.I != null && Overlay.I.IsFast;
+            Color accent = fast ? Color.FromArgb(251, 191, 36) : Color.FromArgb(45, 212, 191);
+
             using var measureBitmap = new Bitmap(1, 1);
             using var measure = Graphics.FromImage(measureBitmap);
-            measure.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
-            using var format = new StringFormat(StringFormat.GenericTypographic)
+            measure.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            using var format = new StringFormat(StringFormat.GenericDefault)
             {
                 Trimming = StringTrimming.None,
                 FormatFlags = StringFormatFlags.NoClip | StringFormatFlags.MeasureTrailingSpaces
             };
             Font font = null;
+            Font metaFont = null;
             int maxWidth = 0, cardWidth = 0, cardHeight = 0, left = 0, top = 0;
-            const int padX = 28, padY = 20;
+            int padX = 22, padTop = 10, padBottom = 18, headerH = bg ? 24 : 0;
             try
             {
                 float s = showScale;
                 SizeF measured = SizeF.Empty;
-                // Fit the whole response: grow down the screen and shrink the font only if needed.
-                for (int attempt = 0; attempt < 8; attempt++)
+                int innerW = 0;
+                // Measure with generous width/height safety buffers so GDI+ wrapping never clips last characters or descenders.
+                for (int attempt = 0; attempt < 9; attempt++)
                 {
                     font?.Dispose();
-                    font = new Font("Segoe UI", 19.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-                    maxWidth = Math.Min((int)Math.Round(760 * s), ScreenRect.Width - 80);
-                    maxWidth = Math.Max(maxWidth, 240);
+                    metaFont?.Dispose();
+                    font = new Font("Segoe UI", 16.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+                    metaFont = new Font("Segoe UI Semibold", 10.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+                    padX = (int)Math.Round(22 * s);
+                    padTop = (int)Math.Round(10 * s);
+                    padBottom = (int)Math.Round(18 * s);
+                    headerH = bg ? (int)Math.Round(26 * s) : 0;
+                    maxWidth = Math.Max(260, Math.Min((int)Math.Round(840 * s), ScreenRect.Width - 48));
+                    innerW = Math.Max(120, maxWidth - padX * 2 - 14);
                     measured = showText.Length == 0 ? SizeF.Empty
-                        : measure.MeasureString(showText, font, new SizeF(maxWidth - padX * 2, 10000), format);
-                    cardWidth = showText.Length == 0 ? 0
-                        : Math.Min(maxWidth, Math.Max((int)Math.Round(160 * s), (int)Math.Ceiling(measured.Width) + padX * 2 + 12));
-                    cardHeight = showText.Length == 0 ? 0 : (int)Math.Ceiling(measured.Height) + padY * 2 + 6;
-                    if (showText.Length == 0 || cardHeight <= ScreenRect.Height - 24 || s <= 0.6f) break;
+                        : measure.MeasureString(showText, font, innerW, format);
+                    int contentW = (int)Math.Ceiling(measured.Width) + 14;
+                    int minW = bg ? (int)Math.Round(220 * s) : (int)Math.Round(120 * s);
+                    cardWidth = showText.Length == 0 ? 0 : Math.Min(maxWidth, Math.Max(minW, contentW + padX * 2));
+                    cardHeight = showText.Length == 0 ? 0 : headerH + padTop + (int)Math.Ceiling(measured.Height) + padBottom + 6;
+                    if (showText.Length == 0 || cardHeight <= ScreenRect.Height - 28 || s <= 0.58f) break;
                     s *= 0.9f;
                 }
                 var widget = Overlay.I?.Widget;
@@ -342,19 +356,18 @@ internal sealed class AnnotationBoard : IDisposable
                 if (anchoredToWidget)
                 {
                     left = widget.Left + (widget.Width - cardWidth) / 2;
-                    top = widget.Bottom + 4;
+                    top = widget.Bottom + 8;
                     if (top + cardHeight > ScreenRect.Bottom - 8 && widget.Top - cardHeight - 8 >= ScreenRect.Top + 8)
                         top = widget.Top - cardHeight - 8;
                 }
                 else
                 {
                     left = x < 0 ? ScreenRect.Left + (ScreenRect.Width - cardWidth) / 2 : (int)x;
-                    top = y < 0 ? ScreenRect.Top + 98 : (int)y;
+                    top = y < 0 ? ScreenRect.Top + 76 : (int)y;
                 }
                 left = Math.Clamp(left, ScreenRect.Left + 8, Math.Max(ScreenRect.Left + 8, ScreenRect.Right - cardWidth - 8));
                 top = Math.Clamp(top, ScreenRect.Top + 8, Math.Max(ScreenRect.Top + 8, ScreenRect.Bottom - cardHeight - 8));
 
-                // A text-only card presents just its own small region instead of a full-screen DIB.
                 var bounds = showStrokes.Count == 0 && showText.Length > 0
                     ? new Rectangle(left, top, Math.Max(1, cardWidth), Math.Max(1, cardHeight))
                     : ScreenRect;
@@ -363,11 +376,11 @@ internal sealed class AnnotationBoard : IDisposable
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                     foreach (var stroke in showStrokes)
                     {
                         if (stroke.Points == null || stroke.Points.Length < 2) continue;
-                        Color strokeColor = stroke.Marker ? Color.FromArgb(150, stroke.Color) : stroke.Color;
+                        Color strokeColor = stroke.Marker ? Color.FromArgb(145, stroke.Color) : stroke.Color;
                         using var pen = new Pen(strokeColor, stroke.Width)
                         {
                             StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round
@@ -380,21 +393,37 @@ internal sealed class AnnotationBoard : IDisposable
                         if (bg)
                         {
                             using var back = new LinearGradientBrush(rect,
-                                Color.FromArgb(236, 17, 20, 27),
-                                Color.FromArgb(238, 10, 12, 17),
+                                Color.FromArgb(242, 14, 21, 33),
+                                Color.FromArgb(244, 8, 12, 20),
                                 LinearGradientMode.Vertical);
-                            using var border = new Pen(Color.FromArgb(62, 255, 255, 255), 1.15f);
-                            using var path = new GraphicsPath();
-                            int radius = Math.Min(18, Math.Max(6, rect.Height / 2));
-                            path.AddArc(rect.X, rect.Y, radius * 2, radius * 2, 180, 90);
-                            path.AddArc(rect.Right - radius * 2, rect.Y, radius * 2, radius * 2, 270, 90);
-                            path.AddArc(rect.Right - radius * 2, rect.Bottom - radius * 2, radius * 2, radius * 2, 0, 90);
-                            path.AddArc(rect.X, rect.Bottom - radius * 2, radius * 2, radius * 2, 90, 90);
-                            path.CloseFigure();
+                            using var border = new Pen(Color.FromArgb(fast ? 96 : 68, accent.R, accent.G, accent.B), 1f);
+                            using var path = RoundedRect(rect, Math.Min(14, Math.Max(8, rect.Height / 3)));
                             g.FillPath(back, path);
                             g.DrawPath(border, path);
+
+                            // Subtle top hairline divider beneath the mini HUD header.
+                            int lineY = rect.Y + headerH;
+                            using var div = new Pen(Color.FromArgb(28, 255, 255, 255), 1f);
+                            g.DrawLine(div, rect.X + padX, lineY, rect.Right - padX, lineY);
+
+                            // Header dot + "FEATHER" + right-aligned mode label.
+                            int dotSize = (int)Math.Max(5, Math.Round(6 * s));
+                            using var dotBrush = new SolidBrush(accent);
+                            g.FillEllipse(dotBrush, rect.X + padX, rect.Y + (headerH - dotSize) / 2f, dotSize, dotSize);
+                            using var metaBrush = new SolidBrush(Color.FromArgb(170, 203, 213, 225));
+                            using var accentBrush = new SolidBrush(Color.FromArgb(220, accent.R, accent.G, accent.B));
+                            using var lfmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+                            using var rfmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+                            g.DrawString("FEATHER", metaFont, metaBrush,
+                                new RectangleF(rect.X + padX + dotSize + 7 * s, rect.Y, 140 * s, headerH), lfmt);
+                            g.DrawString(fast ? "LIGHTNING" : "LIVE", metaFont, accentBrush,
+                                new RectangleF(rect.Right - padX - 110 * s, rect.Y, 110 * s, headerH), rfmt);
                         }
-                        var textRect = new RectangleF(rect.X + padX, rect.Y + padY, Math.Max(1, rect.Width - padX * 2), Math.Max(1, rect.Height - padY * 2 + 4));
+                        var textRect = new RectangleF(
+                            rect.X + padX - 2,
+                            rect.Y + headerH + padTop,
+                            Math.Max(1, rect.Width - padX * 2 + 8),
+                            Math.Max(1, rect.Height - headerH - padTop - padBottom + 10));
                         using var brush = new SolidBrush(color);
                         g.DrawString(showText, font, brush, textRect, format);
                     }
@@ -402,9 +431,21 @@ internal sealed class AnnotationBoard : IDisposable
                 if (!window.Visible) window.Show();
                 lastRenderAt = Environment.TickCount64;
             }
-            finally { font?.Dispose(); }
+            finally { font?.Dispose(); metaFont?.Dispose(); }
         }
         catch { }
+    }
+
+    static GraphicsPath RoundedRect(Rectangle rect, int radius)
+    {
+        int d = Math.Min(radius * 2, Math.Min(rect.Width, rect.Height));
+        var path = new GraphicsPath();
+        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     public void Dispose()

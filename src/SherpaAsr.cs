@@ -1303,7 +1303,45 @@ public sealed class SherpaAsr : IDisposable
             if (digits != null)
                 w = System.Text.RegularExpressions.Regex.Replace(w, @"\b\d{1,2}-\d\b", digits);
         }
+        // Smart command-clarity comparison: when Whisper garbles a common command word (e.g. "open the Nintab?")
+        // while Parakeet hears clean English command phrasing ("open the new tab?"), prefer Parakeet.
+        int wScore = ScoreCommandClarity(w, matchesKnownApp);
+        int pScore = ScoreCommandClarity(p, matchesKnownApp);
+        if ((TranscriptsAgree(w, p) && pScore > wScore) || pScore >= wScore + 3)
+            return p;
         return w;
+    }
+
+    static readonly string[] CommonCommandPhrases =
+    {
+        "new tab", "close tab", "next tab", "previous tab", "reopen tab", "address bar", "search bar",
+        "go back", "go forward", "full screen", "scroll down", "scroll up", "scroll to top", "scroll to bottom",
+        "lightning mode", "normal speed", "stop working", "stop listening", "turn on", "turn off",
+        "volume up", "volume down", "mute this app", "unmute", "skip halfway", "click on", "can you open", "could you open"
+    };
+
+    static int ScoreCommandClarity(string text, Func<string, bool> matchesKnownApp)
+    {
+        string low = StripPunctLower(text);
+        if (low.Length == 0) return -10;
+        int score = 0;
+        foreach (string phrase in CommonCommandPhrases)
+            if (low.Contains(phrase, StringComparison.Ordinal)) score += 3;
+        if (matchesKnownApp != null)
+        {
+            foreach (System.Text.RegularExpressions.Match tok in System.Text.RegularExpressions.Regex.Matches(low, @"\b[a-z][a-z0-9\-]{3,}\b"))
+                if (matchesKnownApp(tok.Value)) score += 4;
+        }
+        // Penalize probable ASR garbage tokens containing unlikely glued consonants/capital shifts mid-sentence.
+        foreach (System.Text.RegularExpressions.Match tok in System.Text.RegularExpressions.Regex.Matches(text, @"\b[A-Za-z]{6,}\b"))
+        {
+            string word = tok.Value;
+            if (matchesKnownApp != null && matchesKnownApp(word)) continue;
+            if (System.Text.RegularExpressions.Regex.IsMatch(word, @"[bcdfghjklmnpqrstvwxz]{4,}", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                score -= 2;
+        }
+        if (text.Contains('\n')) score -= 1;
+        return score;
     }
 
     static string TryExtractFourDigitSpoken(string text)
@@ -1367,7 +1405,9 @@ public sealed class SherpaAsr : IDisposable
             "go back" or "go forward" or "refresh" or "reload" or "find" or "zoom in" or "zoom out" or "reset zoom" or
             "full screen" or "fullscreen" or "undo" or "undo that" or "copy" or "paste" or "select all" or
             "enter" or "press enter" or "escape" or "esc" or
-            "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode")
+            "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode" or
+            "stop" or "stop it" or "stop that" or "stop playing" or "cancel" or "cancel that" or
+            "stop working" or "stop listening" or "pause listening" or "go to sleep")
             return true;
         if (matchesKnownApp != null)
         {

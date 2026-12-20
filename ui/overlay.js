@@ -66,18 +66,17 @@ function setTranscript(text,isFinal=true){
 }
 function setAudioLevel(level){model.level=clamp(Number(level)||0)}
 const ruler=document.createElement('canvas').getContext('2d');
-ruler.font='600 11px "Segoe UI",system-ui,sans-serif';
-let position={x:.5,y:.5},width=84;
+ruler.font='600 12.25px "Segoe UI Semibold","Segoe UI",system-ui,sans-serif';
+let position={x:.5,y:.5},width=172;
 function layout(){
-  const room=Math.max(68,innerWidth-10);
+  const room=Math.max(120,innerWidth-16);
   const label=model.action||profiles[model.state][0];
-  const typical={Listening:84,Working:82,'Connecting...':106};
-  const size=Object.hasOwn(typical,label)?typical[label]:Math.max(68,Math.ceil(ruler.measureText(label).width)+39);
-  width=Math.min(room,field.hidden?Math.min(200,size):clamp(50+ruler.measureText(field.value).width,112,213));
+  const measured=Math.ceil(ruler.measureText(label).width)+104;
+  width=Math.min(room,field.hidden?clamp(measured,162,396):clamp(112+ruler.measureText(field.value).width,220,396));
   pill.style.width=width+'px';
   const edge=width/2+4;
   widget.style.left=clamp(position.x*innerWidth,edge,innerWidth-edge)+'px';
-  widget.style.top=clamp(position.y*innerHeight,42,innerHeight-42)+'px';
+  widget.style.top=clamp(position.y*innerHeight,26,innerHeight-26)+'px';
 }
 let settle;
 function setState(value){

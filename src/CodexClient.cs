@@ -341,7 +341,6 @@ internal static class CodexClient
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            ResetSession();
             throw;
         }
         catch (Exception ex)
@@ -356,11 +355,14 @@ internal static class CodexClient
             if (threadId.Length > 0) ThreadQueues.TryRemove(threadId, out _);
             if (threadId.Length > 0 && turnId.Length > 0 && !completed && ready)
             {
-                _ = Task.Run(async () =>
+                try
                 {
-                    try { await RequestAsync("turn/interrupt", new { threadId, turnId }, TimeSpan.FromSeconds(4), CancellationToken.None).ConfigureAwait(false); }
-                    catch { }
-                });
+                    await RequestAsync("turn/interrupt", new { threadId, turnId }, TimeSpan.FromMilliseconds(900), CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    ResetSession();
+                }
             }
         }
     }

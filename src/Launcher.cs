@@ -42,12 +42,12 @@ public sealed class Launcher : Form
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(420, 612);
-        BackColor = Color.FromArgb(23, 26, 32);
+        BackColor = Color.FromArgb(9, 13, 21);
         DoubleBuffered = true;
         Font = new Font("Segoe UI", 9.5f);
 
-        var title = new Label { Text = "Feather", ForeColor = Color.FromArgb(244, 246, 250), Font = new Font("Segoe UI Semibold", 15f), Location = new Point(24, 18), AutoSize = true };
-        var subtitle = new Label { Text = "Esc twice to stop", ForeColor = Color.FromArgb(168, 180, 197), Font = new Font("Segoe UI", 9f), Location = new Point(293, 26), AutoSize = true };
+        var title = new Label { Text = "FEATHER", ForeColor = Color.FromArgb(241, 245, 249), Font = new Font("Segoe UI Semibold", 13.5f), Location = new Point(24, 18), AutoSize = true };
+        var subtitle = new Label { Text = "Esc twice stops", ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 8.5f), Location = new Point(304, 24), AutoSize = true };
         Controls.Add(title); Controls.Add(subtitle);
         title.MouseDown += (_, e) => { dragging = true; drag = e.Location; };
         title.MouseMove += (_, e) => { if (dragging) Location = new Point(Left + e.X - drag.X, Top + e.Y - drag.Y); };
@@ -70,44 +70,44 @@ public sealed class Launcher : Form
         StyleInfo(micLabel, 188);
         StyleInfo(liveLabel, 210);
 
-        StyleButton(primary, "Start Feather", Color.FromArgb(75, 137, 255), Color.White);
+        StyleButton(primary, "Start listening", Color.FromArgb(15, 118, 110), Color.White);
         primary.Bounds = new Rectangle(24, 238, 372, 38);
         primary.Click += (_, _) => StartStop?.Invoke();
         Controls.Add(primary);
 
-        StyleCheck(screenBox, "Share all displays with the local model", 292, false, v => ScreenShareChanged?.Invoke(v));
-        StyleCheck(audioBox, "Hear computer audio (context only)", 318, false, v => ComputerAudioChanged?.Invoke(v));
-        StyleCheck(speakBox, "Speak answers aloud (off = text only)", 344, false, v => SpeakChanged?.Invoke(v));
+        StyleCheck(screenBox, "Live screen awareness", 292, false, v => ScreenShareChanged?.Invoke(v));
+        StyleCheck(audioBox, "Listen to system audio (context only)", 318, false, v => ComputerAudioChanged?.Invoke(v));
+        StyleCheck(speakBox, "Voice replies (off = HUD card only)", 344, false, v => SpeakChanged?.Invoke(v));
         StyleCheck(fastBox, "Lightning mode", 370, false, v => LightningChanged?.Invoke(v));
-        StyleCheck(duplexBox, "Stream raw audio to local MiniCPM-o", 396, false, v => DuplexChanged?.Invoke(v));
+        StyleCheck(duplexBox, "Experimental duplex audio", 396, false, v => DuplexChanged?.Invoke(v));
 
-        var prompt = new Label { Text = "Ask Feather", ForeColor = Color.FromArgb(160, 170, 188), Location = new Point(24, 432), AutoSize = true, Font = new Font("Segoe UI", 8.5f) };
+        var prompt = new Label { Text = "COMMAND", ForeColor = Color.FromArgb(148, 163, 184), Location = new Point(24, 434), AutoSize = true, Font = new Font("Segoe UI Semibold", 8f) };
         Controls.Add(prompt);
         command.Bounds = new Rectangle(24, 456, 300, 28);
-        command.PlaceholderText = "Ask a question or give a command";
-        command.AccessibleName = "Ask Feather";
-        command.BackColor = Color.FromArgb(33, 37, 45); command.ForeColor = Color.White; command.BorderStyle = BorderStyle.FixedSingle;
-        command.Font = new Font("Segoe UI", 10f);
+        command.PlaceholderText = "Ask or tell Feather what to do…";
+        command.AccessibleName = "Command Feather";
+        command.BackColor = Color.FromArgb(15, 23, 36); command.ForeColor = Color.FromArgb(241, 245, 249); command.BorderStyle = BorderStyle.FixedSingle;
+        command.Font = new Font("Segoe UI", 9.5f);
         command.KeyDown += (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; SubmitCommand(); } };
         Controls.Add(command);
-        StyleButton(send, "Send", Color.FromArgb(52, 58, 70), Color.White);
-        send.Bounds = new Rectangle(332, 456, 64, 26);
+        StyleButton(send, "Send", Color.FromArgb(30, 41, 59), Color.FromArgb(241, 245, 249));
+        send.Bounds = new Rectangle(332, 456, 64, 27);
         send.Click += (_, _) => SubmitCommand();
         Controls.Add(send);
 
-        answerLabel.Bounds = new Rectangle(24, 492, 372, 50);
-        answerLabel.ForeColor = Color.FromArgb(214, 222, 236);
+        answerLabel.Bounds = new Rectangle(24, 492, 372, 48);
+        answerLabel.ForeColor = Color.FromArgb(226, 232, 240);
         answerLabel.Font = new Font("Segoe UI", 9f); answerLabel.AutoEllipsis = true;
         Controls.Add(answerLabel);
         transcriptLabel.Bounds = new Rectangle(24, 540, 372, 20);
-        transcriptLabel.ForeColor = Color.FromArgb(139, 150, 170); transcriptLabel.Font = new Font("Segoe UI", 8.5f);
+        transcriptLabel.ForeColor = Color.FromArgb(148, 163, 184); transcriptLabel.Font = new Font("Segoe UI", 8.5f);
         transcriptLabel.AutoEllipsis = true;
         Controls.Add(transcriptLabel);
 
-        StyleButton(hide, "Hide to badge", Color.FromArgb(38, 43, 53), Color.FromArgb(222, 228, 240));
+        StyleButton(hide, "Minimize to bar", Color.FromArgb(21, 30, 46), Color.FromArgb(226, 232, 240));
         hide.Bounds = new Rectangle(24, 566, 132, 28); hide.Click += (_, _) => { Hide(); HideRequested?.Invoke(); };
         Controls.Add(hide);
-        StyleButton(quit, "Quit", Color.FromArgb(38, 43, 53), Color.FromArgb(222, 228, 240));
+        StyleButton(quit, "Quit", Color.FromArgb(21, 30, 46), Color.FromArgb(226, 232, 240));
         quit.Bounds = new Rectangle(332, 566, 64, 28); quit.Click += (_, _) => QuitRequested?.Invoke();
         Controls.Add(quit);
 
@@ -237,8 +237,8 @@ public sealed class Launcher : Form
         transcriptLabel.Text = next.Transcript.Length > 0 ? "Heard: " + next.Transcript : "";
         answerLabel.Text = next.Answer;
         primary.Text = next.Running ? "Stop listening" : next.Busy || next.Speaking ? "Stop" : "Start listening";
-        primary.BackColor = next.Fast ? Color.FromArgb(248, 196, 106) : Color.FromArgb(181, 211, 236);
-        primary.ForeColor = Color.FromArgb(20, 29, 43);
+        primary.BackColor = next.Fast ? Color.FromArgb(245, 158, 11) : Color.FromArgb(15, 118, 110);
+        primary.ForeColor = next.Fast ? Color.FromArgb(20, 14, 5) : Color.White;
         syncing = true;
         screenBox.Checked = next.Sharing;
         audioBox.Checked = next.ComputerAudio;
@@ -251,9 +251,11 @@ public sealed class Launcher : Form
     {
         base.OnPaint(e);
         e.Graphics.ScaleTransform(DeviceDpi / 96f, DeviceDpi / 96f);
-        using var pen = new Pen(Color.FromArgb(54, 60, 72), 1);
+        using var pen = new Pen(Color.FromArgb(30, 41, 59), 1);
         e.Graphics.DrawRectangle(pen, 0, 0, 419, 611);
-        using var line = new Pen(Color.FromArgb(38, 43, 53), 1);
+        using var topAccent = new Pen(Color.FromArgb(140, 45, 212, 191), 1.5f);
+        e.Graphics.DrawLine(topAccent, 1, 1, 418, 1);
+        using var line = new Pen(Color.FromArgb(30, 41, 59), 1);
         e.Graphics.DrawLine(line, 24, 422, 396, 422);
     }
 

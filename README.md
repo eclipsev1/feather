@@ -5,11 +5,14 @@
 <h1 align="center">Feather</h1>
 
 <p align="center">
-  <strong>Fast, local-first desktop assistant for Windows.</strong><br />
+  <strong>Fast, local-first personal desktop assistant for Windows.</strong><br />
   Talk or type naturally — Feather sees your screen, clicks and types across any app, and keeps your data on your PC by default.
 </p>
 
+> **Early Beta:** Feather is in an **extremely early beta**. Bugs, rough edges, and occasional mishears are expected and are being actively fixed.
+
 <p align="center">
+  <img src="https://img.shields.io/badge/Status-Early%20Beta-F59E0B?style=flat-square" alt="Early Beta" />
   <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/.NET-9.0-512BD4?style=flat-square&logo=dotnet" alt=".NET 9" />
   <img src="https://img.shields.io/badge/Default-Local--First-2EA043?style=flat-square" alt="Local-First" />

@@ -292,6 +292,99 @@ static class CommandChecks
         Check(!AgentLoop.AllowsNavigate("click close"), test, "AllowsNavigate falsely matched close");
         Check(AgentLoop.IsAddressBarElement(IntPtr.Zero, new UiaBridge.ElementInfo { Name = "Address and search bar", Type = "Edit" }), test, "address bar not recognized");
         Check(!AgentLoop.IsAddressBarElement(IntPtr.Zero, new UiaBridge.ElementInfo { Name = "Billing address", Type = "Edit" }), test, "Billing address falsely matched address bar");
+
+        // Benson ports: TargetResolver (near disambiguation + ties + SnapTarget), PrivacyRedactor, SoM badges, click_label.
+        var trEls = new List<UiaBridge.ElementInfo>
+        {
+            new() { Name = "Billing", Type = "Text", X = 40, Y = 40, W = 120, H = 24, Enabled = true },
+            new() { Name = "Save", Type = "Button", X = 180, Y = 40, W = 80, H = 30, Enabled = true },
+            new() { Name = "Shipping", Type = "Text", X = 40, Y = 400, W = 120, H = 24, Enabled = true },
+            new() { Name = "Save", Type = "Button", X = 180, Y = 400, W = 80, H = 30, Enabled = true },
+        };
+        var ambig = TargetResolver.BestMatch("Save", "button", "", trEls);
+        Check(ambig != null && ambig.Ties == 1, test, "TargetResolver should detect tie across duplicate Save buttons");
+        var disambig = TargetResolver.BestMatch("Save", "button", "Shipping", trEls);
+        Check(disambig != null && disambig.Element.Y == 400, test, "TargetResolver near='Shipping' picked wrong Save");
+        var snap = TargetResolver.SnapTarget(174, 52, trEls, 10);
+        Check(snap != null && snap.Value.X >= 180 && snap.Value.Element.Y == 40, test, "SnapTarget missed 6 px near-miss");
+        Check(TargetResolver.SnapTarget(200, 50, trEls, 10) == null, test, "SnapTarget should return null when inside element");
+
+        Check(PrivacyRedactor.RedactText("Open Settings") == "Open Settings", test, "PrivacyRedactor altered normal UI label");
+        string fakeKey = "sk-" + new string('a', 24);
+        Check(!PrivacyRedactor.RedactText("token " + fakeKey).Contains(fakeKey), test, "PrivacyRedactor missed sk- secret");
+        Check(PrivacyRedactor.RedactText("ssn 123-45-6789") == "ssn [REDACTED]", test, "PrivacyRedactor missed SSN");
+        Check(PrivacyRedactor.RedactText("card 4111-1111-1111-1111") == "card [REDACTED]", test, "PrivacyRedactor missed Luhn test card");
+        Check(PrivacyRedactor.RedactText("id 4111-1111-1111-1112") == "id 4111-1111-1112", test, "PrivacyRedactor redacted non-Luhn digits");
+
+        var clPlan = AgentLoop.ParsePlan("{\"action\":\"click_label\",\"target\":\"Save\",\"role\":\"button\",\"near\":\"Shipping\"}");
+        Check(clPlan != null && clPlan.Steps.Count == 1 && clPlan.Steps[0].Action == "click_label" &&
+              clPlan.Steps[0].Role == "button" && clPlan.Steps[0].Near == "Shipping", test, "click_label JSON parse failed");
+        var volPlan = AgentLoop.ParsePlan("{\"action\":\"set_volume\",\"percent\":10}");
+        Check(volPlan != null && volPlan.Steps.Count == 1 && volPlan.Steps[0].Action == "set_volume" && volPlan.Steps[0].Ms == 10, test, "set_volume percent parse failed");
+
+        // Exact volume % and per-app mute routing (never swallowed by global mute).
+        var prevMasterVol = Actions.SetMasterVolumeOverride;
+        var prevMasterMute = Actions.SetMasterMuteOverride;
+        var prevAppAudio = Actions.SetAppAudioOverride;
+        int gotMasterPct = -1;
+        bool? gotMasterMute = null;
+        var gotAppAudio = new List<(string q, int? pct, bool? mute)>();
+        Actions.SetMasterVolumeOverride = p => { gotMasterPct = p; return true; };
+        Actions.SetMasterMuteOverride = m => { gotMasterMute = m; return true; };
+        Actions.SetAppAudioOverride = (q, p, m) => { gotAppAudio.Add((q, p, m)); return true; };
+        try
+        {
+            brain.Submit("turn volume down to 10%");
+            WaitIdle(brain, test);
+            Check(gotMasterPct == 10, test, "master volume 10% failed: got " + gotMasterPct);
+            brain.Submit("mute this app");
+            WaitIdle(brain, test);
+            Check(gotMasterMute == null && gotAppAudio.Count == 1 && gotAppAudio[0].q == "" && gotAppAudio[0].mute == true, test, "mute this app misrouted");
+            brain.Submit("unmute spotify");
+            WaitIdle(brain, test);
+            Check(gotAppAudio.Count == 2 && gotAppAudio[1].q == "spotify" && gotAppAudio[1].mute == false, test, "unmute spotify failed");
+            brain.Submit("set spotify volume to 35%");
+            WaitIdle(brain, test);
+            Check(gotAppAudio.Count == 3 && gotAppAudio[2].q == "spotify" && gotAppAudio[2].pct == 35, test, "set spotify volume failed");
+            brain.Submit("mute the volume");
+            WaitIdle(brain, test);
+            Check(gotMasterMute == true, test, "mute the volume did not set master mute");
+        }
+        finally
+        {
+            Actions.SetMasterVolumeOverride = prevMasterVol;
+            Actions.SetMasterMuteOverride = prevMasterMute;
+            Actions.SetAppAudioOverride = prevAppAudio;
+        }
+        Check(Brain.ShouldSteerActiveAgent("skip halfway in the video", false, false), test, "ShouldSteerActiveAgent missed skip halfway");
+
+        // "turn on lightning mode" / "turn off lightning mode" must toggle SpeedMode only (never route "Turn on." to AgentLoop).
+        int speedAgentCalls = 0;
+        var prevSpeedChat = Model.ChatOverride;
+        Model.ChatOverride = (_, _, _, _) => { speedAgentCalls++; return Task.FromResult(("{\"action\":\"done\",\"summary\":\"ok\"}", 5.0)); };
+        try
+        {
+            brain.Submit("turn on lightning mode");
+            WaitIdle(brain, test);
+            Check(brain.SpeedMode && speedAgentCalls == 0, test, $"turn on lightning mode leaked to AgentLoop={speedAgentCalls} speed={brain.SpeedMode}");
+            brain.Submit("turn off lightning mode");
+            WaitIdle(brain, test);
+            Check(!brain.SpeedMode && speedAgentCalls == 0, test, $"turn off lightning mode failed speed={brain.SpeedMode} agent={speedAgentCalls}");
+            brain.Submit("turn lightning mode on");
+            WaitIdle(brain, test);
+            Check(brain.SpeedMode && speedAgentCalls == 0, test, $"turn lightning mode on failed speed={brain.SpeedMode} agent={speedAgentCalls}");
+            brain.Submit("turn lightning mode off");
+            WaitIdle(brain, test);
+            Check(!brain.SpeedMode && speedAgentCalls == 0, test, $"turn lightning mode off failed speed={brain.SpeedMode} agent={speedAgentCalls}");
+        }
+        finally { Model.ChatOverride = prevSpeedChat; }
+
+        using (var somSrc = new Bitmap(300, 200))
+        {
+            using (var g = Graphics.FromImage(somSrc)) g.Clear(Color.Black);
+            using var somOut = AgentLoop.DrawSoMBadges(somSrc, trEls);
+            Check(somSrc.GetPixel(184, 44).R == 0 && somOut.GetPixel(184, 44) != Color.Black, test, "DrawSoMBadges did not draw badge or mutated src");
+        }
         Check(!AgentLoop.AllowsKillApp("open notepad and type hello"), test, "AllowsKillApp allowed unprompted kill");
         Check(AgentLoop.AllowsKillApp("close discord"), test, "AllowsKillApp blocked close");
 
@@ -374,6 +467,11 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Okay, I don't know.") == "", test, "Thank you + unrelated phrase leak (10:15:03)");
         Check(SherpaAsr.FuseTranscripts("I'm", "") == "", test, "dangling 'I'm' leak (10:49:18)");
         Check(SherpaAsr.FuseTranscripts("I think I should go to the browser and open the site.", "Can you actually go to the browser and open the site?") == "Can you actually go to the browser and open the site?", test, "Parakeet request lost to Whisper drift (10:49:09)");
+        Check(SherpaAsr.FuseTranscripts("Okay, can you open the Nintab?", "Okay, can you open the new tab?") == "Okay, can you open the new tab?", test, "Parakeet 'new tab' lost to Whisper 'Nintab' (11:12:27)");
+        Check(FuzzyCommands.CleanDisfluencies("I'll conceal him. Can you click on helium?") == "Can you click on helium?", test, "Whisper garbage lead-in not dropped (11:12:14)");
+        Check(FuzzyCommands.CleanDisfluencies("open a new thing. Open example.") == "Open example.", test, "repeated-verb restart not collapsed (11:12:37)");
+        Check(FuzzyCommands.CleanDisfluencies("uh open open the the browser") == "open the browser", test, "stutter duplicate cleanup failed");
+        Check(Actions.ResolveDynamicAppFuzzy("healing", new[] { "helium", "notepad", "explorer" }) == "helium", test, "dynamic fuzzy app match failed for healing->helium");
         Check(SherpaAsr.HasRepeatedPhrase("I'm not sure how to do this. I'm not sure how to do this. I'm not sure how to do this."), test, "7-word repetition loop leak (10:51:39)");
         Check(SherpaAsr.IsShortCliche("I'm sorry."), test, "I'm sorry cliche missed (10:51:19)");
         Check(SherpaAsr.IsInstantExactCommand("Open helium", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)), test, "Parakeet fast-path missed Open helium");
@@ -446,10 +544,8 @@ static class CommandChecks
         byeBrain.Stopped += () => byeStopped = true;
         byeBrain.InjectHeard("Can you stop?", false);
         Check(!byeStopped, test, "partial 'Can you stop?' stopped Feather");
-        byeBrain.InjectHeard("Can you stop?", true);
-        Check(!byeStopped, test, "spoken 'Can you stop?' should not stop Feather (Esc twice only)");
         byeBrain.InjectHeard("Stop it.", true);
-        Check(!byeStopped, test, "spoken 'Stop it.' should not stop Feather (Esc twice only)");
+        Check(!byeStopped, test, "idle 'Stop it.' should not pause Feather listening");
         byeBrain.InjectHeard("Can you stop when you reach score 2000?", true);
         Check(!byeStopped, test, "conditional stop phrase stopped Feather");
         byeBrain.InjectHeard("Stop at 2000.", true);
@@ -458,8 +554,15 @@ static class CommandChecks
         Check(!byeStopped, test, "conditional bye phrase paused Feather");
         byeBrain.InjectHeard("Can you say bye when you hit 2000?", true);
         Check(!byeStopped, test, "'say bye when' paused Feather");
+        Check(Brain.IsStopText("stop playing") && !Brain.IsByeText("stop playing"), test, "stop playing must be task-stop only");
+        Check(Brain.IsByeText("stop working") && !Brain.IsStopText("stop working"), test, "stop working must pause Feather");
+        Check(Brain.IsByeText("stop listening") && !Brain.IsStopText("stop listening"), test, "stop listening must pause Feather");
+        Check(SherpaAsr.IsInstantExactCommand("stop") && SherpaAsr.IsInstantExactCommand("stop working"), test, "Parakeet fast-path missed stop commands");
+        byeBrain.InjectHeard("Stop working.", true);
+        Check(byeStopped, test, "'Stop working.' did not pause Feather");
+        byeStopped = false;
         byeBrain.InjectHeard("Bye, Father.", true);
-        Check(!byeStopped, test, "spoken 'Bye, Father.' should not pause Feather (Esc twice only)");
+        Check(byeStopped, test, "'Bye, Father.' did not pause Feather");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
 

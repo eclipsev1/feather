@@ -123,30 +123,43 @@ internal static class ScreenConsent
             Text = "Screen Recording Permission";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(460, 248);
-            BackColor = Color.FromArgb(20, 24, 32);
-            ForeColor = Color.FromArgb(236, 240, 246);
+            ClientSize = new Size(476, 256);
+            BackColor = Color.FromArgb(9, 13, 21);
+            ForeColor = Color.FromArgb(241, 245, 249);
             TopMost = true;
             ShowInTaskbar = true;
             DoubleBuffered = true;
 
+            Bitmap iconBmp = null;
+            try
+            {
+                string p = Path.Combine(AppContext.BaseDirectory, "ui", "assets", "App.png");
+                if (File.Exists(p)) iconBmp = new Bitmap(p);
+            }
+            catch { }
+            var iconBox = new PictureBox
+            {
+                Image = iconBmp, SizeMode = PictureBoxSizeMode.Zoom,
+                Location = new Point(26, 24), Size = new Size(34, 34), BackColor = Color.Transparent
+            };
+
             var title = new Label
             {
-                Text = "Allow Feather to record your screen?",
+                Text = "Allow Feather to view your screen?",
                 Font = new Font("Segoe UI Semibold", 13.5f),
-                ForeColor = Color.White,
-                Location = new Point(28, 26),
-                Size = new Size(404, 30),
+                ForeColor = Color.FromArgb(241, 245, 249),
+                Location = new Point(70, 27),
+                Size = new Size(380, 30),
                 BackColor = Color.Transparent
             };
 
             var body = new Label
             {
-                Text = "Feather captures your screen while active so it can see apps, read controls, and carry out your commands.\n\nFrames stay on your PC unless you enable a cloud planner. Press Esc twice at any time to stop.",
+                Text = "Feather captures frames while active to understand apps, spot controls, and act on your instructions.\n\nFrames stay on this PC unless you opt into an external planner. Press Esc twice anytime to stop.",
                 Font = new Font("Segoe UI", 9.5f),
-                ForeColor = Color.FromArgb(182, 192, 208),
-                Location = new Point(28, 66),
-                Size = new Size(404, 82),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Location = new Point(26, 72),
+                Size = new Size(424, 80),
                 BackColor = Color.Transparent
             };
 
@@ -155,8 +168,8 @@ internal static class ScreenConsent
                 Text = "Remember my choice",
                 Checked = true,
                 Font = new Font("Segoe UI", 9f),
-                ForeColor = Color.FromArgb(196, 206, 220),
-                Location = new Point(28, 158),
+                ForeColor = Color.FromArgb(203, 213, 225),
+                Location = new Point(26, 162),
                 Size = new Size(220, 24),
                 BackColor = Color.Transparent
             };
@@ -167,13 +180,13 @@ internal static class ScreenConsent
                 DialogResult = DialogResult.Cancel,
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI Semibold", 9.5f),
-                BackColor = Color.FromArgb(38, 44, 56),
-                ForeColor = Color.FromArgb(224, 230, 238),
-                Location = new Point(214, 192),
+                BackColor = Color.FromArgb(21, 30, 46),
+                ForeColor = Color.FromArgb(226, 232, 240),
+                Location = new Point(230, 198),
                 Size = new Size(110, 36),
                 Cursor = Cursors.Hand
             };
-            deny.FlatAppearance.BorderColor = Color.FromArgb(66, 76, 94);
+            deny.FlatAppearance.BorderColor = Color.FromArgb(51, 65, 85);
             deny.FlatAppearance.BorderSize = 1;
 
             var allow = new Button
@@ -182,9 +195,9 @@ internal static class ScreenConsent
                 DialogResult = DialogResult.OK,
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI Semibold", 9.5f),
-                BackColor = Color.FromArgb(56, 130, 246),
+                BackColor = Color.FromArgb(15, 118, 110),
                 ForeColor = Color.White,
-                Location = new Point(332, 192),
+                Location = new Point(350, 198),
                 Size = new Size(100, 36),
                 Cursor = Cursors.Hand
             };
@@ -192,15 +205,17 @@ internal static class ScreenConsent
 
             AcceptButton = allow;
             CancelButton = deny;
-            Controls.AddRange([title, body, rememberBox, deny, allow]);
+            Controls.AddRange([iconBox, title, body, rememberBox, deny, allow]);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using var pen = new Pen(Color.FromArgb(64, 78, 102), 1);
+            using var pen = new Pen(Color.FromArgb(30, 41, 59), 1);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            using var accent = new Pen(Color.FromArgb(160, 45, 212, 191), 1.5f);
+            e.Graphics.DrawLine(accent, 1, 1, Width - 2, 1);
         }
 
         protected override void OnShown(EventArgs e)

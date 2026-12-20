@@ -13,7 +13,7 @@ internal static class WhisperServer
 {
     const int Port = 8178;
     const string BaseUrl = "http://127.0.0.1:8178";
-    const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, say, hello, undo, delete that, point, drag, hover, scroll, search, play, start playing, full screen, new tab, refresh, back, forward, yes, no, confirm, cancel, stop, keep going, lightning mode.";
+    const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, open, click on, close, type, scroll down, scroll up, new tab, close tab, next tab, previous tab, refresh, go back, pause, resume, mute, unmute, volume, percent, skip, seek, rewind, fast forward, full screen, address bar, stop working, lightning mode.";
     static string Prompt
     {
         get

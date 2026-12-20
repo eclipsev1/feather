@@ -14,6 +14,7 @@ public sealed class Overlay : LayerWindow
     int level;
     float amplitude, phase;
     bool fast, hover, pressed, sharing, widgetActive, badgeDrawn;
+    internal bool IsFast => fast;
     MicState mic = MicState.Starting;
     Rectangle placement;
     internal event Action Toggle, OpenLauncher, UserInput;

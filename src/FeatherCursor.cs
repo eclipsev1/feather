@@ -12,7 +12,7 @@ namespace Lightning;
 /// </summary>
 internal static class FeatherCursor
 {
-    const float HotXNorm = 105f / 128f;
+    const float HotXNorm = 15f / 128f;
     const float HotYNorm = 13f / 128f;
     const int FadeMs = 260;
 
@@ -241,9 +241,9 @@ internal static class FeatherCursor
             using var font = new Font("Segoe UI Semibold", 11.5f * dpiScale, FontStyle.Regular, GraphicsUnit.Pixel);
             Size textSize = TextRenderer.MeasureText(currentLabel, font);
             int dot = (int)Math.Round(6 * dpiScale);
-            int padX = (int)Math.Round(9 * dpiScale);
-            int pillH = (int)Math.Round(22 * dpiScale);
-            int pillW = Math.Clamp(textSize.Width + dot + padX * 2 + (int)(6 * dpiScale), (int)(62 * dpiScale), (int)(190 * dpiScale));
+            int padX = (int)Math.Round(10 * dpiScale);
+            int pillH = (int)Math.Round(24 * dpiScale);
+            int pillW = Math.Clamp(textSize.Width + dot + padX * 2 + (int)(8 * dpiScale), (int)(74 * dpiScale), (int)(248 * dpiScale));
 
             int margin = (int)Math.Round(4 * dpiScale);
             int width = Math.Max(iconSize + margin * 2, pillW + margin * 2 + (int)(10 * dpiScale));
@@ -257,9 +257,9 @@ internal static class FeatherCursor
             int winY = pos.Y - (iconY + hotY);
             var bounds = new Rectangle(winX, winY, width, height);
 
-            Color accent = fast ? Color.FromArgb(255, 212, 118) : Color.FromArgb(98, 178, 255);
-            Color border = fast ? Color.FromArgb(210, 255, 209, 116) : Color.FromArgb(200, 110, 184, 255);
-            Color pillBg = Color.FromArgb(236, 15, 20, 29);
+            Color accent = fast ? Color.FromArgb(251, 191, 36) : Color.FromArgb(45, 212, 191);
+            Color border = fast ? Color.FromArgb(215, 251, 191, 36) : Color.FromArgb(190, 45, 212, 191);
+            Color pillBg = Color.FromArgb(242, 9, 14, 23);
 
             window.Present(bounds, g =>
             {
@@ -326,6 +326,6 @@ internal static class FeatherCursor
     static string Clip(string text)
     {
         string t = text.Trim();
-        return t.Length <= 22 ? t : t[..21] + "…";
+        return t.Length <= 30 ? t : t[..29] + "…";
     }
 }

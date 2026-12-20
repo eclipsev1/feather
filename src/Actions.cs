@@ -224,6 +224,99 @@ public static class Actions
     public static void VolumeUp() => Tap(0xAF);
     public static void VolumeDown() => Tap(0xAE);
     public static void Mute() => Tap(0xAD);
+
+    internal static Func<int, bool> SetMasterVolumeOverride;
+    internal static Func<bool, bool> SetMasterMuteOverride;
+    internal static Func<string, int?, bool?, bool> SetAppAudioOverride;
+
+    public static bool SetMasterVolume(int percent)
+    {
+        percent = Math.Clamp(percent, 0, 100);
+        if (SetMasterVolumeOverride != null) return SetMasterVolumeOverride(percent);
+        try
+        {
+            using var enumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
+            dev.AudioEndpointVolume.MasterVolumeLevelScalar = percent / 100f;
+            if (percent > 0 && dev.AudioEndpointVolume.Mute) dev.AudioEndpointVolume.Mute = false;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public static bool SetMasterMute(bool muted)
+    {
+        if (SetMasterMuteOverride != null) return SetMasterMuteOverride(muted);
+        try
+        {
+            using var enumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
+            dev.AudioEndpointVolume.Mute = muted;
+            return true;
+        }
+        catch { Mute(); return true; }
+    }
+
+    public static bool SetAppAudio(string appQuery, int? percent, bool? muted)
+    {
+        if (SetAppAudioOverride != null) return SetAppAudioOverride(appQuery ?? "", percent, muted);
+        try
+        {
+            string q = (appQuery ?? "").Trim().ToLowerInvariant();
+            bool targetFg = q.Length == 0 || q is "this app" or "this" or "active app" or "this window" or "current app" or "it" or "the app";
+            uint fgPid = 0;
+            string fgProcName = "";
+            if (targetFg)
+            {
+                IntPtr fg = ForegroundWindow();
+                if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgPid);
+                if (fgPid > 0)
+                {
+                    try { using var fp = Process.GetProcessById((int)fgPid); fgProcName = fp.ProcessName; } catch { }
+                }
+            }
+            using var enumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
+            var sessions = dev.AudioSessionManager.Sessions;
+            int hits = 0;
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                var s = sessions[i];
+                uint pid = s.GetProcessID;
+                bool match = false;
+                if (targetFg)
+                {
+                    if (fgPid > 0 && pid == fgPid) match = true;
+                    else if (fgProcName.Length > 0 && pid > 0)
+                    {
+                        try { using var sp = Process.GetProcessById((int)pid); match = sp.ProcessName.Equals(fgProcName, StringComparison.OrdinalIgnoreCase); } catch { }
+                    }
+                }
+                else
+                {
+                    string display = s.DisplayName ?? "";
+                    if (display.Contains(q, StringComparison.OrdinalIgnoreCase)) match = true;
+                    else if (pid > 0)
+                    {
+                        try
+                        {
+                            using var sp = Process.GetProcessById((int)pid);
+                            match = sp.ProcessName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                                    (sp.MainWindowTitle ?? "").Contains(q, StringComparison.OrdinalIgnoreCase);
+                        }
+                        catch { }
+                    }
+                }
+                if (!match) continue;
+                if (percent.HasValue) s.SimpleAudioVolume.Volume = Math.Clamp(percent.Value, 0, 100) / 100f;
+                if (muted.HasValue) s.SimpleAudioVolume.Mute = muted.Value;
+                hits++;
+            }
+            Program.Log($"SetAppAudio target='{(targetFg ? fgProcName : q)}' pct={percent} mute={muted} hits={hits}");
+            return hits > 0;
+        }
+        catch (Exception ex) { Program.Log("SetAppAudio error: " + ex.Message); return false; }
+    }
     public static void MediaPlayPause() => Tap(0xB3);
     public static void MediaNext() => Tap(0xB0);
     public static void MediaPrev() => Tap(0xB1);
@@ -408,6 +501,39 @@ public static class Actions
         if (string.IsNullOrWhiteSpace(token) || token.Length < 4) return false;
         RefreshDynamicAppTerms();
         lock (AppsCacheGate) return knownAppTokens.Contains(token.Trim());
+    }
+
+    internal static string ResolveDynamicAppFuzzy(string token, IEnumerable<string> candidatesOverride = null)
+    {
+        string want = (token ?? "").Trim().ToLowerInvariant();
+        if (want.Length < 4 || want.Contains(' ')) return null;
+        if (want is "this" or "that" or "here" or "there" or "what" or "with" or "from" or "open" or "click" or
+            "play" or "stop" or "close" or "mute" or "skip" or "seek" or "send" or "type" or "find" or "help" or
+            "page" or "window" or "browser" or "video" or "screen" or "sound" or "audio" or "music" or "setting" or "settings")
+            return null;
+        IEnumerable<string> pool = candidatesOverride;
+        if (pool == null)
+        {
+            RefreshDynamicAppTerms();
+            lock (AppsCacheGate) pool = knownAppTokens.ToList();
+        }
+        string best = null;
+        int bestDist = int.MaxValue;
+        bool tie = false;
+        foreach (string rawCand in pool)
+        {
+            string c = (rawCand ?? "").Trim().ToLowerInvariant();
+            if (c.Length < 4 || Math.Abs(c.Length - want.Length) > 2) continue;
+            if (c == want) return rawCand;
+            int limit = Math.Max(c.Length, want.Length) <= 5 ? 1 : 2;
+            int d = FuzzyCommands.Distance(want, c);
+            bool sharedStart = want.Length >= 3 && c.Length >= 3 && want[0] == c[0] && want[1] == c[1];
+            bool phoneticClose = sharedStart && Math.Abs(c.Length - want.Length) <= 2 && d <= limit;
+            if (!phoneticClose && d > Math.Min(1, limit)) continue;
+            if (d < bestDist) { bestDist = d; best = rawCand; tie = false; }
+            else if (d == bestDist && !string.Equals(best, rawCand, StringComparison.OrdinalIgnoreCase)) tie = true;
+        }
+        return tie ? null : best;
     }
 
     static readonly HashSet<string> ProtectedProcesses = new(StringComparer.OrdinalIgnoreCase)
