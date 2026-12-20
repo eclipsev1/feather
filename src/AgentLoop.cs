@@ -73,7 +73,7 @@ internal static class AgentLoop
         "send hi in chat -> {\"steps\":[{\"action\":\"click_id\",\"id\":3},{\"action\":\"type\",\"text\":\"hi\"},{\"action\":\"press\",\"key\":\"enter\"}],\"done\":\"Sent hi.\",\"verified\":true}\n" +
         "drag volume slider right -> {\"steps\":[{\"action\":\"drag\",\"target\":\"Drag the volume slider knob to the right\"}],\"done\":\"Adjusted volume.\",\"verified\":true}\n" +
         "full screen -> {\"steps\":[{\"action\":\"press\",\"key\":\"f11\"}],\"done\":\"Toggled fullscreen.\"}\n" +
-        "play the game -> {\"steps\":[{\"action\":\"press\",\"key\":\"left\"},{\"action\":\"press\",\"key\":\"down\"}],\"note\":\"making moves\"}\n" +
+        "play the game -> {\"steps\":[{\"action\":\"press\",\"key\":\"left\"},{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"right\"}],\"note\":\"making moves\"}\n" +
         "close calculator -> {\"steps\":[{\"action\":\"kill_app\",\"target\":\"calculator\"}],\"done\":\"Closed Calculator.\",\"verified\":true}\n" +
         "can you type using my keyboard? -> {\"action\":\"say\",\"text\":\"Yeah, tell me what to write and which box.\"}\n" +
         "what is the status on screen? -> {\"action\":\"say\",\"text\":\"It shows Active.\"}\n" +
@@ -201,6 +201,9 @@ internal static class AgentLoop
         int consecutiveFailures = 0;
         int executedCount = 0;
         int steerResets = 0;
+        var deadArrowKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lastArrowKeys = new List<string>(4);
+        bool lastBatchWasArrows = false;
 
         string modeLabel = mode == RunMode.Continuous ? "Running until you stop" : "Working on";
         if (Actions.ForegroundWindowOverride == null)
@@ -246,12 +249,14 @@ internal static class AgentLoop
 
                 IntPtr foreground = Actions.ForegroundWindow();
                 var titleTask = UiaBridge.TitleAsync(foreground, ct);
-                var elementsTask = Actions.ForegroundWindowOverride == null
+                bool skipUia = fast && mode == RunMode.Continuous && lastBatchWasArrows;
+                var elementsTask = Actions.ForegroundWindowOverride == null && !skipUia
                     ? UiaBridge.ListAsync(foreground, 32, ct)
                     : Task.FromResult(new List<UiaBridge.ElementInfo>());
                 using Bitmap shot = Actions.CaptureScreen();
                 byte[] beforeThumb = DownsampleGray(shot);
-                byte[] jpeg = LiveContext.EncodeJpeg(shot, 896, 76);
+                int imgWidth = fast && mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 896;
+                byte[] jpeg = LiveContext.EncodeJpeg(shot, imgWidth, fast && lastBatchWasArrows ? 68 : 76);
                 string title = SanitizeLine(await titleTask.ConfigureAwait(false), 90);
                 List<UiaBridge.ElementInfo> uiElements = await elementsTask.ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
@@ -270,6 +275,8 @@ internal static class AgentLoop
                     userSb.Append("Discovery: ").Append(lastDiscovery).Append('\n');
                 if (pendingVerify)
                     userSb.Append("VERIFY: Previous step reported done. Inspect the screenshot carefully. Output verified:true ONLY if the whole user request is complete; otherwise take the next step.\n");
+                if (deadArrowKeys.Count > 0)
+                    userSb.Append("BLOCKED KEYS (screen did NOT change): ").Append(string.Join(", ", deadArrowKeys)).Append(". Pick a DIFFERENT arrow key now.\n");
                 if (unchangedStreak >= 2 || repeatStreak >= 2)
                     userSb.Append("STUCK: Last actions did not change the screen. Switch strategy now (click the input box, press ctrl+l, try click_id, scroll, esc, alt+tab, or briefly ask with say).\n");
                 userSb.Append("Active window: ").Append(title.Length > 0 ? title : "desktop").Append('\n');
@@ -314,6 +321,9 @@ internal static class AgentLoop
                 bool stopBatchForFreshFrame = false;
                 bool typedInBatch = false;
                 bool focusedAddressBar = false;
+                bool batchHadArrows = false;
+                bool batchHadOther = false;
+                lastArrowKeys.Clear();
                 string effectiveGoal = steeringLog.Count > 0
                     ? (IsStandaloneSteer(steeringLog[^1]) ? steeringLog[^1] : goal + " " + string.Join(" ", steeringLog))
                     : goal;
@@ -566,6 +576,13 @@ internal static class AgentLoop
                             case "press":
                             {
                                 string k = act.Key.ToLowerInvariant();
+                                if (k == "f11" && mode == RunMode.Continuous &&
+                                    !Regex.IsMatch(effectiveGoal, @"\bfull\s*screen|fullscreen\b", RegexOptions.IgnoreCase))
+                                {
+                                    Program.Log($"agent blocked unrequested f11 in Continuous mode for goal '{Clip(effectiveGoal, 50)}'");
+                                    AddHistory(recentHistory, $"{executedCount}) skipped f11 (not requested)");
+                                    break;
+                                }
                                 if (typedInBatch && k is "enter" or "return" && !userAskedEnter && !focusedAddressBar)
                                 {
                                     Program.Log($"agent skipped unprompted enter after type for goal '{Clip(effectiveGoal, 60)}'");
@@ -579,13 +596,23 @@ internal static class AgentLoop
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
-                                bool ok = Actions.PressKey(act.Key, sct);
+                                // Rotate away from arrow keys that just produced zero screen change (prevents stalling on blocked edge).
+                                bool isArrow = k is "left" or "right" or "up" or "down";
+                                if (isArrow && mode == RunMode.Continuous && deadArrowKeys.Contains(k))
+                                {
+                                    string alt = new[] { "left", "down", "right", "up" }.FirstOrDefault(a => !deadArrowKeys.Contains(a));
+                                    if (alt != null) { k = alt; Program.Log($"agent rotated dead arrow '{act.Key}' -> '{k}'"); }
+                                    else deadArrowKeys.Clear();
+                                }
+                                bool ok = Actions.PressKey(k, sct);
                                 anyAction |= ok;
                                 batchMutated |= ok;
+                                if (isArrow) { batchHadArrows = true; if (ok) lastArrowKeys.Add(k); }
+                                else batchHadOther = true;
                                 if (ok && k == "ctrl+l") focusedAddressBar = true;
                                 if (!ok) consecutiveFailures++; else { consecutiveFailures = 0; idleSw.Restart(); }
-                                Program.Log($"agent press '{act.Key}' ok={ok} fg={fg}");
-                                AddHistory(recentHistory, $"{executedCount}) pressed '{act.Key}'");
+                                Program.Log($"agent press '{k}' ok={ok} fg={fg}");
+                                AddHistory(recentHistory, $"{executedCount}) pressed '{k}'");
                                 if (k is "enter" or "return" or "alt+tab" or "win")
                                 {
                                     await Task.Delay(fast ? 150 : 300, sct).ConfigureAwait(false);
@@ -593,7 +620,7 @@ internal static class AgentLoop
                                 }
                                 else
                                 {
-                                    await Task.Delay(fast ? 50 : 90, sct).ConfigureAwait(false);
+                                    await Task.Delay(isArrow && fast ? 18 : (fast ? 45 : 85), sct).ConfigureAwait(false);
                                 }
                                 break;
                             }
@@ -698,11 +725,12 @@ internal static class AgentLoop
                 }
 
                 // Frame-delta verification with short adaptive settle poll so browser page loads aren't double-clicked.
+                lastBatchWasArrows = batchHadArrows && !batchHadOther;
                 bool screenChanged = true;
                 if (batchMutated && Actions.CaptureScreenOverride == null)
                 {
                     double delta = 0;
-                    int[] waits = fast ? [55, 130, 180] : [95, 160, 200];
+                    int[] waits = lastBatchWasArrows && fast ? [35, 80] : (fast ? [55, 130, 180] : [95, 160, 200]);
                     foreach (int waitMs in waits)
                     {
                         await Task.Delay(waitMs, ct).ConfigureAwait(false);
@@ -711,8 +739,13 @@ internal static class AgentLoop
                         if (delta >= 0.004) break;
                     }
                     screenChanged = delta >= 0.004;
-                    if (screenChanged) unchangedStreak = 0; else unchangedStreak++;
-                    AddHistory(recentHistory, screenChanged ? "(screen changed)" : "(no visible change — click input or press ctrl+l)");
+                    if (screenChanged) { unchangedStreak = 0; deadArrowKeys.Clear(); }
+                    else
+                    {
+                        unchangedStreak++;
+                        if (lastBatchWasArrows) foreach (var ak in lastArrowKeys) deadArrowKeys.Add(ak);
+                    }
+                    AddHistory(recentHistory, screenChanged ? "(screen changed)" : "(no visible change — switch key or click input)");
                     Program.Log($"agent screen delta={delta:0.0000} changed={screenChanged} unchangedStreak={unchangedStreak}");
                 }
 

@@ -293,7 +293,7 @@ public sealed class Brain
             QuitRequested?.Invoke();
             return;
         }
-        if (final && Regex.IsMatch(initial.TrimEnd('.', '!', '?'), @"^(?:bye|goodbye|bye\s+bye|bye\s+(?:feather|lightning)|go\s+to\s+sleep|pause|pause\s+listening)$"))
+        if (final && Regex.IsMatch(initial.TrimEnd('.', '!', '?'), @"^(?:(?:bye|by|goodbye)(?:\s+(?:bye|feather|heather|father|further|finder|lightning|saturday|now|then))?|go\s+to\s+sleep|pause(?:\s+listening)?)$"))
         {
             if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
             StopAll();
@@ -754,7 +754,7 @@ public sealed class Brain
         for (int i = 0; i < 4; i++)
         {
             string next = Regex.Replace(s,
-                @"^(?:(?:yeah|yes|yep|ok|okay|alright|hey|um|uh|oh|so|well|now|no|nah|nope|you aren'?t|you didn'?t|you don'?t|go lightning|lightning mode|as fast as you(?: possibly)? can|i want you to|want you to|can you not)[,.\s]+)+", "");
+                @"^(?:(?:yeah|yes|yep|ok|okay|alright|hey|dude|bro|yo|man|bruh|just|go|um|uh|oh|so|well|now|no|nah|nope|you aren'?t|you didn'?t|you don'?t|go lightning|lightning mode|as fast as you(?: possibly)? can|i want you to|want you to|can you not)[,.\s]+)+", "");
             next = Regex.Replace(next, @"^(?:feather|heather|father|further|finder|jarvis|lightning)[,.\s]+", "");
             next = Regex.Replace(next, @"^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+|now\s+)+", "");
             if (next == s) break;
@@ -1154,9 +1154,18 @@ public sealed class Brain
         if (SpeedMode) Speak("done", true, ct);
     }
 
+    internal static string StripSpeedPhrases(string goal)
+    {
+        string s = Regex.Replace(goal ?? "", @"\b(?:in\s+)?(?:lightning\s+mode|turbo\s+mode|max(?:imum)?\s+speed|full\s+speed|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|fast\s+as\s+you\s+can)\b", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"\s+([.!?,])", "$1");
+        s = Regex.Replace(s, @"\s+", " ").Trim().Trim(',', ' ');
+        return s.Length > 0 ? s : (goal ?? "").Trim();
+    }
+
     async Task DoAgentTask(string goal, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
+        goal = StripSpeedPhrases(goal);
         string outcome = await AgentLoop.RunAsync(goal, SpeedMode, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         Overlay.I?.Log(outcome, sw.Elapsed.TotalMilliseconds, true);

@@ -1125,7 +1125,8 @@ public sealed class SherpaAsr : IDisposable
         var slice = new float[len];
         if (len > 0) utterance.CopyTo(0, slice, 0, len);
         string finalText = voicedSamples >= MinSpeechSamples ? DecodeFinalOrPartial(slice, allowCloud: true, lastParakeet: partial) : "";
-        if (finalText.Length > 0 && IsLikelyHallucination(finalText, uttAvgRms, uttMaxRms, noiseFloorRms))
+        bool parakeetCorroborated = !string.IsNullOrWhiteSpace(partial) && uttMaxRms >= 0.010F;
+        if (finalText.Length > 0 && !parakeetCorroborated && IsLikelyHallucination(finalText, uttAvgRms, uttMaxRms, noiseFloorRms))
         {
             Program.Log($"asr dropped hallucination rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
             finalText = "";

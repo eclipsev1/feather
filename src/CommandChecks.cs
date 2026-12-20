@@ -352,6 +352,12 @@ static class CommandChecks
         Check(!AgentLoop.IsStandaloneSteer("use chrome instead"), test, "modifier hint should stay additive");
         var salvaged = AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down");
         Check(salvaged != null && salvaged.Steps.Count == 2 && salvaged.Steps[0].Key == "down", test, "truncated JSON step salvage failed");
+        Check(Brain.StripSpeedPhrases("Play the game as fast as you can in lightning mode.") == "Play the game.", test, "StripSpeedPhrases failed");
+        bool byeStopped = false;
+        var byeBrain = new Brain(null);
+        byeBrain.Stopped += () => byeStopped = true;
+        byeBrain.InjectHeard("Bye, Father.", true);
+        Check(byeStopped, test, "Bye, Father did not pause Feather");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
 

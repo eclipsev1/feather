@@ -258,7 +258,7 @@ public static class Model
                         new { role = "system", content = system },
                         new { role = "user", content = user, images },
                     },
-                    options = new { temperature = 0, num_predict = 180, num_ctx = 4096 },
+                    options = new { temperature = 0, num_predict = 96, num_ctx = 4096 },
                 }
                 : new
                 {
