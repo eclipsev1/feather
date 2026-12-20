@@ -110,7 +110,7 @@ internal static class WhisperServer
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 5 -bo 5 -sns -mc 0 --no-timestamps --carry-initial-prompt --prompt \"{Prompt.Replace("\"", "")}\"",
+                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 1 -bo 1 -nf -sns -mc 0 --no-timestamps --carry-initial-prompt --prompt \"{Prompt.Replace("\"", "")}\"",
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
@@ -143,7 +143,7 @@ internal static class WhisperServer
                         Program.Log($"WhisperServer ready in {sw.ElapsedMilliseconds} ms ({Path.GetFileName(modelPath)})");
                         return true;
                     }
-                    Thread.Sleep(250);
+                    Thread.Sleep(100);
                 }
                 MarkFail("startup timeout");
                 KillLocked();

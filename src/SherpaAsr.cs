@@ -45,8 +45,8 @@ public sealed class SherpaAsr : IDisposable
     const int SileroWindowSamples = 512;         // 32 ms at 16 kHz (required by Silero VAD)
     const int PreRollCapacity = 7200;            // 450 ms fallback energy-VAD pre-roll
     const int MinSpeechSamples = 2240;           // 140 ms voiced minimum
-    const int ShortCommandSilenceSamples = 8960; // 560 ms silence endpoint for crisp short commands
-    const int EndpointSilenceSamples = 11520;    // 720 ms silence endpoint for quiet/longer speech
+    const int ShortCommandSilenceSamples = 6400; // 400 ms silence endpoint for crisp short commands
+    const int EndpointSilenceSamples = 8640;     // 540 ms silence endpoint for quiet/longer speech
     const int PartialIntervalSamples = 7200;     // ~450 ms progressive partial cadence while speaking
     const int MinPartialSpeechSamples = 5120;    // 320 ms before first partial
     const int MaxUtteranceSamples = 10 * SampleRate;
@@ -803,7 +803,7 @@ public sealed class SherpaAsr : IDisposable
                 bool ultraQuiet = rawAvg < 0.0018F;
                 if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii || ultraQuiet) && offlineRecognizer != null)
                     pText = DecodeOfflineParakeet(prepared);
-                lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText);
+                lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText) && TranscriptsAgree(localWhisper, pText);
                 // Any ultra-quiet room noise where Parakeet hears nothing is a Whisper hallucination.
                 string fused = ultraQuiet && string.IsNullOrWhiteSpace(pText) ? "" : FuseTranscripts(localWhisper, pText, Actions.MatchesKnownAppName);
                 Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' rms={rawAvg:0.0000} -> '{fused}'");
@@ -1225,6 +1225,8 @@ public sealed class SherpaAsr : IDisposable
         if (outro && (p.Length == 0 || !System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:see you|subscribe|watching|next time)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
             return "";
         if ((cliche || nonAscii) && (p.Length == 0 || (cliche && IsBackchannelOrFiller(p)))) return "";
+        if (cliche && !TranscriptsAgree(w, p) && p.Length <= 12) return "";
+        if (HasRepeatedPhrase(w) && !HasRepeatedPhrase(p)) return IsBackchannelOrFiller(p) ? "" : p;
         if (StripPunctLower(w) == "you" && StripPunctLower(p) != "you") return "";
         if (p.Length == 0) return w;
 
@@ -1297,6 +1299,37 @@ public sealed class SherpaAsr : IDisposable
         int a = Tens(m.Groups[1].Value);
         int b = Tens(m.Groups[2].Value) + Ones(m.Groups[3].Value);
         return a >= 20 && b >= 20 ? $"{a:00}{b:00}" : null;
+    }
+
+    static bool TranscriptsAgree(string a, string b)
+    {
+        string sa = StripPunctLower(a), sb = StripPunctLower(b);
+        if (sa.Length == 0 || sb.Length == 0) return false;
+        if (sa == sb) return true;
+        var wa = sa.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var wb = new HashSet<string>(sb.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        if (wa.Length == 0 || wb.Count == 0) return false;
+        int hits = 0;
+        foreach (string tok in wa) if (wb.Contains(tok)) hits++;
+        return hits * 2 >= Math.Max(wa.Length, wb.Count);
+    }
+
+    internal static bool HasRepeatedPhrase(string text)
+    {
+        string bare = StripPunctLower(text);
+        if (bare.Length < 8) return false;
+        string[] w = bare.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (int n = 1; n <= 5; n++)
+        {
+            for (int i = 0; i + n * 3 <= w.Length; i++)
+            {
+                bool same = true;
+                for (int k = 0; k < n && same; k++)
+                    same = w[i + k] == w[i + n + k] && w[i + k] == w[i + n * 2 + k];
+                if (same) return true;
+            }
+        }
+        return false;
     }
 
     static string StripPunctLower(string text) =>

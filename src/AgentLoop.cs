@@ -237,7 +237,6 @@ internal static class AgentLoop
 
         try
         {
-            CodexClient.ResetSession();
             for (int turn = 0; turn < maxTurns; turn++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -323,7 +322,8 @@ internal static class AgentLoop
                     : Task.FromResult(new List<UiaBridge.ElementInfo>());
                 using Bitmap shot = Actions.CaptureScreen();
                 byte[] beforeThumb = DownsampleGray(shot);
-                int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 896;
+                int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 704;
+                int imgQuality = lastBatchWasArrows ? 60 : 65;
                 byte[] jpeg;
                 string inspectNote = "";
                 if (pendingInspectCrop is Rectangle ir && ir.Width >= 20 && ir.Height >= 20)
@@ -335,12 +335,12 @@ internal static class AgentLoop
                         jpeg = LiveContext.EncodeJpeg(zoomed, Math.Min(896, Math.Max(480, clamped.Width)), 84);
                         inspectNote = $"ZOOMED CROP attached: region ({clamped.X},{clamped.Y},{clamped.Width}x{clamped.Height}) of {shot.Width}x{shot.Height}.\n";
                     }
-                    else jpeg = LiveContext.EncodeJpeg(shot, imgWidth, lastBatchWasArrows ? 66 : 76);
+                    else jpeg = LiveContext.EncodeJpeg(shot, imgWidth, imgQuality);
                     pendingInspectCrop = null;
                 }
                 else
                 {
-                    jpeg = LiveContext.EncodeJpeg(shot, imgWidth, lastBatchWasArrows ? 66 : 76);
+                    jpeg = LiveContext.EncodeJpeg(shot, imgWidth, imgQuality);
                 }
                 string title = SanitizeLine(await titleTask.ConfigureAwait(false), 90);
                 List<UiaBridge.ElementInfo> uiElements = await elementsTask.ConfigureAwait(false);
@@ -528,7 +528,7 @@ internal static class AgentLoop
                                     }
                                     int cx = safePt.Value.x, cy = safePt.Value.y;
                                     FeatherCursor.Pulse((pointOnly ? "Here: " : "Clicking ") + Clip(el.Name, 16), 1100, fastRun);
-                                    Actions.GlideTo(cx, cy, fastRun ? 50 : 105, sct);
+                                    Actions.GlideTo(cx, cy, fastRun ? 30 : 60, sct);
                                     if (!pointOnly) Actions.ClickAt(cx, cy, false, 1, sct);
                                     Overlay.I?.Annotate(cx, cy);
                                     Program.Log($"pointer {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 32)}' -> ({cx},{cy})");
@@ -538,7 +538,7 @@ internal static class AgentLoop
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 22)}'");
-                                if (!pointOnly) await Task.Delay(fastRun ? 45 : 80, sct).ConfigureAwait(false);
+                                if (!pointOnly) await Task.Delay(fastRun ? 22 : 45, sct).ConfigureAwait(false);
                                 break;
                             }
                             case "type_id":
@@ -570,7 +570,7 @@ internal static class AgentLoop
                                         stopBatchForFreshFrame = true;
                                         break;
                                     }
-                                    Actions.GlideTo(safePt.Value.x, safePt.Value.y, fastRun ? 45 : 95, sct);
+                                    Actions.GlideTo(safePt.Value.x, safePt.Value.y, fastRun ? 30 : 55, sct);
                                     Actions.ClickAt(safePt.Value.x, safePt.Value.y, false, 1, sct);
                                     Actions.TypeText(act.Text, 0, sct);
                                     if (Regex.IsMatch(el.Name, @"address|search", RegexOptions.IgnoreCase)) focusedAddressBar = true;
@@ -583,7 +583,7 @@ internal static class AgentLoop
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) type_id [{act.Id}] '{Clip(act.Text, 24)}'");
-                                await Task.Delay(fastRun ? 40 : 80, sct).ConfigureAwait(false);
+                                await Task.Delay(fastRun ? 22 : 45, sct).ConfigureAwait(false);
                                 break;
                             }
                             case "inspect":
@@ -672,7 +672,7 @@ internal static class AgentLoop
                                 batchMutated |= ok && !pointOnly && act.Action != "hover";
                                 if (!ok) consecutiveFailures++; else { consecutiveFailures = 0; idleSw.Restart(); }
                                 AddHistory(recentHistory, $"{executedCount}) {(ok ? act.Action : "missed")} '{Clip(target, 24)}' {how}");
-                                if (ok && !pointOnly && act.Action != "hover") await Task.Delay(fast ? 45 : 80, sct).ConfigureAwait(false);
+                                if (ok && !pointOnly && act.Action != "hover") await Task.Delay(fast ? 22 : 45, sct).ConfigureAwait(false);
                                 if (!ok || act.Action is "double_click" or "right_click" or "drag") stopBatchForFreshFrame = true;
                                 break;
                             }
@@ -689,7 +689,7 @@ internal static class AgentLoop
                                     consecutiveFailures = 0;
                                     idleSw.Restart();
                                     AddHistory(recentHistory, $"{executedCount}) clicked taskbar '{Clip(arg, 22)}'");
-                                    await Task.Delay(fast ? 180 : 360, sct).ConfigureAwait(false);
+                                    await Task.Delay(fast ? 100 : 220, sct).ConfigureAwait(false);
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
@@ -764,7 +764,7 @@ internal static class AgentLoop
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) typed '{Clip(act.Text, 30)}'");
-                                await Task.Delay(fast ? 40 : 80, sct).ConfigureAwait(false);
+                                await Task.Delay(fast ? 22 : 45, sct).ConfigureAwait(false);
                                 break;
                             }
                             case "press":
@@ -941,7 +941,7 @@ internal static class AgentLoop
                 if (batchMutated && Actions.CaptureScreenOverride == null)
                 {
                     double delta = 0;
-                    int[] waits = lastBatchWasArrows ? (fastRun ? [24, 55] : [35, 80]) : (fastRun ? [55, 130, 180] : [95, 160, 200]);
+                    int[] waits = lastBatchWasArrows ? (fastRun ? [16, 36] : [26, 55]) : (fastRun ? [32, 80, 130] : [50, 100, 150]);
                     foreach (int waitMs in waits)
                     {
                         await Task.Delay(waitMs, ct).ConfigureAwait(false);
@@ -1026,7 +1026,6 @@ internal static class AgentLoop
         }
         finally
         {
-            CodexClient.ResetSession();
             Program.Log($"agent exit mode={mode} anyAction={anyAction} executed={executedCount}");
             Interlocked.Decrement(ref runningCount);
         }

@@ -45,10 +45,12 @@ internal static class CodexClient
     static readonly object StderrGate = new();
     static readonly object SessionGate = new();
     const int MaxSessionTurns = 6;
+    const long SessionIdleTimeoutMs = 90_000;
     static string sessionThreadId = "";
     static string sessionSystem = "";
     static string sessionModel = "";
     static int sessionTurns;
+    static long sessionLastUsedTick;
     static Process proc;
     static StreamWriter stdin;
     static Task readerTask;
@@ -165,6 +167,7 @@ internal static class CodexClient
             sessionSystem = "";
             sessionModel = "";
             sessionTurns = 0;
+            sessionLastUsedTick = 0;
         }
     }
 
@@ -199,11 +202,13 @@ internal static class CodexClient
                 : system + "\nYou have no tools enabled. Reply directly in plain natural English.";
             lock (SessionGate)
             {
-                if (sessionThreadId.Length > 0 && sessionTurns < MaxSessionTurns &&
+                bool fresh = Environment.TickCount64 - sessionLastUsedTick < SessionIdleTimeoutMs;
+                if (fresh && sessionThreadId.Length > 0 && sessionTurns < MaxSessionTurns &&
                     sessionSystem == effectiveSystem && sessionModel == chosenModel)
                 {
                     threadId = sessionThreadId;
                     sessionTurns++;
+                    sessionLastUsedTick = Environment.TickCount64;
                     reused = true;
                 }
             }
@@ -234,6 +239,7 @@ internal static class CodexClient
                     sessionSystem = effectiveSystem;
                     sessionModel = chosenModel;
                     sessionTurns = 1;
+                    sessionLastUsedTick = Environment.TickCount64;
                 }
             }
 
@@ -578,10 +584,14 @@ internal static class CodexClient
         }
     }
 
+    static readonly JsonSerializerOptions WireJsonOpts = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
     static readonly SemaphoreSlim SendGate = new(1, 1);
     static async Task SendRawAsync(object payload)
     {
-        string line = JsonSerializer.Serialize(payload);
+        string line = JsonSerializer.Serialize(payload, WireJsonOpts);
         await SendGate.WaitAsync().ConfigureAwait(false);
         try
         {

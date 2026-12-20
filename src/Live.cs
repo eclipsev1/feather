@@ -205,7 +205,7 @@ internal sealed class LiveContext : IDisposable
                     image = await Task.Run(() =>
                     {
                         using var bitmap = capture();
-                        return bitmap == null ? null : EncodeJpeg(bitmap, 768, 76);
+                        return bitmap == null ? null : EncodeJpeg(bitmap, 640, 66);
                     }, ct);
                     onDemandScreen = image != null;
                 }
