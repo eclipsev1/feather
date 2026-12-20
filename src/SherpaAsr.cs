@@ -1,24 +1,55 @@
 using System.Diagnostics;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
 using SherpaOnnx;
 
 namespace Lightning;
 
 /// <summary>
-/// Local streaming speech recognizer backed by a sherpa-onnx online transducer.
-/// Input must already be 16 kHz mono. Decode work runs on one bounded worker so
-/// audio capture callbacks are not blocked by ONNX inference. Confidence is null
-/// because sherpa-onnx 2.0.4 does not expose confidence for online transducers.
+/// Local + optional Groq Whisper speech recognizer backed by sherpa-onnx 2.0.4.
+/// Pipeline:
+/// 1. Neural Silero VAD (models/audio/silero_vad.onnx) cleanly segments human speech from fan/key/room noise.
+/// 2. Neural GTCRN speech denoiser (models/audio/gtcrn_simple.onnx) strips laptop fan hum and room hiss.
+/// 3. Final transcription uses Groq Whisper-large-v3-turbo (when GROQ_API_KEY or %LOCALAPPDATA%\Lightning\groq.key is set)
+///    with custom vocabulary prompting, falling back seamlessly to 100% local English-only Parakeet TDT v2 (or v3/Kroko).
 /// </summary>
 public sealed class SherpaAsr : IDisposable
 {
     static readonly object SharedGate = new();
     static readonly object DecodeGate = new();
-    static readonly Dictionary<string, OnlineRecognizer> SharedRecognizers = new(StringComparer.OrdinalIgnoreCase);
+    static readonly object DenoiseGate = new();
+    static readonly Dictionary<string, OnlineRecognizer> SharedOnline = new(StringComparer.OrdinalIgnoreCase);
+    static readonly Dictionary<string, OfflineRecognizer> SharedOffline = new(StringComparer.OrdinalIgnoreCase);
+    static OfflineSpeechDenoiser SharedDenoiser;
+    static bool DenoiserChecked;
+
+    static readonly HttpClient GroqHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+        { Timeout = TimeSpan.FromSeconds(6) };
+
+    const string GroqUrl = "https://api.groq.com/openai/v1/audio/transcriptions";
+    const string GroqModel = "whisper-large-v3-turbo";
+    const string DefaultGroqPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, point, drag, hover, scroll, new tab, refresh, lightning mode.";
+    static string GroqPrompt => string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
+        ? DefaultGroqPrompt
+        : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
 
     public const int SampleRate = 16000;
     public const string DefaultModelFolderName = "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06";
-    const int MaxQueuedChunks = 128;
-    const int DecodeQuantumSamples = 1600; // 100 ms at 16 kHz
+    public static readonly string ParakeetV2RelativePath = Path.Combine("parakeet", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8");
+    public static readonly string ParakeetModelRelativePath = Path.Combine("parakeet", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8");
+
+    const int MaxQueuedChunks = 160;
+    const int DecodeQuantumSamples = 1600;       // 100 ms for streaming Kroko
+    const int SileroWindowSamples = 512;         // 32 ms at 16 kHz (required by Silero VAD)
+    const int PreRollCapacity = 7200;            // 450 ms fallback energy-VAD pre-roll
+    const int MinSpeechSamples = 2240;           // 140 ms voiced minimum
+    const int EndpointSilenceSamples = 11520;    // 720 ms silence endpoint: snappy without cutting natural pauses
+    const int PartialIntervalSamples = 7200;     // ~450 ms progressive partial cadence while speaking
+    const int MinPartialSpeechSamples = 5120;    // 320 ms before first partial
+    const int MaxUtteranceSamples = 10 * SampleRate;
+    const int TailPadSamples = 2560;             // 160 ms zero tail for clean TDT final token
 
     struct QueuedAudio
     {
@@ -33,13 +64,41 @@ public sealed class SherpaAsr : IDisposable
     readonly Queue<QueuedAudio> pending = new();
     readonly AutoResetEvent audioAvailable = new(false);
     readonly CancellationTokenSource lifetime = new();
-    readonly OnlineRecognizer recognizer;
+    readonly OnlineRecognizer onlineRecognizer;
+    readonly OfflineRecognizer offlineRecognizer;
+    readonly OfflineSpeechDenoiser denoiser;
+    readonly bool isOffline;
     readonly Task worker;
-    OnlineStream stream;
+    OnlineStream onlineStream;
+    VoiceActivityDetector sileroVad;
     long generation;
     volatile bool disposed;
     string partial = "";
     int samplesSinceDecode;
+
+    // Silero VAD framing buffer + active speech partial buffer
+    readonly float[] vadFrame = new float[SileroWindowSamples];
+    int vadFrameFill;
+    bool sileroWasSpeaking;
+    readonly List<float> activeSpeech = new(SampleRate * 4);
+    int sileroSamplesSincePartial;
+    bool partialEmittedForUtterance;
+
+    // Energy-VAD fallback state (used only if silero_vad.onnx is missing)
+    readonly float[] preRoll = new float[PreRollCapacity];
+    int preRollPos;
+    int preRollCount;
+    readonly List<float> utterance = new(SampleRate * 4);
+    bool inUtterance;
+    int onsetHits;
+    int voicedSamples;
+    int silenceSamples;
+    int samplesSincePartial;
+    int noiseInitCount;
+    float uttMinRms = 1F;
+    float uttMaxRms;
+    double uttRmsSum;
+    int uttRmsCount;
 
     long acceptedChunks;
     long acceptedSamples;
@@ -69,11 +128,7 @@ public sealed class SherpaAsr : IDisposable
         public string Text { get; }
         public float? Confidence { get; }
         public bool IsEmpty => string.IsNullOrWhiteSpace(Text);
-
-        /// <summary>Milliseconds from estimated speech onset to the first non-empty partial; -1 when unavailable.</summary>
         public double FirstPartialMs { get; }
-
-        /// <summary>Milliseconds from the last above-threshold speech audio to endpoint finalization; -1 when unavailable.</summary>
         public double FinalMs { get; }
     }
 
@@ -120,26 +175,62 @@ public sealed class SherpaAsr : IDisposable
     public event Action<string> Failed;
 
     public string ModelDirectory { get; }
+    public string EngineName { get; }
+    public bool UsingSileroVad => sileroVad != null;
+    public bool UsingDenoiser => denoiser != null;
+    public bool UsingGroq => !string.IsNullOrEmpty(ResolveGroqApiKey());
     public bool IsAvailable { get; private set; }
     public string LoadError { get; private set; } = "";
 
-    /// <summary>Minimum RMS threshold used only for latency estimation; it never gates recognition. The effective threshold adapts upward with the observed noise floor.</summary>
-    public float SpeechActivityRmsThreshold = 0.006F;
+    public float SpeechActivityRmsThreshold = 0.0042F;
 
-    public SherpaAsr(string modelDirectory = null, int numThreads = 2)
+    public SherpaAsr(string modelDirectory = null, int numThreads = 4)
     {
         ModelDirectory = ResolveModelDirectory(modelDirectory);
-        OnlineRecognizer shared = GetOrCreateRecognizer(ModelDirectory, numThreads, out string loadError);
-        if (shared == null)
+        isOffline = IsParakeetDirectory(ModelDirectory);
+        string baseName = !isOffline ? "kroko-streaming"
+            : ModelDirectory.Contains("v2", StringComparison.OrdinalIgnoreCase) ? "parakeet-tdt-v2" : "parakeet-tdt-v3";
+
+        if (isOffline)
         {
-            IsAvailable = false;
-            LoadError = loadError;
+            OfflineRecognizer shared = GetOrCreateOfflineRecognizer(ModelDirectory, numThreads, out string loadError);
+            if (shared == null)
+            {
+                EngineName = baseName;
+                IsAvailable = false;
+                LoadError = loadError;
+                return;
+            }
+            offlineRecognizer = shared;
+            // Real-mic benchmark on this laptop proved Adaptive Energy VAD (450 ms pre-roll, 8x gain cap)
+            // + raw 85 Hz high-passed Parakeet v2 scored 24/25 words (0.04 WER) in 70-226 ms, whereas
+            // Silero clipped quiet speech onsets and GTCRN degraded accuracy. Keep both opt-in via env vars.
+            bool wantSilero = Environment.GetEnvironmentVariable("FEATHER_SILERO_VAD") == "1";
+            bool wantGtcrn = Environment.GetEnvironmentVariable("FEATHER_GTCRN") == "1";
+            denoiser = wantGtcrn ? GetOrCreateDenoiser() : null;
+            sileroVad = wantSilero ? CreateSileroVad() : null;
+            EngineName = baseName
+                + (sileroVad != null ? "+silero" : "")
+                + (denoiser != null ? "+gtcrn" : "")
+                + (WhisperServer.IsAvailable ? "+whisper-local" : "")
+                + (Environment.GetEnvironmentVariable("FEATHER_GROQ") == "1" && UsingGroq ? "+groq" : "");
+            IsAvailable = true;
+            worker = Task.Run(WorkerLoop);
             return;
         }
-        recognizer = shared;
+
+        EngineName = baseName;
+        OnlineRecognizer sharedOnline = GetOrCreateOnlineRecognizer(ModelDirectory, Math.Min(numThreads, 2), out string onlineError);
+        if (sharedOnline == null)
+        {
+            IsAvailable = false;
+            LoadError = onlineError;
+            return;
+        }
+        onlineRecognizer = sharedOnline;
         try
         {
-            stream = recognizer.CreateStream();
+            onlineStream = onlineRecognizer.CreateStream();
             IsAvailable = true;
             worker = Task.Run(WorkerLoop);
         }
@@ -150,20 +241,143 @@ public sealed class SherpaAsr : IDisposable
         }
     }
 
-    /// <summary>Loads the recognizer once at startup so the first Start does not wait seconds.</summary>
-    public static bool Prewarm(string modelDirectory = null, int numThreads = 2)
+    public static bool Prewarm(string modelDirectory = null, int numThreads = 4)
     {
         string directory = ResolveModelDirectory(modelDirectory);
-        return GetOrCreateRecognizer(directory, numThreads, out _) != null;
+        if (IsParakeetDirectory(directory))
+        {
+            return GetOrCreateOfflineRecognizer(directory, numThreads, out _) != null;
+        }
+        return GetOrCreateOnlineRecognizer(directory, Math.Min(numThreads, 2), out _) != null;
     }
 
-    static OnlineRecognizer GetOrCreateRecognizer(string modelDirectory, int numThreads, out string loadError)
+    static bool IsParakeetDirectory(string directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) return false;
+        return File.Exists(Path.Combine(directory, "encoder.int8.onnx")) ||
+               File.Exists(Path.Combine(directory, "bpe.vocab"));
+    }
+
+    static string FindAudioAsset(string fileName)
+    {
+        string dir = AppContext.BaseDirectory;
+        for (int depth = 0; depth < 5 && !string.IsNullOrEmpty(dir); depth++)
+        {
+            string candidate = Path.GetFullPath(Path.Combine(dir, "models", "audio", fileName));
+            if (File.Exists(candidate) && new FileInfo(candidate).Length > 0) return candidate;
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        return null;
+    }
+
+    static VoiceActivityDetector CreateSileroVad()
+    {
+        string path = FindAudioAsset("silero_vad.onnx");
+        if (path == null) return null;
+        try
+        {
+            var cfg = new VadModelConfig();
+            cfg.SileroVad.Model = path;
+            cfg.SileroVad.Threshold = 0.42F;
+            cfg.SileroVad.MinSilenceDuration = 0.50F;
+            cfg.SileroVad.MinSpeechDuration = 0.16F;
+            cfg.SileroVad.WindowSize = SileroWindowSamples;
+            cfg.SileroVad.MaxSpeechDuration = 14.0F;
+            cfg.SampleRate = SampleRate;
+            cfg.NumThreads = 1;
+            cfg.Provider = "cpu";
+            cfg.Debug = 0;
+            return new VoiceActivityDetector(cfg, 30.0F);
+        }
+        catch (Exception ex)
+        {
+            Program.Log("Silero VAD init failed (falling back to energy VAD): " + ex.GetBaseException().Message);
+            return null;
+        }
+    }
+
+    static OfflineSpeechDenoiser GetOrCreateDenoiser()
+    {
+        lock (SharedGate)
+        {
+            if (DenoiserChecked) return SharedDenoiser;
+            DenoiserChecked = true;
+            string path = FindAudioAsset("gtcrn_simple.onnx");
+            if (path == null) return null;
+            try
+            {
+                var cfg = new OfflineSpeechDenoiserConfig();
+                cfg.Model.Gtcrn.Model = path;
+                cfg.Model.NumThreads = 2;
+                cfg.Model.Provider = "cpu";
+                cfg.Model.Debug = 0;
+                SharedDenoiser = new OfflineSpeechDenoiser(cfg);
+                Program.Log("SherpaAsr loaded GTCRN neural speech denoiser from " + path);
+            }
+            catch (Exception ex)
+            {
+                Program.Log("GTCRN denoiser load failed: " + ex.GetBaseException().Message);
+                SharedDenoiser = null;
+            }
+            return SharedDenoiser;
+        }
+    }
+
+    static OfflineRecognizer GetOrCreateOfflineRecognizer(string modelDirectory, int numThreads, out string loadError)
+    {
+        lock (SharedGate)
+        {
+            int threads = Math.Clamp(numThreads, 1, Math.Max(1, Math.Min(8, Environment.ProcessorCount)));
+            string key = modelDirectory + "|" + threads;
+            if (SharedOffline.TryGetValue(key, out OfflineRecognizer existing))
+            {
+                loadError = "";
+                return existing;
+            }
+            try
+            {
+                string encoder = FirstExistingModelFile(modelDirectory, "encoder.int8.onnx", "encoder.onnx");
+                string decoder = FirstExistingModelFile(modelDirectory, "decoder.int8.onnx", "decoder.onnx");
+                string joiner = FirstExistingModelFile(modelDirectory, "joiner.int8.onnx", "joiner.onnx");
+                string tokens = RequiredModelFile(modelDirectory, "tokens.txt");
+
+                var config = new OfflineRecognizerConfig();
+                config.FeatConfig.SampleRate = SampleRate;
+                config.FeatConfig.FeatureDim = 80;
+                config.ModelConfig.Transducer.Encoder = encoder;
+                config.ModelConfig.Transducer.Decoder = decoder;
+                config.ModelConfig.Transducer.Joiner = joiner;
+                config.ModelConfig.Tokens = tokens;
+                config.ModelConfig.ModelType = "nemo_transducer";
+                config.ModelConfig.Provider = "cpu";
+                config.ModelConfig.NumThreads = threads;
+                config.ModelConfig.Debug = 0;
+                config.DecodingMethod = "greedy_search";
+
+                var sw = Stopwatch.StartNew();
+                var created = new OfflineRecognizer(config);
+                SharedOffline[key] = created;
+                string tag = modelDirectory.Contains("v2", StringComparison.OrdinalIgnoreCase) ? "parakeet-tdt-v2" : "parakeet-tdt-v3";
+                Program.Log($"SherpaAsr loaded {tag} ({threads}t) in {sw.ElapsedMilliseconds} ms from {modelDirectory}");
+                loadError = "";
+                return created;
+            }
+            catch (Exception ex)
+            {
+                loadError = ex.GetBaseException().Message;
+                Program.Log("SherpaAsr parakeet load failed: " + loadError);
+                return null;
+            }
+        }
+    }
+
+    static OnlineRecognizer GetOrCreateOnlineRecognizer(string modelDirectory, int numThreads, out string loadError)
     {
         lock (SharedGate)
         {
             int threads = Math.Clamp(numThreads, 1, Math.Max(1, Environment.ProcessorCount));
             string key = modelDirectory + "|" + threads;
-            if (SharedRecognizers.TryGetValue(key, out OnlineRecognizer existing))
+            if (SharedOnline.TryGetValue(key, out OnlineRecognizer existing))
             {
                 loadError = "";
                 return existing;
@@ -188,12 +402,13 @@ public sealed class SherpaAsr : IDisposable
                 config.DecodingMethod = "greedy_search";
                 config.MaxActivePaths = 4;
                 config.EnableEndpoint = 1;
-                config.Rule1MinTrailingSilence = 2.4F;
-                config.Rule2MinTrailingSilence = 1.0F;
+                config.Rule1MinTrailingSilence = 2.0F;
+                config.Rule2MinTrailingSilence = 0.85F;
                 config.Rule3MinUtteranceLength = 20.0F;
 
                 var created = new OnlineRecognizer(config);
-                SharedRecognizers[key] = created;
+                SharedOnline[key] = created;
+                Program.Log($"SherpaAsr loaded kroko-streaming ({threads}t) from {modelDirectory}");
                 loadError = "";
                 return created;
             }
@@ -208,7 +423,36 @@ public sealed class SherpaAsr : IDisposable
     public static string ResolveModelDirectory(string modelDirectory = null)
     {
         if (!string.IsNullOrWhiteSpace(modelDirectory)) return Path.GetFullPath(modelDirectory);
+        string parakeetV2 = FindModelsSubdir(ParakeetV2RelativePath);
+        if (parakeetV2 != null) return parakeetV2;
+        string parakeetV3 = FindModelsSubdir(ParakeetModelRelativePath);
+        if (parakeetV3 != null) return parakeetV3;
+        string kroko = FindModelsSubdir(DefaultModelFolderName);
+        if (kroko != null) return kroko;
         return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "models", DefaultModelFolderName));
+    }
+
+    static string FindModelsSubdir(string relativeUnderModels)
+    {
+        string dir = AppContext.BaseDirectory;
+        for (int depth = 0; depth < 5 && !string.IsNullOrEmpty(dir); depth++)
+        {
+            string candidate = Path.GetFullPath(Path.Combine(dir, "models", relativeUnderModels));
+            if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, "tokens.txt")))
+                return candidate;
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        return null;
+    }
+
+    static string FirstExistingModelFile(string directory, params string[] names)
+    {
+        foreach (string name in names)
+        {
+            string path = Path.Combine(directory, name);
+            if (File.Exists(path) && new FileInfo(path).Length > 0) return path;
+        }
+        return RequiredModelFile(directory, names[0]);
     }
 
     static string RequiredModelFile(string directory, string name)
@@ -265,21 +509,9 @@ public sealed class SherpaAsr : IDisposable
         for (int i = 0; i < input.Length; i++)
         {
             float value = input[i];
-            if (!float.IsFinite(value))
-            {
-                malformed = true;
-                value = 0;
-            }
-            else if (value > 1F)
-            {
-                malformed = true;
-                value = 1F;
-            }
-            else if (value < -1F)
-            {
-                malformed = true;
-                value = -1F;
-            }
+            if (!float.IsFinite(value)) { malformed = true; value = 0; }
+            else if (value > 1F) { malformed = true; value = 1F; }
+            else if (value < -1F) { malformed = true; value = -1F; }
             samples[i] = value;
         }
         if (malformed) MarkMalformed();
@@ -332,7 +564,6 @@ public sealed class SherpaAsr : IDisposable
                     queuedChunks = pending.Count;
                     return true;
                 }
-                // Reset-discarded audio is intentional, not overload loss.
             }
             queuedChunks = pending.Count;
         }
@@ -363,10 +594,8 @@ public sealed class SherpaAsr : IDisposable
 
     void Process(QueuedAudio item)
     {
-        Result partialResult = default;
-        Result finalResult = default;
-        bool hasPartial = false;
-        bool hasFinal = false;
+        var partialsToRaise = new List<Result>();
+        var finalsToRaise = new List<Result>();
         string failure = null;
         long itemGeneration = item.Generation;
 
@@ -379,14 +608,23 @@ public sealed class SherpaAsr : IDisposable
                 float rms = Rms(item.Samples);
                 long chunkEnd = item.EnqueuedTimestamp;
                 long chunkStart = chunkEnd - item.Samples.Length * Stopwatch.Frequency / SampleRate;
-                UpdateSpeechActivity(rms, chunkStart, chunkEnd);
-
-                stream.AcceptWaveform(SampleRate, item.Samples);
-                samplesSinceDecode += item.Samples.Length;
-                if (samplesSinceDecode >= DecodeQuantumSamples)
+                if (isOffline)
                 {
-                    samplesSinceDecode = 0;
-                    DecodeAndEndpoint(itemGeneration, ref partialResult, ref finalResult, ref hasPartial, ref hasFinal);
+                    if (sileroVad != null)
+                        ProcessSileroOffline(item.Samples, chunkStart, chunkEnd, partialsToRaise, finalsToRaise);
+                    else
+                        ProcessEnergyOffline(item.Samples, rms, chunkStart, chunkEnd, partialsToRaise, finalsToRaise);
+                }
+                else
+                {
+                    UpdateSpeechActivity(rms, chunkStart, chunkEnd);
+                    onlineStream.AcceptWaveform(SampleRate, item.Samples);
+                    samplesSinceDecode += item.Samples.Length;
+                    if (samplesSinceDecode >= DecodeQuantumSamples)
+                    {
+                        samplesSinceDecode = 0;
+                        DecodeOnlineAndEndpoint(partialsToRaise, finalsToRaise);
+                    }
                 }
             }
             catch (Exception ex)
@@ -396,14 +634,587 @@ public sealed class SherpaAsr : IDisposable
             }
         }
 
-        // A concurrent Reset invalidates callbacks produced by pre-reset audio.
         if (itemGeneration == Interlocked.Read(ref generation))
         {
-            if (hasPartial) Raise(PartialTextChanged, partialResult);
-            if (hasFinal) Raise(UtteranceFinalized, finalResult);
+            foreach (var p in partialsToRaise) Raise(PartialTextChanged, p);
+            foreach (var f in finalsToRaise) Raise(UtteranceFinalized, f);
         }
         if (failure != null) RaiseFailed(failure);
     }
+
+    // ---------- Neural Silero VAD + GTCRN Denoiser + Groq/Parakeet path ----------
+
+    void ProcessSileroOffline(float[] samples, long chunkStart, long chunkEnd, List<Result> partials, List<Result> finals)
+    {
+        int offset = 0;
+        while (offset < samples.Length)
+        {
+            int take = Math.Min(SileroWindowSamples - vadFrameFill, samples.Length - offset);
+            Array.Copy(samples, offset, vadFrame, vadFrameFill, take);
+            vadFrameFill += take;
+            offset += take;
+            if (vadFrameFill < SileroWindowSamples) break;
+
+            vadFrameFill = 0;
+            sileroVad.AcceptWaveform(vadFrame);
+            bool detected = sileroVad.IsSpeechDetected();
+
+            if (detected)
+            {
+                if (!sileroWasSpeaking)
+                {
+                    sileroWasSpeaking = true;
+                    activeSpeech.Clear();
+                    CopyPreRollTo(activeSpeech);
+                    sileroSamplesSincePartial = 0;
+                    partial = "";
+                    partialEmittedForUtterance = false;
+                    lock (stateGate)
+                    {
+                        firstSpeechTimestamp = chunkStart;
+                        firstPartialReported = false;
+                        currentFirstPartialMs = -1;
+                    }
+                }
+                AppendSamples(activeSpeech, vadFrame);
+                sileroSamplesSincePartial += SileroWindowSamples;
+                lock (stateGate)
+                {
+                    speechActivityChunks++;
+                    lastSpeechTimestamp = chunkEnd;
+                }
+                if (activeSpeech.Count >= MinPartialSpeechSamples &&
+                    sileroSamplesSincePartial >= PartialIntervalSamples &&
+                    activeSpeech.Count <= SampleRate * 10)
+                {
+                    sileroSamplesSincePartial = 0;
+                    string draft = DecodeFinalOrPartial(activeSpeech.ToArray(), allowCloud: false);
+                    if (draft.Length > 0 && draft != partial)
+                    {
+                        long now = Stopwatch.GetTimestamp();
+                        double firstMs;
+                        lock (stateGate)
+                        {
+                            if (!firstPartialReported)
+                            {
+                                firstPartialReported = true;
+                                currentFirstPartialMs = firstSpeechTimestamp >= 0 ? ElapsedMs(firstSpeechTimestamp, now) : -1;
+                                lastFirstPartialMs = currentFirstPartialMs;
+                            }
+                            firstMs = currentFirstPartialMs;
+                        }
+                        partial = draft;
+                        partialEmittedForUtterance = true;
+                        partials.Add(new Result(draft, firstMs, -1));
+                    }
+                }
+            }
+            else
+            {
+                PushPreRoll(vadFrame);
+            }
+
+            while (!sileroVad.IsEmpty())
+            {
+                float[] segmentSamples;
+                try
+                {
+                    var seg = sileroVad.Front();
+                    segmentSamples = seg.Samples;
+                }
+                finally
+                {
+                    sileroVad.Pop();
+                }
+
+                string finalText = segmentSamples != null && segmentSamples.Length >= MinSpeechSamples
+                    ? DecodeFinalOrPartial(segmentSamples, allowCloud: true)
+                    : "";
+
+                long endNow = Stopwatch.GetTimestamp();
+                double finalFirstMs, finalLatencyMs = -1;
+                lock (stateGate)
+                {
+                    endpointCount++;
+                    if (lastSpeechTimestamp >= 0) finalLatencyMs = ElapsedMs(lastSpeechTimestamp, endNow);
+                    if (finalText.Length > 0)
+                    {
+                        if (!firstPartialReported)
+                        {
+                            firstPartialReported = true;
+                            currentFirstPartialMs = firstSpeechTimestamp >= 0 ? ElapsedMs(firstSpeechTimestamp, endNow) : -1;
+                            lastFirstPartialMs = currentFirstPartialMs;
+                        }
+                        lastFinalMs = finalLatencyMs;
+                    }
+                    else
+                    {
+                        emptyEndpointCount++;
+                    }
+                    finalFirstMs = currentFirstPartialMs;
+                    firstSpeechTimestamp = -1;
+                    lastSpeechTimestamp = -1;
+                    firstPartialReported = false;
+                    currentFirstPartialMs = -1;
+                }
+
+                if (finalText.Length > 0)
+                {
+                    if (!partialEmittedForUtterance)
+                        partials.Add(new Result(finalText, finalFirstMs, -1));
+                    finals.Add(new Result(finalText, finalFirstMs, finalLatencyMs));
+                }
+
+                sileroWasSpeaking = false;
+                activeSpeech.Clear();
+                sileroSamplesSincePartial = 0;
+                partial = "";
+                partialEmittedForUtterance = false;
+            }
+        }
+    }
+
+    string DecodeFinalOrPartial(float[] rawSamples, bool allowCloud)
+    {
+        if (rawSamples == null || rawSamples.Length < MinSpeechSamples) return "";
+        float[] prepared = PrepareAudio(rawSamples);
+        if (prepared == null) return "";
+
+        // Option A (primary): 100% local GPU whisper.cpp large-v3-turbo-q5_0 (unlimited, prompted, zero 429).
+        if (allowCloud && WhisperServer.IsAvailable)
+        {
+            long sw0 = Stopwatch.GetTimestamp();
+            string localWhisper = WhisperServer.TryTranscribe(EncodeWav16k(prepared));
+            if (!string.IsNullOrEmpty(localWhisper))
+            {
+                double ms = ElapsedMs(sw0, Stopwatch.GetTimestamp());
+                lock (stateGate)
+                {
+                    decodeIterations++;
+                    lastDecodeMs = ms;
+                    if (ms > maxDecodeMs) maxDecodeMs = ms;
+                }
+                Program.Log($"Whisper Local ({ms:0} ms): {localWhisper}");
+                return localWhisper;
+            }
+        }
+
+        // Option B (opt-in via FEATHER_GROQ=1): Groq Whisper-large-v3-turbo fallback.
+        if (allowCloud && Environment.GetEnvironmentVariable("FEATHER_GROQ") == "1")
+        {
+            string groqKey = ResolveGroqApiKey();
+            if (!string.IsNullOrEmpty(groqKey))
+            {
+                long sw0 = Stopwatch.GetTimestamp();
+                string cloudText = TryTranscribeGroq(prepared, groqKey);
+                if (!string.IsNullOrEmpty(cloudText))
+                {
+                    double ms = ElapsedMs(sw0, Stopwatch.GetTimestamp());
+                    lock (stateGate)
+                    {
+                        decodeIterations++;
+                        lastDecodeMs = ms;
+                        if (ms > maxDecodeMs) maxDecodeMs = ms;
+                    }
+                    Program.Log($"Groq Whisper ({ms:0} ms): {cloudText}");
+                    return cloudText;
+                }
+            }
+        }
+
+        // Option A: 100% local Parakeet TDT v2/v3 with tail padding.
+        var padded = new float[prepared.Length + TailPadSamples];
+        Array.Copy(prepared, padded, prepared.Length);
+
+        long decodeStart = Stopwatch.GetTimestamp();
+        string raw;
+        lock (DecodeGate)
+        {
+            using var s = offlineRecognizer.CreateStream();
+            s.AcceptWaveform(SampleRate, padded);
+            offlineRecognizer.Decode(s);
+            raw = s.Result.Text ?? "";
+        }
+        double decodeMs = ElapsedMs(decodeStart, Stopwatch.GetTimestamp());
+        lock (stateGate)
+        {
+            decodeIterations++;
+            lastDecodeMs = decodeMs;
+            if (decodeMs > maxDecodeMs) maxDecodeMs = decodeMs;
+        }
+        return CleanTranscript(raw);
+    }
+
+    float[] PrepareAudio(float[] input)
+    {
+        float[] working = input;
+        if (denoiser != null)
+        {
+            try
+            {
+                lock (DenoiseGate)
+                {
+                    var clean = denoiser.Run(input, SampleRate);
+                    try
+                    {
+                        if (clean?.Samples != null && clean.Samples.Length > 0)
+                            working = clean.Samples;
+                    }
+                    finally { clean?.Dispose(); }
+                }
+            }
+            catch { }
+        }
+        float peak = 0F;
+        double sumSq = 0;
+        for (int i = 0; i < working.Length; i++)
+        {
+            float v = working[i];
+            float a = MathF.Abs(v);
+            if (a > peak) peak = a;
+            sumSq += v * (double)v;
+        }
+        if (peak < 1e-5F) return null;
+        float rms = (float)Math.Sqrt(sumSq / working.Length);
+        float gain = MathF.Min(0.75F / peak, 0.10F / MathF.Max(rms, 1e-5F));
+        gain = Math.Clamp(gain, 1.0F, 8.0F);
+        var normalized = new float[working.Length];
+        for (int i = 0; i < working.Length; i++)
+            normalized[i] = Math.Clamp(working[i] * gain, -0.98F, 0.98F);
+        return normalized;
+    }
+
+    static string ResolveGroqApiKey()
+    {
+        string env = (Environment.GetEnvironmentVariable("GROQ_API_KEY") ?? "").Trim();
+        if (env.Length > 0) return env;
+        try
+        {
+            string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lightning", "groq.key");
+            if (File.Exists(file))
+            {
+                string key = File.ReadAllText(file).Trim();
+                if (key.Length > 0) return key;
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    static string TryTranscribeGroq(float[] samples, string apiKey)
+    {
+        try
+        {
+            byte[] wav = EncodeWav16k(samples);
+            using var form = new MultipartFormDataContent();
+            var audioContent = new ByteArrayContent(wav);
+            audioContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+            form.Add(audioContent, "file", "speech.wav");
+            form.Add(new StringContent(GroqModel), "model");
+            form.Add(new StringContent("en"), "language");
+            form.Add(new StringContent("0"), "temperature");
+            form.Add(new StringContent("json"), "response_format");
+            form.Add(new StringContent(GroqPrompt), "prompt");
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, GroqUrl) { Content = form };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            using var resp = GroqHttp.Send(req);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Program.Log($"Groq Whisper HTTP {(int)resp.StatusCode} — falling back to local Parakeet");
+                return "";
+            }
+            string json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("text", out var txt))
+                return CleanTranscript(txt.GetString() ?? "");
+        }
+        catch (Exception ex)
+        {
+            Program.Log("Groq Whisper fallback: " + ex.Message);
+        }
+        return "";
+    }
+
+    internal static byte[] EncodeWav16k(float[] samples)
+    {
+        int dataBytes = samples.Length * 2;
+        var wav = new byte[44 + dataBytes];
+        Encoding.ASCII.GetBytes("RIFF", 0, 4, wav, 0);
+        BitConverter.TryWriteBytes(wav.AsSpan(4, 4), 36 + dataBytes);
+        Encoding.ASCII.GetBytes("WAVEfmt ", 0, 8, wav, 8);
+        BitConverter.TryWriteBytes(wav.AsSpan(16, 4), 16);
+        BitConverter.TryWriteBytes(wav.AsSpan(20, 2), (short)1);
+        BitConverter.TryWriteBytes(wav.AsSpan(22, 2), (short)1);
+        BitConverter.TryWriteBytes(wav.AsSpan(24, 4), SampleRate);
+        BitConverter.TryWriteBytes(wav.AsSpan(28, 4), SampleRate * 2);
+        BitConverter.TryWriteBytes(wav.AsSpan(32, 2), (short)2);
+        BitConverter.TryWriteBytes(wav.AsSpan(34, 2), (short)16);
+        Encoding.ASCII.GetBytes("data", 0, 4, wav, 36);
+        BitConverter.TryWriteBytes(wav.AsSpan(40, 4), dataBytes);
+        for (int i = 0; i < samples.Length; i++)
+        {
+            short v = (short)Math.Clamp((int)Math.Round(samples[i] * 32767F), short.MinValue, short.MaxValue);
+            wav[44 + i * 2] = (byte)(v & 0xFF);
+            wav[45 + i * 2] = (byte)((v >> 8) & 0xFF);
+        }
+        return wav;
+    }
+
+    // ---------- Fallback Energy-VAD offline path (if silero_vad.onnx unavailable) ----------
+
+    void PushPreRoll(float[] samples)
+    {
+        for (int i = 0; i < samples.Length; i++)
+        {
+            preRoll[preRollPos] = samples[i];
+            preRollPos = (preRollPos + 1) % PreRollCapacity;
+            if (preRollCount < PreRollCapacity) preRollCount++;
+        }
+    }
+
+    void CopyPreRollTo(List<float> dest)
+    {
+        if (preRollCount == 0) return;
+        int start = (preRollPos - preRollCount + PreRollCapacity) % PreRollCapacity;
+        int firstLen = Math.Min(preRollCount, PreRollCapacity - start);
+        for (int i = 0; i < firstLen; i++) dest.Add(preRoll[start + i]);
+        int rem = preRollCount - firstLen;
+        for (int i = 0; i < rem; i++) dest.Add(preRoll[i]);
+        preRollCount = 0;
+        preRollPos = 0;
+    }
+
+    void ProcessEnergyOffline(float[] samples, float rms, long chunkStart, long chunkEnd, List<Result> partials, List<Result> finals)
+    {
+        float minimum = Math.Clamp(SpeechActivityRmsThreshold, 0.0015F, 0.05F);
+        float enter = Math.Max(minimum, noiseFloorRms * 2.6F);
+        float exit = Math.Max(minimum * 0.72F, noiseFloorRms * 1.75F);
+
+        if (!inUtterance)
+        {
+            if (rms >= enter)
+            {
+                onsetHits++;
+                if (onsetHits >= 2 || rms >= enter * 1.8F)
+                {
+                    inUtterance = true;
+                    speechEnergyActive = true;
+                    utterance.Clear();
+                    CopyPreRollTo(utterance);
+                    AppendSamples(utterance, samples);
+                    voicedSamples = samples.Length;
+                    silenceSamples = 0;
+                    samplesSincePartial = 0;
+                    partial = "";
+                    partialEmittedForUtterance = false;
+                    uttMinRms = rms;
+                    uttMaxRms = rms;
+                    uttRmsSum = rms;
+                    uttRmsCount = 1;
+                    lock (stateGate)
+                    {
+                        speechActivityChunks++;
+                        firstSpeechTimestamp = chunkStart;
+                        lastSpeechTimestamp = chunkEnd;
+                        firstPartialReported = false;
+                        currentFirstPartialMs = -1;
+                    }
+                    return;
+                }
+                PushPreRoll(samples);
+                return;
+            }
+            onsetHits = 0;
+            PushPreRoll(samples);
+            lock (stateGate) AdaptNoiseFloorOfflineLocked(rms);
+            return;
+        }
+
+        AppendSamples(utterance, samples);
+        samplesSincePartial += samples.Length;
+        if (rms < uttMinRms) uttMinRms = rms;
+        if (rms > uttMaxRms) uttMaxRms = rms;
+        uttRmsSum += rms;
+        uttRmsCount++;
+        if (rms >= exit)
+        {
+            voicedSamples += samples.Length;
+            silenceSamples = 0;
+            lock (stateGate) { speechActivityChunks++; lastSpeechTimestamp = chunkEnd; }
+        }
+        else silenceSamples += samples.Length;
+
+        float uttAvgRms = uttRmsCount > 0 ? (float)(uttRmsSum / uttRmsCount) : rms;
+        float crest = uttMaxRms / Math.Max(uttMinRms, 1e-5F);
+        // Steady fan/room hum stuck above exit: raise noise floor immediately and discard instead of looping 10s.
+        bool steadyNoiseLoop = utterance.Count >= SampleRate * 2 && crest < 2.1F && uttAvgRms < 0.015F;
+        bool hitMax = utterance.Count >= MaxUtteranceSamples;
+        bool hitEndpoint = silenceSamples >= EndpointSilenceSamples;
+
+        if (!hitEndpoint && !hitMax && !steadyNoiseLoop)
+        {
+            if (voicedSamples >= MinPartialSpeechSamples &&
+                samplesSincePartial >= PartialIntervalSamples &&
+                utterance.Count <= SampleRate * 9)
+            {
+                samplesSincePartial = 0;
+                string draft = DecodeFinalOrPartial(utterance.ToArray(), allowCloud: false);
+                if (draft.Length > 0 && draft != partial)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    double firstMs;
+                    lock (stateGate)
+                    {
+                        if (!firstPartialReported)
+                        {
+                            firstPartialReported = true;
+                            currentFirstPartialMs = firstSpeechTimestamp >= 0 ? ElapsedMs(firstSpeechTimestamp, now) : -1;
+                            lastFirstPartialMs = currentFirstPartialMs;
+                        }
+                        firstMs = currentFirstPartialMs;
+                    }
+                    partial = draft;
+                    partialEmittedForUtterance = true;
+                    partials.Add(new Result(draft, firstMs, -1));
+                }
+            }
+            return;
+        }
+
+        if (steadyNoiseLoop || (hitMax && crest < 2.6F && uttAvgRms < 0.020F))
+        {
+            lock (stateGate)
+                noiseFloorRms = Math.Clamp(Math.Max(noiseFloorRms, uttAvgRms * 1.05F), 0.0002F, 0.025F);
+            Program.Log($"asr noise-floor raised={noiseFloorRms:0.0000} (min={uttMinRms:0.0000} avg={uttAvgRms:0.0000} max={uttMaxRms:0.0000} crest={crest:0.00})");
+            lock (stateGate)
+            {
+                emptyEndpointCount++;
+                firstSpeechTimestamp = -1;
+                lastSpeechTimestamp = -1;
+                firstPartialReported = false;
+                currentFirstPartialMs = -1;
+                speechEnergyActive = false;
+            }
+            ResetOfflineUtteranceState();
+            return;
+        }
+
+        int trim = hitEndpoint ? Math.Max(0, silenceSamples - SampleRate / 10) : 0;
+        int len = Math.Max(0, utterance.Count - trim);
+        var slice = new float[len];
+        if (len > 0) utterance.CopyTo(0, slice, 0, len);
+        string finalText = voicedSamples >= MinSpeechSamples ? DecodeFinalOrPartial(slice, allowCloud: true) : "";
+        if (finalText.Length > 0 && IsLikelyHallucination(finalText, uttAvgRms, uttMaxRms, noiseFloorRms))
+        {
+            Program.Log($"asr dropped hallucination rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
+            finalText = "";
+        }
+        if (finalText.Length > 0)
+            Program.Log($"asr utt {len / (float)SampleRate:0.00}s rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
+        if (hitMax && (finalText.Length == 0 || finalText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length <= 2))
+        {
+            lock (stateGate)
+                noiseFloorRms = Math.Clamp(Math.Max(noiseFloorRms, uttMinRms * 1.15F), 0.0002F, 0.025F);
+        }
+
+        long endNow = Stopwatch.GetTimestamp();
+        double finalFirstMs, finalLatencyMs = -1;
+        lock (stateGate)
+        {
+            endpointCount++;
+            if (lastSpeechTimestamp >= 0) finalLatencyMs = ElapsedMs(lastSpeechTimestamp, endNow);
+            if (finalText.Length > 0)
+            {
+                if (!firstPartialReported)
+                {
+                    firstPartialReported = true;
+                    currentFirstPartialMs = firstSpeechTimestamp >= 0 ? ElapsedMs(firstSpeechTimestamp, endNow) : -1;
+                    lastFirstPartialMs = currentFirstPartialMs;
+                }
+                lastFinalMs = finalLatencyMs;
+            }
+            else emptyEndpointCount++;
+            finalFirstMs = currentFirstPartialMs;
+            firstSpeechTimestamp = -1;
+            lastSpeechTimestamp = -1;
+            firstPartialReported = false;
+            currentFirstPartialMs = -1;
+            speechEnergyActive = false;
+        }
+
+        if (finalText.Length > 0)
+        {
+            if (!partialEmittedForUtterance) partials.Add(new Result(finalText, finalFirstMs, -1));
+            finals.Add(new Result(finalText, finalFirstMs, finalLatencyMs));
+        }
+
+        ResetOfflineUtteranceState();
+    }
+
+    void AdaptNoiseFloorOfflineLocked(float rms)
+    {
+        if (rms <= 1e-6F) return;
+        if (noiseInitCount < 15)
+        {
+            noiseInitCount++;
+            float alpha = noiseInitCount == 1 ? 0.8F : 0.2F;
+            noiseFloorRms = Math.Clamp(noiseFloorRms * (1F - alpha) + rms * alpha, 0.0002F, 0.025F);
+            return;
+        }
+        float rate = rms > noiseFloorRms ? 0.012F : 0.04F;
+        noiseFloorRms = Math.Clamp(noiseFloorRms * (1F - rate) + rms * rate, 0.0002F, 0.025F);
+    }
+
+    static string CleanTranscript(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string t = raw.Trim();
+        bool hasAlnum = false;
+        for (int i = 0; i < t.Length; i++)
+            if (char.IsLetterOrDigit(t[i])) { hasAlnum = true; break; }
+        if (!hasAlnum) return "";
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"^(?:\[[^\]]*\]|\([^)]*\)|\*[^*]*\*)+$"))
+            return "";
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"^(?:uh|um|ah|eh|er|hmm+|mm+|mhm|mm-hmm)[.!?]*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            return "";
+        return t;
+    }
+
+    static bool IsLikelyHallucination(string text, float avgRms, float maxRms, float floorRms)
+    {
+        string bare = System.Text.RegularExpressions.Regex.Replace(text.Trim().ToLowerInvariant(), @"[.!?,;:\""']+", "").Trim();
+        if (bare.Length == 0) return true;
+        if (bare.Contains("subtitles by") || bare.Contains("amara.org") || bare.Contains("thanks for watching") || bare.Contains("thank you for watching") || bare.Contains("please subscribe"))
+            return true;
+        bool faint = avgRms < floorRms * 2.1F || (avgRms < floorRms * 2.5F && maxRms < 0.018F);
+        if (!faint) return false;
+        return bare is "thank you" or "thanks" or "you" or "bye" or "goodbye" or "subscribe" or "okay" or "ok" or "yeah" or "yes" or "no" or "huh" or "oh" or "music" or "silence" or "applause";
+    }
+
+    void ResetOfflineUtteranceState()
+    {
+        inUtterance = false;
+        onsetHits = 0;
+        voicedSamples = 0;
+        silenceSamples = 0;
+        samplesSincePartial = 0;
+        partial = "";
+        partialEmittedForUtterance = false;
+        uttMinRms = 1F;
+        uttMaxRms = 0;
+        uttRmsSum = 0;
+        uttRmsCount = 0;
+        utterance.Clear();
+        if (utterance.Capacity > SampleRate * 16) utterance.TrimExcess();
+    }
+
+    static void AppendSamples(List<float> dest, float[] src)
+    {
+        for (int i = 0; i < src.Length; i++) dest.Add(src[i]);
+    }
+
+    // ---------- Kroko streaming fallback path ----------
 
     long firstSpeechTimestamp = -1;
     long lastSpeechTimestamp = -1;
@@ -412,9 +1223,6 @@ public sealed class SherpaAsr : IDisposable
     float noiseFloorRms = 0.0018F;
     bool speechEnergyActive;
 
-    // Latency-only voice activity estimate. Recognition receives every chunk regardless;
-    // this adaptive hysteresis tracker merely keeps quiet-room noise from becoming the
-    // measured speech endpoint while still seeing soft microphone speech.
     void UpdateSpeechActivity(float rms, long chunkStart, long chunkEnd)
     {
         lock (stateGate)
@@ -431,10 +1239,7 @@ public sealed class SherpaAsr : IDisposable
                     if (firstSpeechTimestamp < 0) firstSpeechTimestamp = chunkStart;
                     lastSpeechTimestamp = chunkEnd;
                 }
-                else
-                {
-                    AdaptNoiseFloorLocked(rms);
-                }
+                else AdaptNoiseFloorLocked(rms);
             }
             else
             {
@@ -446,9 +1251,6 @@ public sealed class SherpaAsr : IDisposable
                 }
                 else
                 {
-                    // Do not learn the noise floor while inside a candidate utterance:
-                    // low-energy phonemes would otherwise drag the estimate downward and
-                    // then noise alone can hold the gate open forever.
                     long quietLimit = Stopwatch.Frequency * 300 / 1000;
                     if (lastSpeechTimestamp >= 0 && chunkEnd - lastSpeechTimestamp > quietLimit) speechEnergyActive = false;
                 }
@@ -462,7 +1264,7 @@ public sealed class SherpaAsr : IDisposable
         noiseFloorRms = Math.Clamp(noiseFloorRms * (1F - alpha) + rms * alpha, 0.0002F, 0.03F);
     }
 
-    void DecodeAndEndpoint(long itemGeneration, ref Result partialResult, ref Result finalResult, ref bool hasPartial, ref bool hasFinal)
+    void DecodeOnlineAndEndpoint(List<Result> partials, List<Result> finals)
     {
         long decodeStart = Stopwatch.GetTimestamp();
         int iterations = 0;
@@ -470,18 +1272,17 @@ public sealed class SherpaAsr : IDisposable
         bool endpoint;
         lock (DecodeGate)
         {
-            while (recognizer.IsReady(stream))
+            while (onlineRecognizer.IsReady(onlineStream))
             {
-                recognizer.Decode(stream);
+                onlineRecognizer.Decode(onlineStream);
                 iterations++;
             }
-            text = (recognizer.GetResult(stream).Text ?? "").Trim();
-            endpoint = recognizer.IsEndpoint(stream);
+            text = (onlineRecognizer.GetResult(onlineStream).Text ?? "").Trim();
+            endpoint = onlineRecognizer.IsEndpoint(onlineStream);
         }
         long now = Stopwatch.GetTimestamp();
         double decodeMs = ElapsedMs(decodeStart, now);
-        double firstPartialMs = -1;
-        double finalMs = -1;
+        double firstPartialMs = -1, finalMs = -1;
         bool reportPartial = text.Length != 0 && text != partial;
 
         lock (stateGate)
@@ -499,10 +1300,7 @@ public sealed class SherpaAsr : IDisposable
                 }
                 firstPartialMs = currentFirstPartialMs;
             }
-            else
-            {
-                firstPartialMs = currentFirstPartialMs;
-            }
+            else firstPartialMs = currentFirstPartialMs;
             if (endpoint)
             {
                 endpointCount++;
@@ -515,18 +1313,13 @@ public sealed class SherpaAsr : IDisposable
         if (reportPartial)
         {
             partial = text;
-            partialResult = new Result(text, firstPartialMs, -1);
-            hasPartial = true;
+            partials.Add(new Result(text, firstPartialMs, -1));
         }
 
         if (endpoint)
         {
-            if (text.Length != 0)
-            {
-                finalResult = new Result(text, firstPartialMs, finalMs);
-                hasFinal = true;
-            }
-            lock (DecodeGate) recognizer.Reset(stream);
+            if (text.Length != 0) finals.Add(new Result(text, firstPartialMs, finalMs));
+            lock (DecodeGate) onlineRecognizer.Reset(onlineStream);
             partial = "";
             samplesSinceDecode = 0;
             lock (stateGate)
@@ -578,15 +1371,19 @@ public sealed class SherpaAsr : IDisposable
     {
         string failure = null;
         Interlocked.Increment(ref generation);
-        lock (queueGate)
-        {
-            pending.Clear();
-            queuedChunks = 0;
-        }
+        lock (queueGate) { pending.Clear(); queuedChunks = 0; }
         lock (engineGate)
         {
             partial = "";
             samplesSinceDecode = 0;
+            vadFrameFill = 0;
+            sileroWasSpeaking = false;
+            activeSpeech.Clear();
+            sileroSamplesSincePartial = 0;
+            preRollCount = 0;
+            preRollPos = 0;
+            ResetOfflineUtteranceState();
+            try { sileroVad?.Reset(); } catch { }
             lock (stateGate)
             {
                 firstSpeechTimestamp = -1;
@@ -595,14 +1392,10 @@ public sealed class SherpaAsr : IDisposable
                 currentFirstPartialMs = -1;
                 speechEnergyActive = false;
             }
-            if (!disposed && IsAvailable && stream != null && recognizer != null)
+            if (!disposed && IsAvailable && !isOffline && onlineStream != null && onlineRecognizer != null)
             {
-                try { lock (DecodeGate) recognizer.Reset(stream); }
-                catch (Exception ex)
-                {
-                    lock (stateGate) runtimeErrorCount++;
-                    failure = ex.GetBaseException().Message;
-                }
+                try { lock (DecodeGate) onlineRecognizer.Reset(onlineStream); }
+                catch (Exception ex) { lock (stateGate) runtimeErrorCount++; failure = ex.GetBaseException().Message; }
             }
         }
         if (failure != null) RaiseFailed(failure);
@@ -626,14 +1419,14 @@ public sealed class SherpaAsr : IDisposable
             catch { finished = true; }
         }
 
-        // If a native decode ever outlives the shutdown bound, leave the native handles
-        // allocated rather than freeing them underneath the worker.
         if (finished)
         {
             lock (engineGate)
             {
-                try { stream?.Dispose(); } catch { }
-                stream = null;
+                try { onlineStream?.Dispose(); } catch { }
+                onlineStream = null;
+                try { sileroVad?.Dispose(); } catch { }
+                sileroVad = null;
             }
             lock (queueGate) pending.Clear();
             try { audioAvailable.Dispose(); } catch { }

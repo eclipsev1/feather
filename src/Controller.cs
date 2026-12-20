@@ -60,6 +60,7 @@ internal sealed class Controller : IDisposable
     internal Controller()
     {
         AnnotationBoard.Initialize();
+        FeatherCursor.Initialize();
         voice.AutoSpeak = speak;
         brain = new Brain(voice);
         live = new LiveContext(brain, voice);
@@ -112,6 +113,7 @@ internal sealed class Controller : IDisposable
             overlay.Log(message, 0, false);
         });
         brain.Stopped += () => { if (!stopping && voice.Listening) Stop(); };
+        brain.QuitRequested += () => PostUi(Quit);
         Launcher.StartStop += Toggle;
         Launcher.CommandSubmitted += SubmitTextCommand;
         Launcher.HideRequested += () => { if (!overlay.Visible) overlay.Show(); };
@@ -158,6 +160,7 @@ internal sealed class Controller : IDisposable
         ui.Start();
         Refresh();
         _ = Probe();
+        Actions.PrewarmInstalledApps();
         if (Environment.GetEnvironmentVariable("FEATHER_UI_ONLY") == "1") return;
         _ = Task.Run(() =>
         {
@@ -170,6 +173,10 @@ internal sealed class Controller : IDisposable
     {
         try
         {
+            if (!disposed && DexterClient.IsAvailable)
+                _ = Task.Run(() => DexterClient.PrewarmAsync(lifetime.Token));
+            if (!disposed && WhisperServer.IsAvailable)
+                WhisperServer.PrewarmAsync();
             await Model.ProbeAsync(lifetime.Token);
             if (!disposed) Refresh();
             if (Model.Online) await Model.PrewarmAsync(lifetime.Token);
@@ -519,7 +526,7 @@ internal sealed class Controller : IDisposable
     void UpdateFeatherCursor()
     {
         bool controlling = !disposed && (brain.Busy || live.Busy);
-        FeatherCursor.SetActive(controlling);
+        FeatherCursor.SetActive(controlling, brain.SpeedMode);
     }
 
     long lastReminderCheck;
@@ -610,8 +617,10 @@ internal sealed class Controller : IDisposable
         oldDuplex?.Dispose();
         live.Dispose();
         brain.StopAll();
+        DexterClient.Shutdown();
+        WhisperServer.Shutdown();
         voice.Dispose();
-        FeatherCursor.Restore();
+        FeatherCursor.Dispose();
         AnnotationBoard.I?.Dispose();
         overlay.Dispose();
         Launcher.Dispose();

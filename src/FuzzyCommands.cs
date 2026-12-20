@@ -9,14 +9,8 @@ internal static class FuzzyCommands
 
     static readonly (string pattern, string replacement)[] Phrases =
     {
-        (@"\b(?:twenty[\s-]*(?:fourty|forty)|two[\s-]*zero[\s-]*four[\s-]*eight|twenty[\s-]*four[\s-]*eight)\b", "2048"),
         (@"\bopen\s+(?:the\s+)?(?:no|not|note|notes|nota|note\s*pad|no\s*pad|not\s*pad|notebook|notepad)(?:\s+(?:app|application))?\b", "open notepad"),
-        (@"\b(?:crome|crom|chrom|google\s+chrom)\b", "chrome"),
-        (@"\b(?:calcu?lator|calculater|calclator|calculater)\b", "calculator"),
-        (@"\b(?:spotifi|spotifiy|spotify)\b", "spotify"),
-        (@"\b(?:discored|discrod|discord)\b", "discord"),
-        (@"\binsta\s*gram\b", "instagram"),
-        (@"\byou\s*tube\b", "youtube"),
+        (@"\b(?:calcu?lator|calculater|calclator)\b", "calculator"),
         (@"\b(?:inter?net|browzer|browser)\b", "browser")
     };
 
@@ -69,7 +63,8 @@ internal static class FuzzyCommands
             foreach (string alias in app.aliases)
             {
                 if (alias.Length < 3) continue;
-                int limit = alias.Length <= 4 ? 1 : alias.Length <= 7 ? 2 : 3;
+                int limit = alias.Length <= 5 ? 1 : 2;
+                if (alias.Contains(' ') != want.Contains(' ')) continue;
                 int d = Distance(want, alias);
                 if (d > limit) continue;
                 if (d < bestDistance) { bestDistance = d; best = app.label + "|" + app.target; tie = false; }

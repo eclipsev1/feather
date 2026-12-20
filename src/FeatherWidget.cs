@@ -329,7 +329,11 @@ internal sealed class FeatherWidget : Form
         var c = Actions.Cursor();
         var target = ClampToScreens(dragStartWindow.X + c.X - dragStartCursor.X,
             dragStartWindow.Y + c.Y - dragStartCursor.Y);
-        if (target != Location) Location = target;
+        if (target != Location)
+        {
+            Location = target;
+            AnnotationBoard.I?.RepositionIfAnchored();
+        }
     }
 
     Rectangle ScreenBounds()
@@ -417,8 +421,13 @@ internal sealed class FeatherWidget : Form
 
     void RestoreOrPlaceTopCenter()
     {
-        if (TryRestorePosition(out var saved)) { Location = saved; placed = true; }
-        else PlaceTopCenter();
+        if (Environment.GetEnvironmentVariable("FEATHER_RESTORE_POS") == "1" && TryRestorePosition(out var saved))
+        {
+            Location = saved;
+            placed = true;
+            return;
+        }
+        PlaceTopCenter();
     }
 
     void ClampCurrentPosition()
@@ -460,6 +469,7 @@ internal sealed class FeatherWidget : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        if (Environment.GetEnvironmentVariable("FEATHER_CAPTURE_HUD") != "1") SetWindowDisplayAffinity(Handle, 0x11);
         ApplyDpiSize();
     }
 
@@ -735,6 +745,7 @@ try {
     }
 
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr64(IntPtr hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong32(IntPtr hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr64(IntPtr hwnd, int index, IntPtr value);

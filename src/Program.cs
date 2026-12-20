@@ -41,7 +41,6 @@ static class Program
         Log("start");
         using var controller = new Controller();
         controller.Start();
-        _ = Task.Run(() => SherpaAsr.Prewarm());
         Application.Run(new ApplicationContext());
         return 0;
     }

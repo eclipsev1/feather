@@ -85,6 +85,7 @@ internal sealed class SoundFeed : IDisposable
     IWaveIn capture;
     Task pump;
     volatile bool closed;
+    double hpPrevIn, hpPrevOut;
     readonly CancellationTokenSource lifetime = new();
     internal event Action<string, float, bool> Recognized;
     internal event Action<byte[]> Samples;
@@ -151,34 +152,59 @@ internal sealed class SoundFeed : IDisposable
         }
     }
 
-    // WASAPI delivers variable native-format packets. Pull fixed 20 ms frames so the recognizer
-    // and level meter always see steady 16 kHz mono PCM, and silence keeps endpoints flowing.
+    // WASAPI delivers variable native-format packets (typically 10 ms). Pull whole 20 ms
+    // frames only once the native buffer actually holds >=20 ms so BufferedWaveProvider never
+    // zero-pads partial reads into silence dropouts; emit silence only during true idle gaps.
     async Task Pump(BufferedWaveProvider source, IWaveProvider pcm, Func<bool> muted, CancellationToken ct)
     {
         const int frameBytes = 640; // 20 ms of 16 kHz 16-bit mono
+        int sourceFrameBytes = Math.Max(source.WaveFormat.BlockAlign,
+            (int)Math.Ceiling(source.WaveFormat.AverageBytesPerSecond * 0.02));
         var silence = new byte[frameBytes];
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
+        int idleTicks = 0;
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
                 bool mute = loopback && muted();
-                if (mute) source.ClearBuffer();
+                if (mute)
+                {
+                    source.ClearBuffer();
+                    idleTicks++;
+                    if ((idleTicks & 1) == 0)
+                    {
+                        asr?.AcceptPcm16(silence);
+                        Samples?.Invoke(silence);
+                        Level?.Invoke(0);
+                    }
+                    continue;
+                }
+                if (source.BufferedBytes < sourceFrameBytes)
+                {
+                    idleTicks++;
+                    // Loopback stops firing DataAvailable when desktop audio is silent; feed steady
+                    // 20 ms silence after 40 ms idle so ASR endpoints finalize promptly.
+                    if (idleTicks >= 4 && (idleTicks & 1) == 0)
+                    {
+                        asr?.AcceptPcm16(silence);
+                        Samples?.Invoke(silence);
+                        Level?.Invoke(0);
+                    }
+                    continue;
+                }
+                idleTicks = 0;
                 int frames = 0;
-                // Drain up to 100 ms per tick to catch up after scheduling jitter instead of
-                // letting the 700 ms capture buffer overflow and discard speech.
-                do
+                // Drain up to 100 ms per tick to catch up after scheduling jitter without overflow.
+                while (frames < 5 && source.BufferedBytes >= sourceFrameBytes)
                 {
                     var block = new byte[frameBytes];
                     int read = 0;
-                    if (!mute)
-                    {
-                        try { read = pcm.Read(block, 0, frameBytes); } catch { read = 0; }
-                    }
-                    if (read <= 0 && frames > 0) break;
+                    try { read = pcm.Read(block, 0, frameBytes); } catch { read = 0; }
+                    if (read <= 0) break;
                     if (read < frameBytes)
                         Array.Clear(block, Math.Max(0, read), frameBytes - Math.Max(0, read));
-                    if (!loopback && !mute)
+                    if (!loopback)
                     {
                         int level = ConditionMic(block);
                         asr?.AcceptPcm16(block);
@@ -188,28 +214,35 @@ internal sealed class SoundFeed : IDisposable
                     else
                     {
                         asr?.AcceptPcm16(block);
-                        Samples?.Invoke(mute ? silence : block);
-                        if (read > 0) RaiseLevel(block); else Level?.Invoke(0);
+                        Samples?.Invoke(block);
+                        RaiseLevel(block);
                     }
                     frames++;
-                } while (!mute && frames < 4 && source.BufferedBytes >= frameBytes);
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) { if (!closed) Failed?.Invoke(ex.Message); }
     }
 
-    // Pass-through for the recognizer: the ASR bench showed sherpa-onnx is more robust on the
-    // raw native-WASAPI stream than any software gate, and gating risks dropping quiet speech.
+    // 85 Hz 1st-order high-pass filter removes laptop fan rumble & DC offset before ASR
+    // without gating or distorting speech formants.
     int ConditionMic(byte[] pcm16)
     {
         int samples = pcm16.Length / 2;
         if (samples == 0) return 0;
+        const double alpha = 0.967; // RC high-pass ~85 Hz at 16 kHz
         double sum = 0;
         for (int i = 0; i < samples; i++)
         {
-            double v = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8)) / 32768.0;
-            sum += v * v;
+            double x = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8)) / 32768.0;
+            double y = alpha * (hpPrevOut + x - hpPrevIn);
+            hpPrevIn = x;
+            hpPrevOut = y;
+            short outSample = (short)Math.Clamp((int)Math.Round(y * 32768.0), short.MinValue, short.MaxValue);
+            pcm16[i * 2] = (byte)(outSample & 0xFF);
+            pcm16[i * 2 + 1] = (byte)((outSample >> 8) & 0xFF);
+            sum += y * y;
         }
         return Math.Clamp((int)Math.Round(Math.Sqrt(sum / samples) * 1200.0), 0, 100);
     }

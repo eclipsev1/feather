@@ -18,8 +18,11 @@ static class SelfChecks
         MemoryChecks.Run();
         MemoryCommandsThroughBrain();
         FastStatusChecks();
+        ShellTargetLookupCheck();
+        DexterHostCheck();
         PlannerModelChecks();
         RecognizeGeneratedAudio();
+        WhisperServer.Shutdown();
     }
 
     static void MemoryCommandsThroughBrain()
@@ -84,6 +87,79 @@ static class SelfChecks
         catch (Exception ex) { Program.Log("FastStatus synthetic OCR check skipped: " + ex.Message); }
     }
 
+    static void DexterHostCheck()
+    {
+        const string name = nameof(DexterHostCheck);
+        if (!DexterClient.IsAvailable)
+        {
+            Program.Log("DexterHost check skipped: unavailable");
+            return;
+        }
+        try
+        {
+            var (ok, detail) = DexterClient.PrewarmAsync().GetAwaiter().GetResult();
+            Check(ok, name, "prewarm failed: " + detail);
+            using var bmp = new Bitmap(1280, 800, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(250, 250, 252));
+                using var titleFont = new Font("Segoe UI", 32, FontStyle.Bold, GraphicsUnit.Pixel);
+                using var btnFont = new Font("Segoe UI", 22, FontStyle.Bold, GraphicsUnit.Pixel);
+                g.DrawString("Create your account", titleFont, new SolidBrush(Color.FromArgb(20, 20, 30)), 80, 80);
+                g.FillRectangle(new SolidBrush(Color.FromArgb(40, 110, 230)), 80, 500, 160, 50);
+                g.DrawString("Submit", btnFont, Brushes.White, 122, 512);
+                g.FillRectangle(new SolidBrush(Color.FromArgb(225, 225, 230)), 260, 500, 160, 50);
+                g.DrawString("Cancel", btnFont, new SolidBrush(Color.FromArgb(30, 30, 30)), 302, 512);
+            }
+            byte[] bgra = DexterClient.ExtractBgra(bmp, out int w, out int h);
+            var states = new float[60][];
+            var times = new double[60];
+            for (int i = 0; i < 60; i++)
+            {
+                states[i] = new[] { 0.45f, 0.40f, 0f, 0f, 0f };
+                times[i] = i / 30.0;
+            }
+            var s = DexterClient.StepAsync("Click the blue Submit button", w, h, bgra, bgra, states, times, CancellationToken.None).GetAwaiter().GetResult();
+            Check(s.Ok, name, "step failed: " + s.Error);
+            bool hit = false;
+            string trace = "";
+            for (int step = 0; step < 4; step++)
+            {
+                if (step > 0)
+                {
+                    s = DexterClient.StepAsync("Click the blue Submit button", w, h, bgra, bgra, states, times, CancellationToken.None).GetAwaiter().GetResult();
+                    Check(s.Ok, name, $"step {step} failed: " + s.Error);
+                }
+                trace += $" s{step}=({s.Px},{s.Py}):{s.Gesture}:{s.Ms:0}ms";
+                if (s.Px >= 70 && s.Px <= 250 && s.Py >= 490 && s.Py <= 560 && s.Gesture == "click") { hit = true; break; }
+                for (int r = 0; r < 4; r++)
+                {
+                    Array.Copy(states, 1, states, 0, states.Length - 1);
+                    Array.Copy(times, 1, times, 0, times.Length - 1);
+                    times[^1] += 1.0 / 30.0;
+                    states[^1] = new[] { s.X, s.Y, 0f, 0f, 0f };
+                }
+            }
+            Program.Log($"DexterHost check: prewarm=({detail}){trace} hit={hit}");
+            Check(hit, name, "Submit closed-loop miss:" + trace);
+        }
+        finally
+        {
+            DexterClient.Shutdown();
+        }
+    }
+
+    static void ShellTargetLookupCheck()
+    {
+        try
+        {
+            var explorer = UiaBridge.FindShellTarget("file explorer");
+            var notepad = UiaBridge.FindShellTarget("notepad");
+            Program.Log($"ShellTarget check: explorer={(explorer == null ? "none" : $"{explorer.Value.Name}@({explorer.Value.X},{explorer.Value.Y})")} notepad={(notepad == null ? "none" : $"{notepad.Value.Name}@({notepad.Value.X},{notepad.Value.Y})")}");
+        }
+        catch (Exception ex) { Program.Log("ShellTarget check skipped: " + ex.Message); }
+    }
+
     static void PlannerModelChecks()
     {
         try
@@ -100,7 +176,7 @@ static class SelfChecks
             }
             byte[] jpeg = LiveContext.EncodeJpeg(bmp, 768, 76);
             string plannerPrompt = "Task: open notepad and type hello" + Environment.NewLine +
-                "Active window: Devin" + Environment.NewLine + "Accessible elements:" + Environment.NewLine +
+                "Active window: Desktop" + Environment.NewLine + "Accessible elements:" + Environment.NewLine +
                 "- Button Close" + Environment.NewLine + "Next action:";
             var reply = Model.StreamChatAsync(
                 "Reply with EXACTLY ONE action line: OPEN <app>, TYPE <text>, PRESS <key>, CLICK <element>, WAIT <ms>, DONE <summary> or FAIL <reason>.",
@@ -121,12 +197,10 @@ static class SelfChecks
             synth.Speak("Open notepad");
         }
         byte[] pcm = wav.ToArray();
-        Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "bench", "asr", "artifacts"));
-        string rawPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "bench", "asr", "artifacts", "tts_open_notepad.pcm"));
-        try { File.WriteAllBytes(rawPath, pcm); } catch { }
         Program.Log($"Sherpa synthetic input bytes={pcm.Length}");
         using var asr = new SherpaAsr();
         Check(asr.IsAvailable, name, "sherpa model unavailable: " + asr.LoadError);
+        Program.Log($"Sherpa engine={asr.EngineName} model={asr.ModelDirectory}");
         var complete = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         int partials = 0;
         asr.Failed += error => complete.TrySetException(new InvalidOperationException(error));

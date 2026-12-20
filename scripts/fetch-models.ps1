@@ -16,9 +16,14 @@ if (-not (Test-Path (Join-Path $krokoDir "encoder.onnx"))) {
 
 Write-Host "Checking Ollama models ..."
 if (-not (Get-Command ollama -ErrorAction SilentlyContinue)) {
-    Write-Warning "Ollama is not installed. Install it from https://ollama.com, then run: ollama pull qwen3-vl:2b; ollama pull qwen2.5vl:3b"
+    Write-Warning "Ollama is not installed. Install it from https://ollama.com, then run: ollama pull qwen3-vl:4b-instruct"
 } else {
-    ollama pull qwen3-vl:2b
-    ollama pull qwen2.5vl:3b
+    ollama pull qwen3-vl:4b-instruct
 }
+
+Write-Host ""
+Write-Host "Optional upgrades (not bundled):"
+Write-Host "- Local GPU whisper.cpp: place whisper-server.exe under models\whisper-cpp\bin\ and ggml-large-v3-turbo-q5_0.bin under models\whisper-cpp\"
+Write-Host "- Parakeet TDT v2/v3 int8: place under models\parakeet\ for fast live partials/fallback"
+Write-Host "- Dexter-1 0.8B ONNX: create venv under scripts\dexter\.venv and place model files under scripts\dexter\model\ (worker script: scripts\dexter\dexter_host.py)"
 Write-Host "Models ready under $models"

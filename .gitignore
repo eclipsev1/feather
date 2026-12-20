@@ -5,4 +5,10 @@ bench/
 .vs/
 *.user
 *.suo
+*.log
+NUL
 HANDOFF.md
+plan.md
+scripts/dexter/.venv/
+scripts/dexter/model/
+scripts/dexter/__pycache__/

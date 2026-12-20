@@ -13,6 +13,7 @@ static class CommandChecks
             PartialFinalDedupeIsUtteranceBased();
             SpeedParsingWithCommandsAndPayload();
             CorrectionSupersedesOnce();
+            ClickOnAppStripsPreposition();
         }
         finally
         {
@@ -144,23 +145,140 @@ static class CommandChecks
         ResetHooks();
         const string test = nameof(CorrectionSupersedesOnce);
         var brain = new Brain(null);
-        int chrome = 0, notepad = 0;
+        int calc = 0, notepad = 0;
         Actions.OpenTargetOverride = target =>
         {
-            if (target == "chrome.exe") chrome++;
+            if (target == "calc.exe") calc++;
             if (target == "notepad.exe") notepad++;
             return true;
         };
 
-        brain.InjectHeard("open chrome", false);
+        brain.InjectHeard("open calculator", false);
         WaitIdle(brain, test);
         brain.InjectHeard("no open notepad", false);
         brain.InjectHeard("no open notepad", false);
         brain.InjectHeard("no open notepad", true);
         WaitIdle(brain, test);
 
-        Check(chrome == 1, test, "original open count changed unexpectedly: " + chrome);
+        Check(calc == 1, test, "original open count changed unexpectedly: " + calc);
         Check(notepad == 1, test, "corrected open ran " + notepad + " time(s)");
+    }
+
+    static void ClickOnAppStripsPreposition()
+    {
+        ResetHooks();
+        const string test = nameof(ClickOnAppStripsPreposition);
+        var opened = new List<string>();
+        Actions.ForegroundWindowOverride = () => (IntPtr)42;
+        Actions.OpenTargetOverride = target =>
+        {
+            opened.Add(target);
+            return true;
+        };
+        var brain = new Brain(null);
+        brain.Submit("click on notepad");
+        WaitIdle(brain, test);
+        Check(opened.Count == 1 && opened[0] == "notepad.exe", test,
+            "click on notepad did not resolve to notepad.exe: " + string.Join(",", opened));
+
+        brain.Submit("open notebud");
+        WaitIdle(brain, test);
+        Check(opened.Count == 2 && opened[1] == "notepad.exe", test,
+            "fuzzy open notebud did not resolve to notepad.exe: " + string.Join(",", opened));
+
+        brain.Submit("can you click notepad in the bottom left");
+        WaitIdle(brain, test);
+        Check(opened.Count == 3 && opened[2] == "notepad.exe", test,
+            "spatial click notepad did not resolve to notepad.exe: " + string.Join(",", opened));
+
+        brain.Submit("can you open calculater");
+        WaitIdle(brain, test);
+        Check(opened.Count == 4 && opened[3] == "calc.exe", test,
+            "fuzzy open calculater did not resolve to calc.exe: " + string.Join(",", opened));
+
+        bool quitFired = false;
+        string asked = "";
+        brain.QuitRequested += () => quitFired = true;
+        brain.Question += (q, _) => asked = q;
+        brain.Submit("can you see my screen?");
+        Check(asked.Contains("see my screen", StringComparison.OrdinalIgnoreCase), test,
+            "can you see my screen did not route to Question: " + asked);
+        brain.Submit("can you close yourself");
+        Check(quitFired, test, "can you close yourself did not fire QuitRequested");
+
+        // Chatter noise like "it's the" or "my third" must not trigger a VLM question.
+        asked = "";
+        brain.InjectHeard("It's the", true);
+        brain.InjectHeard("My third.", true);
+        Check(asked.Length == 0, test, "random chatter triggered Question: " + asked);
+
+        // Non-hardcoded routing: web names and third-party apps never jump to hardcoded URLs/tables.
+        var killed = new List<(string q, bool force)>();
+        Actions.KillAppOverride = (q, force) => { killed.Add((q, force)); return (2, q); };
+        brain.Submit("open youtube");
+        WaitIdle(brain, test);
+        Check(!opened[^1].StartsWith("http", StringComparison.OrdinalIgnoreCase), test,
+            "open youtube hit a hardcoded URL: " + opened[^1]);
+        brain.Submit("open someapp");
+        WaitIdle(brain, test);
+        Check(opened[^1].Equals("someapp", StringComparison.OrdinalIgnoreCase), test,
+            "dynamic open someapp did not route: " + opened[^1]);
+        brain.Submit("kill someapp");
+        WaitIdle(brain, test);
+        Check(killed.Count == 1 && killed[0].q == "someapp" && killed[0].force, test,
+            "kill someapp did not route to KillApp");
+        brain.Submit("close otherapp");
+        WaitIdle(brain, test);
+        Check(killed.Count == 2 && killed[1].q == "otherapp" && !killed[1].force, test,
+            "close otherapp did not route to KillApp");
+
+        // Questions about capabilities ("Can you type using my keyboard?") must route to Question, never TypeText.
+        var typedUnexpected = new List<string>();
+        Actions.TypeTextOverride = (txt, _, _) => typedUnexpected.Add(txt);
+        asked = "";
+        brain.Submit("Can you type using my keyboard?");
+        WaitIdle(brain, test);
+        Check(typedUnexpected.Count == 0 && asked.Contains("type using my keyboard", StringComparison.OrdinalIgnoreCase), test,
+            "capability question was misrouted to typing: typed=" + string.Join(",", typedUnexpected) + " asked=" + asked);
+
+        // Agent safety guards: never allow unprompted typing or unprompted Enter after type.
+        Check(!AgentLoop.AllowsTyping("Delete the use of my keyboard."), test, "AllowsTyping allowed delete command");
+        Check(!AgentLoop.AllowsTyping("Okay, save, hello, I have a feather."), test, "AllowsTyping allowed save/hello");
+        Check(AgentLoop.AllowsTyping("type hi in the chat box"), test, "AllowsTyping blocked explicit type");
+        Check(!AgentLoop.AllowsEnterAfterType("type hi in the chat box"), test, "AllowsEnterAfterType allowed unprompted enter");
+        Check(AgentLoop.AllowsEnterAfterType("send hi in chat"), test, "AllowsEnterAfterType blocked explicit send");
+        Check(AgentLoop.AllowsEnterAfterType("search cats on google"), test, "AllowsEnterAfterType blocked search");
+        Check(!AgentLoop.AllowsKillApp("open notepad and type hello"), test, "AllowsKillApp allowed unprompted kill");
+        Check(AgentLoop.AllowsKillApp("close discord"), test, "AllowsKillApp blocked close");
+
+        // "close chrome tab" must NEVER fall into KillApp (that would kill the entire browser).
+        killed.Clear();
+        var keys = new List<string>();
+        Actions.PressKeyOverride = k => { keys.Add(k); return true; };
+        brain.Submit("close chrome tab");
+        WaitIdle(brain, test);
+        Check(killed.Count == 0 && keys.Contains("ctrl+w"), test, "close chrome tab did not emit ctrl+w: killed=" + killed.Count + " keys=" + string.Join(",", keys));
+        keys.Clear();
+        brain.Submit("new tab");
+        brain.Submit("refresh page");
+        brain.Submit("go back");
+        WaitIdle(brain, test);
+        Check(keys.Contains("ctrl+t") && keys.Contains("ctrl+r") && keys.Contains("alt+left"), test, "browser shortcuts missing: " + string.Join(",", keys));
+
+        // UIA in-memory element lookup matches exact interactive targets quickly without a second VLM call.
+        var els = new List<UiaBridge.ElementInfo>
+        {
+            new() { Name = "YouTube", Type = "TabItem", X = 272, Y = 8, W = 218, H = 32, Enabled = true },
+            new() { Name = "Type a message...", Type = "Edit", X = 54, Y = 900, W = 466, H = 64, Enabled = true },
+            new() { Name = "Submit", Type = "Button", X = 536, Y = 900, W = 100, H = 64, Enabled = true },
+        };
+        Check(UiaBridge.TryFindElementInList(els, "YouTube tab", out var yt) && yt.Name == "YouTube", test, "TryFindElementInList missed YouTube tab");
+        Check(UiaBridge.TryFindElementInList(els, "message input box", out var msg) && msg.Type == "Edit", test, "TryFindElementInList missed Edit box");
+
+        // TTS robot voice must stay permanently disabled.
+        using var voice = new Voice();
+        voice.AutoSpeak = true;
+        Check(!voice.AutoSpeak && !voice.Speaking, test, "Voice TTS was not permanently disabled");
     }
 
     static void WaitIdle(Brain brain, string test)

@@ -21,6 +21,10 @@ internal static class UiaBridge
     };
 
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
     static T OnMta<T>(Func<T> work, int timeoutMs, CancellationToken ct)
     {
@@ -61,8 +65,26 @@ internal static class UiaBridge
         if (foreground == IntPtr.Zero) return list;
         AutomationElement root = AutomationElement.FromHandle(foreground);
         if (root == null) return list;
-        AutomationElementCollection all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-        int count = Math.Min(all.Count, 600);
+        var typeCond = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem));
+        var filter = new AndCondition(
+            typeCond,
+            new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+            new PropertyCondition(AutomationElement.IsEnabledProperty, true));
+        AutomationElementCollection all;
+        try { all = root.FindAll(TreeScope.Descendants, filter); }
+        catch { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
+        int count = Math.Min(all.Count, 240);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var vs = Actions.VirtualScreen;
         for (int i = 0; i < count && list.Count < max; i++)
         {
             AutomationElement e;
@@ -70,24 +92,24 @@ internal static class UiaBridge
             try
             {
                 var type = e.Current.ControlType;
-                bool relevant = type == ControlType.Button || type == ControlType.Edit || type == ControlType.Hyperlink ||
-                    type == ControlType.MenuItem || type == ControlType.ListItem || type == ControlType.TabItem ||
-                    type == ControlType.CheckBox || type == ControlType.RadioButton || type == ControlType.ComboBox;
-                if (!relevant) continue;
                 if (e.Current.IsOffscreen || !e.Current.IsEnabled || e.Current.IsPassword) continue;
-                string name = (e.Current.Name ?? "").Trim();
+                string name = (e.Current.Name ?? "").ReplaceLineEndings(" ").Trim();
                 if (name.Length == 0 && type == ControlType.Edit) name = "text field";
                 if (name.Length == 0) continue;
-                if (name.Length > 90) name = name[..90];
+                if (name.Length > 52) name = name[..51] + "…";
                 System.Windows.Rect r = e.Current.BoundingRectangle;
-                if (double.IsInfinity(r.Width) || double.IsNaN(r.Width) || r.Width < 2 || r.Height < 2) continue;
+                if (double.IsInfinity(r.Width) || double.IsNaN(r.Width) || double.IsInfinity(r.Height) || double.IsNaN(r.Height) || r.Width < 6 || r.Height < 6) continue;
+                int rx = (int)Math.Round(r.X), ry = (int)Math.Round(r.Y), rw = (int)Math.Round(r.Width), rh = (int)Math.Round(r.Height);
+                int cx = rx + rw / 2, cy = ry + rh / 2;
+                if (cx < vs.Left || cy < vs.Top || cx > vs.Right || cy > vs.Bottom) continue;
+                string typeName = type.ProgrammaticName.Replace("ControlType.", "");
+                if (!seen.Add($"{typeName}|{name}|{cx / 12}|{cy / 12}")) continue;
                 list.Add(new ElementInfo
                 {
                     Name = name,
-                    Type = type.ProgrammaticName.Replace("ControlType.", ""),
-                    X = (int)Math.Round(r.X), Y = (int)Math.Round(r.Y),
-                    W = (int)Math.Round(r.Width), H = (int)Math.Round(r.Height),
-                    Enabled = e.Current.IsEnabled
+                    Type = typeName,
+                    X = rx, Y = ry, W = rw, H = rh,
+                    Enabled = true
                 });
             }
             catch { }
@@ -121,7 +143,7 @@ internal static class UiaBridge
                 if (e.Current.IsOffscreen || !e.Current.IsEnabled || e.Current.IsPassword) continue;
                 string label = Normalize(e.Current.Name ?? "");
                 if (label.Length == 0) continue;
-                int score = label == normalized ? 100 : label.Contains(normalized) || normalized.Contains(label) ? 60 : 0;
+                int score = MatchLabelScore(label, normalized);
                 if (score == 0) continue;
                 var type = e.Current.ControlType;
                 if (type != ControlType.Button && type != ControlType.Hyperlink && type != ControlType.MenuItem &&
@@ -210,6 +232,159 @@ internal static class UiaBridge
             }
             catch { return ""; }
         }, 150, ct), ct).ConfigureAwait(false) ?? "";
+    }
+
+    internal static bool TryFindElementInList(List<ElementInfo> items, string target, out ElementInfo hit)
+    {
+        hit = null;
+        if (items == null || items.Count == 0 || string.IsNullOrWhiteSpace(target)) return false;
+        string normalized = Normalize(target);
+        if (normalized.Length == 0) return false;
+        string editNormalized = Normalize(System.Text.RegularExpressions.Regex.Replace(
+            target, @"\b(?:input|box|field|bar|text\s*box)\b", " ", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+        int bestScore = 0;
+        foreach (var el in items)
+        {
+            bool isInput = el.Type is "Edit" or "ComboBox";
+            string query = isInput && editNormalized.Length > 0 ? editNormalized : normalized;
+            int score = MatchLabelScore(Normalize(el.Name), query);
+            if (score == 0) continue;
+            if (el.Type == "Button") score += 10;
+            if (isInput && (normalized.Contains("input") || normalized.Contains("box") || normalized.Contains("field") || normalized.Contains("search")))
+                score += 12;
+            if (score > bestScore) { bestScore = score; hit = el; }
+        }
+        return hit != null && bestScore >= 60;
+    }
+
+    static int MatchLabelScore(string label, string normalized)
+    {
+        if (label.Length == 0 || normalized.Length == 0) return 0;
+        if (label == normalized) return 100;
+        if (label.Contains(normalized) || (label.Length >= 4 && normalized.Contains(label))) return 65;
+        string[] wantTokens = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string[] labelTokens = label.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (wantTokens.Length == 0 || labelTokens.Length == 0) return 0;
+        int matched = 0, significant = 0;
+        foreach (string w in wantTokens)
+        {
+            if (w is "on" or "the" or "my" or "button" or "icon" or "app" or "window" or "browser") continue;
+            significant++;
+            foreach (string l in labelTokens)
+            {
+                // Never let tiny stop-words like "no" ("No internet access") match "notepad"!
+                if (l == w || (w.Length >= 4 && l.Length >= 4 && (l.StartsWith(w) || w.StartsWith(l))))
+                {
+                    matched++;
+                    break;
+                }
+            }
+        }
+        if (significant == 0 || matched == 0) return 0;
+        return matched == significant ? 55 : (matched * 2 >= significant ? 35 : 0);
+    }
+
+    internal static (string Name, int X, int Y, bool IsDesktop)? FindShellTarget(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || IsHighRisk(name)) return null;
+        return OnMta(() => FindShellCore(name.Trim()), 420, CancellationToken.None);
+    }
+
+    internal static async Task<bool> ClickShellTargetAsync(string name, CancellationToken ct = default)
+    {
+        if (Actions.ForegroundWindowOverride != null || Actions.OpenTargetOverride != null ||
+            string.IsNullOrWhiteSpace(name) || IsHighRisk(name)) return false;
+        ct.ThrowIfCancellationRequested();
+        var hit = await Task.Run(() => OnMta(() => FindShellCore(name.Trim()), 420, ct), ct).ConfigureAwait(false);
+        if (hit == null) return false;
+        ct.ThrowIfCancellationRequested();
+        Program.Log($"UiaBridge shell click '{hit.Value.Name}' at ({hit.Value.X},{hit.Value.Y}) desktop={hit.Value.IsDesktop}");
+        FeatherCursor.Pulse("Clicking " + name.Trim(), 1100);
+        Actions.GlideTo(hit.Value.X, hit.Value.Y, 130, ct);
+        Actions.ClickAt(hit.Value.X, hit.Value.Y, false, hit.Value.IsDesktop ? 2 : 1, ct);
+        return true;
+    }
+
+    static (string Name, int X, int Y, bool IsDesktop)? FindShellCore(string target)
+    {
+        string normalized = Normalize(target);
+        if (normalized.Length == 0) return null;
+
+        // 1. Always search the Taskbar FIRST and return immediately if found.
+        // Never let a covered Desktop shortcut (e.g. 'Brave' at top-left) outscore a visible Taskbar button!
+        IntPtr taskbar = FindWindow("Shell_TrayWnd", null);
+        if (taskbar != IntPtr.Zero)
+        {
+            var tbHit = FindInRoot(taskbar, normalized, isDesktop: false);
+            if (tbHit != null) return tbHit;
+        }
+
+        // 2. Only scan Desktop icons (Progman + WorkerW SHELLDLL_DefView) if nothing matched on the Taskbar.
+        var desktopRoots = new List<IntPtr>();
+        IntPtr progman = FindWindow("Progman", null);
+        if (progman != IntPtr.Zero)
+        {
+            IntPtr defView = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero) desktopRoots.Add(defView);
+        }
+        EnumWindows((h, _) =>
+        {
+            IntPtr defView = FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (defView != IntPtr.Zero && !desktopRoots.Contains(defView)) desktopRoots.Add(defView);
+            return true;
+        }, IntPtr.Zero);
+
+        (string Name, int X, int Y, bool IsDesktop)? bestDesktop = null;
+        foreach (IntPtr root in desktopRoots)
+        {
+            var hit = FindInRoot(root, normalized, isDesktop: true);
+            if (hit != null) { bestDesktop = hit; break; }
+        }
+        return bestDesktop;
+    }
+
+    static (string Name, int X, int Y, bool IsDesktop)? FindInRoot(IntPtr handle, string normalized, bool isDesktop)
+    {
+        AutomationElement root;
+        try { root = AutomationElement.FromHandle(handle); } catch { return null; }
+        if (root == null) return null;
+        AutomationElementCollection all;
+        try { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); } catch { return null; }
+
+        string bestName = null;
+        int bestX = 0, bestY = 0, bestScore = 0;
+        int count = Math.Min(all.Count, 300);
+        for (int i = 0; i < count; i++)
+        {
+            AutomationElement e;
+            try { e = all[i]; } catch { continue; }
+            try
+            {
+                if (e.Current.IsOffscreen || !e.Current.IsEnabled || e.Current.IsPassword) continue;
+                var type = e.Current.ControlType;
+                if (type != ControlType.Button && type != ControlType.ListItem && type != ControlType.MenuItem && type != ControlType.Hyperlink)
+                    continue;
+                string rawName = (e.Current.Name ?? "").Trim();
+                string label = Normalize(rawName);
+                int score = MatchLabelScore(label, normalized);
+                if (score == 0) continue;
+                System.Windows.Rect r = e.Current.BoundingRectangle;
+                if (double.IsNaN(r.Width) || double.IsInfinity(r.Width) || r.Width < 4 || r.Height < 4) continue;
+                int cx = (int)Math.Round(r.X + r.Width / 2), cy = (int)Math.Round(r.Y + r.Height / 2);
+                if (cx < 0 || cy < 0 || cx > Actions.VirtualScreen.Right || cy > Actions.VirtualScreen.Bottom) continue;
+                if (!isDesktop && type == ControlType.Button) score += 12;
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestName = rawName;
+                    bestX = cx;
+                    bestY = cy;
+                }
+            }
+            catch { }
+        }
+        if (bestName == null || bestScore < 50 || IsHighRisk(bestName)) return null;
+        return (bestName, bestX, bestY, isDesktop);
     }
 
     static string Normalize(string s)

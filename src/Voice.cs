@@ -6,7 +6,7 @@ namespace Lightning;
 public sealed class Voice : IDisposable
 {
     SoundFeed mic, playback;
-    readonly SpeechSynthesizer tts = new();
+    readonly SpeechSynthesizer tts = null; // TTS output permanently removed; silent visual cards only.
     readonly SynchronizationContext ui = SynchronizationContext.Current ?? new SynchronizationContext();
     readonly object speechGate = new();
     readonly HashSet<Prompt> activePrompts = new();
@@ -25,21 +25,7 @@ public sealed class Voice : IDisposable
     internal event Action<string> PlaybackChanged;
     internal event Action<int> PlaybackLevel;
 
-    public Voice()
-    {
-        tts.SpeakCompleted += (_, e) =>
-        {
-            lock (speechGate) activePrompts.Remove(e.Prompt);
-            Interlocked.Exchange(ref quietUntil, Environment.TickCount64 + 300);
-        };
-        try
-        {
-            tts.SetOutputToDefaultAudioDevice();
-            tts.Rate = 0;
-            tts.Volume = 100;
-        }
-        catch { }
-    }
+    public Voice() { }
 
     public void Start(bool computerAudio = false)
     {
@@ -115,58 +101,20 @@ public sealed class Voice : IDisposable
         PlaybackChanged?.Invoke(PlaybackText);
     }
 
-    /// <summary>Off by default: Feather answers with on-screen text unless the user enables speech.</summary>
-    public bool AutoSpeak { get; set; }
+    /// <summary>TTS output is permanently disabled; Feather replies with on-screen text only.</summary>
+    public bool AutoSpeak { get => false; set { } }
 
-    public void Speak(string text, bool fast = false, bool append = false)
-    {
-        if (!AutoSpeak) return;
-        SpeakCore(text, fast, append);
-    }
+    public void Speak(string text, bool fast = false, bool append = false) { }
 
-    /// <summary>Explicit "say ..." command, which always speaks regardless of the AutoSpeak setting.</summary>
-    public void SpeakNow(string text, bool fast = false, bool append = false)
-    {
-        SpeakCore(text, fast, append);
-    }
-
-    void SpeakCore(string text, bool fast, bool append)
-    {
-        if (disposed || string.IsNullOrWhiteSpace(text)) return;
-        lock (speechGate)
-        {
-            if (disposed) return;
-            try
-            {
-                tts.Rate = fast ? 4 : 0;
-                if (!append)
-                {
-                    tts.SpeakAsyncCancelAll();
-                    activePrompts.Clear();
-                }
-                var prompt = new Prompt(text, SynthesisTextFormat.Text);
-                activePrompts.Add(prompt);
-                try { tts.SpeakAsync(prompt); }
-                catch
-                {
-                    activePrompts.Remove(prompt);
-                    throw;
-                }
-            }
-            catch (Exception ex)
-            {
-                ui.Post(_ => { if (!disposed) Error?.Invoke("Speech output: " + ex.Message); }, null);
-            }
-        }
-    }
+    /// <summary>TTS output is permanently disabled; Feather never speaks aloud.</summary>
+    public void SpeakNow(string text, bool fast = false, bool append = false) { }
 
     public void StopSpeaking()
     {
         lock (speechGate)
         {
-            try { tts.SpeakAsyncCancelAll(); } catch { }
             activePrompts.Clear();
-            Interlocked.Exchange(ref quietUntil, Environment.TickCount64 + 300);
+            Interlocked.Exchange(ref quietUntil, 0);
         }
     }
 
@@ -201,6 +149,6 @@ public sealed class Voice : IDisposable
     {
         disposed = true;
         Pause();
-        tts.Dispose();
+        tts?.Dispose();
     }
 }

@@ -32,6 +32,8 @@ internal sealed class AnnotationBoard : IDisposable
     bool disposed;
     long lastRenderAt;
 
+    readonly System.Windows.Forms.Timer autoHide = new() { Interval = 9000 };
+
     static readonly Rectangle ScreenRect = new(
         Screen.PrimaryScreen.Bounds.Left, Screen.PrimaryScreen.Bounds.Top,
         Screen.PrimaryScreen.Bounds.Width, Screen.PrimaryScreen.Bounds.Height);
@@ -46,6 +48,16 @@ internal sealed class AnnotationBoard : IDisposable
     {
         marshal = new Control();
         marshal.CreateControl();
+        autoHide.Tick += (_, _) =>
+        {
+            autoHide.Stop();
+            lock (gate)
+            {
+                if (strokes.Count > 0) { text = ""; lastResponse = ""; hasCard = false; }
+                else { text = ""; lastResponse = ""; hasCard = false; }
+            }
+            Render();
+        };
     }
 
     void Post(Action action)
@@ -72,23 +84,22 @@ internal sealed class AnnotationBoard : IDisposable
             {
                 if (value == lastResponse && hasCard) return;
                 if (value.Length > 900) value = value[..900];
-                if (!hasCard || lastResponse.Length == 0)
-                {
-                    scale = 1f;
-                    cardX = -1; // auto-center
-                    cardY = 118;
-                    hasCard = true;
-                }
+                scale = 1f;
+                cardX = -1; // auto-center under orb
+                cardY = -1; // auto-anchor below orb
+                hasCard = true;
                 text = value;
                 lastResponse = value;
-                cardColor = Color.FromArgb(12, 16, 24);
+                cardColor = Color.FromArgb(245, 247, 252);
                 cardBackground = true;
             }
+            autoHide.Stop();
+            autoHide.Start();
             Render();
         });
     }
 
-    internal void ShowText(string value, float x = -1, float y = -1, float size = 1f, string color = "black", bool background = true)
+    internal void ShowText(string value, float x = -1, float y = -1, float size = 1f, string color = "white", bool background = true)
     {
         value = (value ?? "").Trim();
         if (value.Length == 0) return;
@@ -106,12 +117,25 @@ internal sealed class AnnotationBoard : IDisposable
                 cardColor = ParseColor(color);
                 cardBackground = background;
             }
+            autoHide.Stop();
             Render();
         });
     }
 
-    Color cardColor = Color.FromArgb(12, 16, 24);
+    Color cardColor = Color.FromArgb(245, 247, 252);
     bool cardBackground = true;
+
+    internal void RepositionIfAnchored()
+    {
+        Post(() =>
+        {
+            lock (gate)
+            {
+                if (!hasCard || cardX >= 0 || cardY >= 0) return;
+            }
+            Render();
+        });
+    }
 
     internal void ResizeLast(float factor)
     {
@@ -285,13 +309,15 @@ internal sealed class AnnotationBoard : IDisposable
 
             using var measureBitmap = new Bitmap(1, 1);
             using var measure = Graphics.FromImage(measureBitmap);
-            using var format = new StringFormat
+            measure.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            using var format = new StringFormat(StringFormat.GenericTypographic)
             {
                 Trimming = StringTrimming.None,
-                FormatFlags = StringFormatFlags.NoClip
+                FormatFlags = StringFormatFlags.NoClip | StringFormatFlags.MeasureTrailingSpaces
             };
             Font font = null;
             int maxWidth = 0, cardWidth = 0, cardHeight = 0, left = 0, top = 0;
+            const int padX = 28, padY = 20;
             try
             {
                 float s = showScale;
@@ -300,19 +326,31 @@ internal sealed class AnnotationBoard : IDisposable
                 for (int attempt = 0; attempt < 8; attempt++)
                 {
                     font?.Dispose();
-                    font = new Font("Segoe UI", 21 * s, FontStyle.Regular, GraphicsUnit.Pixel);
+                    font = new Font("Segoe UI", 19.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
                     maxWidth = Math.Min((int)Math.Round(760 * s), ScreenRect.Width - 80);
-                    maxWidth = Math.Max(maxWidth, 220);
+                    maxWidth = Math.Max(maxWidth, 240);
                     measured = showText.Length == 0 ? SizeF.Empty
-                        : measure.MeasureString(showText, font, new SizeF(maxWidth - 48, 10000), format);
+                        : measure.MeasureString(showText, font, new SizeF(maxWidth - padX * 2, 10000), format);
                     cardWidth = showText.Length == 0 ? 0
-                        : Math.Min(maxWidth, Math.Max((int)Math.Round(180 * s), (int)Math.Ceiling(measured.Width) + 48));
-                    cardHeight = showText.Length == 0 ? 0 : (int)Math.Ceiling(measured.Height) + 40;
+                        : Math.Min(maxWidth, Math.Max((int)Math.Round(160 * s), (int)Math.Ceiling(measured.Width) + padX * 2 + 12));
+                    cardHeight = showText.Length == 0 ? 0 : (int)Math.Ceiling(measured.Height) + padY * 2 + 6;
                     if (showText.Length == 0 || cardHeight <= ScreenRect.Height - 24 || s <= 0.6f) break;
                     s *= 0.9f;
                 }
-                left = x < 0 ? ScreenRect.Left + (ScreenRect.Width - cardWidth) / 2 : (int)x;
-                top = (int)y;
+                var widget = Overlay.I?.Widget;
+                bool anchoredToWidget = x < 0 && y < 0 && widget != null && widget.Visible && widget.Width > 0 && widget.Height > 0;
+                if (anchoredToWidget)
+                {
+                    left = widget.Left + (widget.Width - cardWidth) / 2;
+                    top = widget.Bottom + 4;
+                    if (top + cardHeight > ScreenRect.Bottom - 8 && widget.Top - cardHeight - 8 >= ScreenRect.Top + 8)
+                        top = widget.Top - cardHeight - 8;
+                }
+                else
+                {
+                    left = x < 0 ? ScreenRect.Left + (ScreenRect.Width - cardWidth) / 2 : (int)x;
+                    top = y < 0 ? ScreenRect.Top + 98 : (int)y;
+                }
                 left = Math.Clamp(left, ScreenRect.Left + 8, Math.Max(ScreenRect.Left + 8, ScreenRect.Right - cardWidth - 8));
                 top = Math.Clamp(top, ScreenRect.Top + 8, Math.Max(ScreenRect.Top + 8, ScreenRect.Bottom - cardHeight - 8));
 
@@ -324,7 +362,8 @@ internal sealed class AnnotationBoard : IDisposable
                 window.Present(bounds, g =>
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
                     foreach (var stroke in showStrokes)
                     {
                         if (stroke.Points == null || stroke.Points.Length < 2) continue;
@@ -337,13 +376,16 @@ internal sealed class AnnotationBoard : IDisposable
                     }
                     if (showText.Length > 0)
                     {
-                        var rect = new Rectangle(left - bounds.Left, top - bounds.Top, cardWidth, cardHeight);
+                        var rect = new Rectangle(left - bounds.Left + 1, top - bounds.Top + 1, Math.Max(1, cardWidth - 2), Math.Max(1, cardHeight - 2));
                         if (bg)
                         {
-                            using var back = new SolidBrush(Color.FromArgb(246, 248, 252));
-                            using var border = new Pen(Color.FromArgb(190, 40, 48, 62), 1.4f);
+                            using var back = new LinearGradientBrush(rect,
+                                Color.FromArgb(236, 17, 20, 27),
+                                Color.FromArgb(238, 10, 12, 17),
+                                LinearGradientMode.Vertical);
+                            using var border = new Pen(Color.FromArgb(62, 255, 255, 255), 1.15f);
                             using var path = new GraphicsPath();
-                            int radius = Math.Min(16, Math.Max(4, cardHeight / 2));
+                            int radius = Math.Min(18, Math.Max(6, rect.Height / 2));
                             path.AddArc(rect.X, rect.Y, radius * 2, radius * 2, 180, 90);
                             path.AddArc(rect.Right - radius * 2, rect.Y, radius * 2, radius * 2, 270, 90);
                             path.AddArc(rect.Right - radius * 2, rect.Bottom - radius * 2, radius * 2, radius * 2, 0, 90);
@@ -352,7 +394,7 @@ internal sealed class AnnotationBoard : IDisposable
                             g.FillPath(back, path);
                             g.DrawPath(border, path);
                         }
-                        var textRect = new RectangleF(rect.X + 24, rect.Y + 20, rect.Width - 48, rect.Height - 40);
+                        var textRect = new RectangleF(rect.X + padX, rect.Y + padY, Math.Max(1, rect.Width - padX * 2), Math.Max(1, rect.Height - padY * 2 + 4));
                         using var brush = new SolidBrush(color);
                         g.DrawString(showText, font, brush, textRect, format);
                     }
@@ -369,6 +411,7 @@ internal sealed class AnnotationBoard : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        try { autoHide.Stop(); autoHide.Dispose(); } catch { }
         try { window?.Dispose(); } catch { }
         try { marshal.Dispose(); } catch { }
         if (ReferenceEquals(I, this)) I = null;

@@ -26,6 +26,10 @@ public static class Actions
     [DllImport("user32.dll")] static extern bool LockWorkStation();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
     const uint INPUT_MOUSE = 0, INPUT_KEYBOARD = 1;
     const uint MOUSEEVENTF_MOVE = 0x0001, MOUSEEVENTF_LEFTDOWN = 0x0002, MOUSEEVENTF_LEFTUP = 0x0004,
@@ -36,18 +40,22 @@ public static class Actions
 
     // Internal deterministic-test seams. They stay null in normal operation.
     internal static Func<string, bool> OpenTargetOverride;
+    internal static Func<string, bool, (int count, string name)> KillAppOverride;
     internal static Func<Bitmap> CaptureScreenOverride;
     internal static Action<int, int, bool, int, CancellationToken> ClickAtOverride;
     internal static Action<string, int, CancellationToken> TypeTextOverride;
     internal static Func<IntPtr> ForegroundWindowOverride;
+    internal static Func<string, bool> PressKeyOverride;
 
     internal static void ResetTestOverrides()
     {
         OpenTargetOverride = null;
+        KillAppOverride = null;
         CaptureScreenOverride = null;
         ClickAtOverride = null;
         TypeTextOverride = null;
         ForegroundWindowOverride = null;
+        PressKeyOverride = null;
     }
 
     static INPUT[] KeyInput(ushort vk, bool up)
@@ -97,6 +105,7 @@ public static class Actions
     {
         var handler = ClickAtOverride;
         if (handler != null) { handler(x, y, right, doubleClick, ct); return; }
+        FeatherCursor.Pulse(null, 900);
         ct.ThrowIfCancellationRequested();
         int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
         if (vw <= 0 || vh <= 0) { vx = 0; vy = 0; vw = GetSystemMetrics(0); vh = GetSystemMetrics(1); }
@@ -132,6 +141,15 @@ public static class Actions
         SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
     }
 
+    internal static void MouseButton(bool right, bool down)
+    {
+        uint flag = right
+            ? (down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP)
+            : (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
+        var arr = new[] { new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = flag } } };
+        SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
+    }
+
     public static void Drag(int fromX, int fromY, int toX, int toY, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -164,6 +182,8 @@ public static class Actions
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
         ct.ThrowIfCancellationRequested();
+        var handler = PressKeyOverride;
+        if (handler != null) return handler(name);
         var parts = name.ToLowerInvariant().Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length == 0) return false;
         var vks = new List<ushort>();
@@ -188,6 +208,8 @@ public static class Actions
             "backspace" => 0x08, "delete" or "del" => 0x2E, "up" => 0x26, "down" => 0x28,
             "left" => 0x25, "right" => 0x27, "home" => 0x24, "end" => 0x23,
             "pageup" or "pgup" => 0x21, "pagedown" or "pgdn" => 0x22,
+            "plus" or "equal" or "equals" or "=" => 0xBB,
+            "minus" or "dash" or "-" => 0xBD,
             _ when key.Length == 1 && key[0] >= 'a' && key[0] <= 'z' => (ushort)('A' + (key[0] - 'a')),
             _ when key.Length == 1 && key[0] >= '0' && key[0] <= '9' => (ushort)('0' + (key[0] - '0')),
             _ when key.StartsWith("f") && int.TryParse(key[1..], out int fn) && fn >= 1 && fn <= 12 => (ushort)(0x70 + fn - 1),
@@ -217,6 +239,40 @@ public static class Actions
     public static void Escape() => Tap(0x1B);
 
     // ---------- apps ----------
+    static string ResolveKnownExePath(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target)) return target;
+        string lower = target.Trim().ToLowerInvariant();
+        string[] candidates = lower switch
+        {
+            "brave.exe" => new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            },
+            "chrome.exe" => new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\Application\chrome.exe"),
+            },
+            "firefox.exe" => new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Mozilla Firefox\firefox.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Mozilla Firefox\firefox.exe"),
+            },
+            "spotify.exe" => new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Spotify\Spotify.exe"),
+            },
+            _ => Array.Empty<string>()
+        };
+        foreach (string path in candidates)
+            if (File.Exists(path)) return path;
+        return target;
+    }
+
     public static bool OpenTarget(string target)
     {
         var handler = OpenTargetOverride;
@@ -230,14 +286,258 @@ public static class Actions
                 Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
                 return true;
             }
-            var psi = new ProcessStartInfo(target) { UseShellExecute = true };
+            string resolved = ResolveKnownExePath(target);
+            var psi = new ProcessStartInfo(resolved) { UseShellExecute = true };
             Process.Start(psi);
             return true;
         }
         catch
         {
-            return OpenFromStartMenu(target);
+            return OpenFromStartMenu(Path.GetFileNameWithoutExtension(target));
         }
+    }
+
+    public static bool FocusWindowByName(string query)
+    {
+        if (ForegroundWindowOverride != null || string.IsNullOrWhiteSpace(query)) return false;
+        string want = query.Trim().ToLowerInvariant();
+        string[] tokens = want.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return false;
+        IntPtr best = IntPtr.Zero;
+        int bestScore = 0;
+        int selfPid = Environment.ProcessId;
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h)) return true;
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == 0 || pid == selfPid) return true;
+            string title = WindowTitle(h).ToLowerInvariant();
+            if (title.Length == 0) return true;
+            string proc = "";
+            try { proc = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { }
+            int score = 0;
+            if (proc == want || title == want) score = 100;
+            else if (title.Contains(want) || (proc.Length >= 3 && want.Contains(proc))) score = 80;
+            else
+            {
+                int hits = 0;
+                foreach (string tok in tokens)
+                {
+                    if (tok.Length < 3 || tok is "app" or "window" or "browser" or "the") continue;
+                    if (title.Contains(tok) || proc.Contains(tok)) hits++;
+                }
+                if (hits > 0) score = 50 + hits * 10;
+            }
+            if (score > bestScore) { bestScore = score; best = h; }
+            return true;
+        }, IntPtr.Zero);
+        if (best == IntPtr.Zero) return false;
+        if (IsIconic(best)) ShowWindow(best, 9); // SW_RESTORE
+        SetForegroundWindow(best);
+        return true;
+    }
+
+    static readonly HashSet<string> ProtectedProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "system", "idle", "registry", "smss", "csrss", "wininit", "services", "lsass", "svchost",
+        "winlogon", "dwm", "explorer", "sihost", "taskhostw", "ctfmon", "audiodg", "fontdrvhost",
+        "feather", "ollama", "ollama app", "runtimebroker", "searchhost", "startmenuexperiencehost"
+    };
+
+    static readonly object AppsCacheGate = new();
+    static List<(string Name, string AppId)> CachedStartApps;
+
+    internal static void PrewarmInstalledApps()
+    {
+        _ = Task.Run(() => EnsureStartAppsLoaded());
+    }
+
+    static List<(string Name, string AppId)> EnsureStartAppsLoaded()
+    {
+        lock (AppsCacheGate)
+        {
+            if (CachedStartApps != null) return CachedStartApps;
+        }
+        var loaded = new List<(string Name, string AppId)>();
+        try
+        {
+            var psi = new ProcessStartInfo("powershell.exe",
+                "-NoProfile -NonInteractive -Command \"Get-StartApps | ForEach-Object { $_.Name + '|' + $_.AppID }\"")
+            {
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var p = Process.Start(psi);
+            if (p != null)
+            {
+                string output = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(4000);
+                foreach (string rawLine in output.Split('\n'))
+                {
+                    string line = rawLine.Trim();
+                    int sep = line.LastIndexOf('|');
+                    if (sep <= 0 || sep >= line.Length - 1) continue;
+                    string name = line[..sep].Trim();
+                    string appId = line[(sep + 1)..].Trim();
+                    if (name.Length > 0 && appId.Length > 0) loaded.Add((name, appId));
+                }
+            }
+        }
+        catch (Exception ex) { Program.Log("StartApps load: " + ex.Message); }
+        lock (AppsCacheGate)
+        {
+            CachedStartApps ??= loaded;
+            return CachedStartApps;
+        }
+    }
+
+    /// <summary>Opens ANY installed Windows app dynamically via StartApps (shell:AppsFolder), App Paths, or Start Menu.</summary>
+    public static bool OpenAppDynamic(string query, out string matchedName)
+    {
+        matchedName = (query ?? "").Trim();
+        if (matchedName.Length == 0) return false;
+        var handler = OpenTargetOverride;
+        if (handler != null) return handler(matchedName);
+
+        string want = CleanName(matchedName);
+        if (want.Length == 0) return false;
+
+        // 1. Dynamic Windows StartApps catalog (covers installed Win32, Electron, Squirrel, and Store apps).
+        var apps = EnsureStartAppsLoaded();
+        (string Name, string AppId)? best = null;
+        int bestScore = 0;
+        foreach (var app in apps)
+        {
+            string norm = CleanName(app.Name);
+            if (norm.Length == 0) continue;
+            int score = 0;
+            if (norm == want) score = 100;
+            else if (norm.StartsWith(want + " ", StringComparison.Ordinal) || norm.EndsWith(" " + want, StringComparison.Ordinal)) score = 88;
+            else if (want.Length >= 4 && norm.Contains(want, StringComparison.Ordinal)) score = 76;
+            else if (norm.Length >= 4 && want.Contains(norm, StringComparison.Ordinal)) score = 70;
+            else if (want.Length >= 4 && Math.Abs(norm.Length - want.Length) <= 2 && FuzzyCommands.Distance(want, norm) <= (want.Length <= 5 ? 1 : 2)) score = 62;
+            if (score > bestScore) { bestScore = score; best = app; }
+        }
+        if (best != null && bestScore >= 62)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{best.Value.AppId}") { UseShellExecute = true });
+                matchedName = best.Value.Name;
+                Program.Log($"OpenAppDynamic StartApp '{best.Value.Name}' -> {best.Value.AppId}");
+                return true;
+            }
+            catch (Exception ex) { Program.Log("OpenAppDynamic StartApp launch failed: " + ex.Message); }
+        }
+
+        // 2. Try direct target / Start Menu .lnk fallback.
+        return OpenTarget(matchedName);
+    }
+
+    /// <summary>Closes or force-kills ANY running app by process name or visible window title (zero hardcoding).</summary>
+    public static (int count, string matchedName) KillApp(string query, bool force)
+    {
+        var handler = KillAppOverride;
+        if (handler != null) return handler(query, force);
+        string want = CleanName(query);
+        if (want.Length < 2) return (0, "");
+
+        var targets = new List<Process>();
+        string matched = "";
+        int selfPid = Environment.ProcessId;
+        foreach (var proc in Process.GetProcesses())
+        {
+            try
+            {
+                if (proc.Id == selfPid) { proc.Dispose(); continue; }
+                string pname = (proc.ProcessName ?? "").ToLowerInvariant();
+                if (ProtectedProcesses.Contains(pname)) { proc.Dispose(); continue; }
+                string cleanProc = CleanName(pname);
+                string title = "";
+                try { title = CleanName(proc.MainWindowTitle ?? ""); } catch { }
+                bool hit = cleanProc == want ||
+                           (want.Length >= 4 && (cleanProc.Contains(want, StringComparison.Ordinal) || title.Contains(want, StringComparison.Ordinal))) ||
+                           (cleanProc.Length >= 4 && want.Contains(cleanProc, StringComparison.Ordinal));
+                if (hit)
+                {
+                    if (matched.Length == 0) matched = proc.ProcessName;
+                    targets.Add(proc);
+                }
+                else proc.Dispose();
+            }
+            catch { try { proc.Dispose(); } catch { } }
+        }
+        if (targets.Count == 0) return (0, "");
+
+        int closed = 0;
+        foreach (var proc in targets)
+        {
+            try
+            {
+                if (force)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    closed++;
+                }
+                else
+                {
+                    if (proc.MainWindowHandle != IntPtr.Zero && proc.CloseMainWindow())
+                    {
+                        if (!proc.WaitForExit(500)) proc.Kill(entireProcessTree: true);
+                        closed++;
+                    }
+                    else
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        closed++;
+                    }
+                }
+            }
+            catch { }
+            finally { try { proc.Dispose(); } catch { } }
+        }
+        Program.Log($"KillApp '{query}' force={force} -> {matched} ({closed} proc)");
+        return (closed, matched);
+    }
+
+    /// <summary>Compact list of currently open visible desktop apps for AgentLoop context.</summary>
+    public static string ListOpenApps()
+    {
+        if (ForegroundWindowOverride != null) return "none";
+        var names = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int selfPid = Environment.ProcessId;
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h)) return true;
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == 0 || pid == selfPid) return true;
+            string title = WindowTitle(h).Trim();
+            if (title.Length == 0) return true;
+            try
+            {
+                string proc = Process.GetProcessById((int)pid).ProcessName;
+                if (ProtectedProcesses.Contains(proc)) return true;
+                if (seen.Add(proc)) names.Add(proc);
+            }
+            catch { }
+            return names.Count < 14;
+        }, IntPtr.Zero);
+        return names.Count == 0 ? "none" : string.Join(", ", names);
+    }
+
+    static string CleanName(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "";
+        var sb = new StringBuilder(s.Length);
+        bool space = false;
+        foreach (char c in s.Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(c)) { sb.Append(c); space = false; }
+            else if (!space && sb.Length > 0) { sb.Append(' '); space = true; }
+        }
+        return sb.ToString().Trim();
     }
 
     public static bool OpenFromStartMenu(string name)
@@ -293,6 +593,7 @@ public static class Actions
     public static void GlideTo(int x, int y, int durationMs, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        FeatherCursor.Pulse(null, 900);
         POINT from = Cursor();
         int dx = x - from.X, dy = y - from.Y;
         if (durationMs <= 0 || Math.Abs(dx) + Math.Abs(dy) < 6) { MouseMove(x, y); return; }

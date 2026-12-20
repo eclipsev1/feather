@@ -33,8 +33,11 @@ public static class Model
             var names = new List<string>();
             foreach (var m in doc.RootElement.GetProperty("models").EnumerateArray())
                 names.Add(m.GetProperty("name").GetString() ?? "");
-            string[] pref = { "qwen3-vl:2b", "qwen3-vl:4b", "qwen3-vl", "qwen2.5vl:3b", "qwen2.5vl:7b", "qwen2.5vl", "llava" };
-            VisionModel = "";
+            string envVision = (Environment.GetEnvironmentVariable("FEATHER_VISION_MODEL") ?? "").Trim();
+            string envPlanner = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_MODEL") ?? "").Trim();
+            string[] pref = { "huihui_ai/qwen3-vl-abliterated:4b-instruct", "qwen3-vl:4b-instruct", "huihui_ai/qwen3-vl-abliterated:2b-instruct", "huihui_ai/qwen2.5-vl-abliterated:3b", "qwen3-vl:2b-instruct", "qwen2.5vl:3b", "qwen3-vl:2b", "qwen3-vl:4b", "qwen3-vl", "qwen2.5vl:7b", "qwen2.5vl", "llava" };
+            VisionModel = envVision.Length > 0 && names.Any(n => n.Equals(envVision, StringComparison.OrdinalIgnoreCase)) ? envVision : "";
+            if (VisionModel.Length == 0)
             foreach (var p in pref)
             {
                 var hit = names.FirstOrDefault(n => n.Equals(p, StringComparison.OrdinalIgnoreCase)) ??
@@ -49,10 +52,10 @@ public static class Model
                           names.FirstOrDefault(n => n.StartsWith(p, StringComparison.OrdinalIgnoreCase));
                 if (hit != null) { TextModel = hit; break; }
             }
-            // Planning needs a non-thinking vision model; Qwen3-VL spends the whole token
-            // budget on hidden reasoning and returns empty content for action prompts.
-            string[] ppref = { "qwen2.5vl:3b", "qwen2.5vl:7b", "qwen2.5vl", "llava" };
-            PlannerModel = "";
+            // Use the same 4B non-thinking grounding VLM for planning so one 3.3 GB model stays hot on GPU with zero VRAM thrash.
+            string[] ppref = { "huihui_ai/qwen3-vl-abliterated:4b-instruct", "qwen3-vl:4b-instruct", "qwen2.5vl:3b", "huihui_ai/qwen3-vl-abliterated:2b-instruct", "qwen2.5vl:7b", "qwen2.5vl", "llava" };
+            PlannerModel = envPlanner.Length > 0 && names.Any(n => n.Equals(envPlanner, StringComparison.OrdinalIgnoreCase)) ? envPlanner : "";
+            if (PlannerModel.Length == 0)
             foreach (var p in ppref)
             {
                 var hit = names.FirstOrDefault(n => n.Equals(p, StringComparison.OrdinalIgnoreCase)) ??
@@ -96,7 +99,7 @@ public static class Model
         return Convert.ToBase64String(ms.ToArray());
     }
 
-    /// <summary>Ask the VLM where an element is. Returns absolute virtual-screen coordinates, or null.</summary>
+    /// <summary>Ask the VLM where an element is using 0-1000 normalized screen coordinates. Returns absolute virtual-screen pixels, or null.</summary>
     public static async Task<(int x, int y)?> GroundAsync(string target, Bitmap screen, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -108,22 +111,24 @@ public static class Model
         ct.ThrowIfCancellationRequested();
         if (!Online || string.IsNullOrEmpty(VisionModel)) return null;
         var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
-        int W = screen.Width, H = screen.Height;
+        int W = Math.Max(1, vs.Width), H = Math.Max(1, vs.Height);
         string prompt =
-            $"You are a GUI grounding model. Look at the screenshot ({W}x{H} pixels). " +
-            $"Find the element described as: \"{target}\". Reply with ONLY the pixel coordinates of its center in the form x,y (numbers in 0..{W} and 0..{H}). Nothing else.";
+            $"Locate the center of \"{target}\" on this screen. Return JSON: {{\"point\": [x, y]}} using 0-1000 normalized coordinates.";
         ct.ThrowIfCancellationRequested();
-        string png = PngBase64(screen);
+        byte[] jpeg = LiveContext.EncodeJpeg(screen, 896, 76);
+        string b64 = Convert.ToBase64String(jpeg);
         ct.ThrowIfCancellationRequested();
         var body = new
         {
             model = VisionModel,
             stream = false,
+            format = "json",
+            keep_alive = "30m",
             messages = new object[]
             {
-                new { role = "user", content = prompt, images = new[] { png } }
+                new { role = "user", content = prompt, images = new[] { b64 } }
             },
-            options = new { temperature = 0, num_predict = 12 },
+            options = new { temperature = 0, num_predict = 32, num_ctx = 4096 },
         };
         try
         {
@@ -135,11 +140,14 @@ public static class Model
             ct.ThrowIfCancellationRequested();
             using var doc = JsonDocument.Parse(txt);
             string ans = doc.RootElement.GetProperty("message").GetProperty("content").GetString() ?? "";
-            var m = Regex.Match(ans, @"(-?\d+)\s*[, ]\s*(-?\d+)");
-            if (!m.Success) return null;
-            int x = int.Parse(m.Groups[1].Value), y = int.Parse(m.Groups[2].Value);
-            if (x < 0 || y < 0 || x > W || y > H) return null;
-            return (vs.Left + x, vs.Top + y);
+            var m = Regex.Match(ans, @"\[?\s*(\d{1,4})\s*[, ]\s*(\d{1,4})\s*\]?");
+            if (!m.Success) { Program.Log($"Model.GroundAsync '{target}' unparsed raw={ans}"); return null; }
+            int nx = int.Parse(m.Groups[1].Value), ny = int.Parse(m.Groups[2].Value);
+            if (nx < 0 || ny < 0 || nx > 1000 || ny > 1000) return null;
+            int px = vs.Left + (int)Math.Round(nx * W / 1000.0);
+            int py = vs.Top + (int)Math.Round(ny * H / 1000.0);
+            Program.Log($"Model.GroundAsync '{target}' raw={ans.ReplaceLineEndings(" ")} -> norm=({nx},{ny}) px=({px},{py}) vs={W}x{H}");
+            return (px, py);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -155,7 +163,8 @@ public static class Model
         {
             if (!Online) await ProbeAsync(ct).ConfigureAwait(false);
             if (!Online || string.IsNullOrEmpty(VisionModel)) return;
-            foreach (string modelName in new[] { VisionModel, PlannerModel }.Where(m => m.Length > 0).Distinct())
+            // Prewarm ONLY the primary VisionModel so we don't pin 4.5+ GB of multiple VLMs on an 8 GB GPU.
+            foreach (string modelName in new[] { VisionModel }.Where(m => m.Length > 0))
             {
                 var body = new
                 {
@@ -163,7 +172,7 @@ public static class Model
                     stream = false,
                     keep_alive = "30m",
                     messages = new object[] { new { role = "user", content = "Reply OK." } },
-                    options = new { num_predict = 1, num_ctx = 2048 },
+                    options = new { num_predict = 1, num_ctx = 4096 },
                 };
                 using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
                 using var resp = await Http.PostAsync(Base + "/api/chat", content, ct).ConfigureAwait(false);
@@ -175,7 +184,7 @@ public static class Model
     }
 
     internal static async Task<(string text, long prefill, long decode, double ms)> StreamChatAsync(
-        string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct, string modelOverride = null)
+        string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct, string modelOverride = null, bool jsonFormat = false)
     {
         ct.ThrowIfCancellationRequested();
         if (!Online) await ProbeAsync(ct).ConfigureAwait(false);
@@ -192,16 +201,27 @@ public static class Model
             ct.ThrowIfCancellationRequested();
             // Ollama's native /api/chat expects a string plus a sibling images array.
             var images = jpeg == null ? Array.Empty<string>() : new[] { Convert.ToBase64String(jpeg) };
-            var body = new
-            {
-                model, stream = true, keep_alive = "30m",
-                messages = new object[]
+            object body = jsonFormat
+                ? new
                 {
-                    new { role = "system", content = system },
-                    new { role = "user", content = user, images },
-                },
-                options = new { temperature = 0, num_predict = 96, num_ctx = 2048 },
-            };
+                    model, stream = true, keep_alive = "30m", format = "json",
+                    messages = new object[]
+                    {
+                        new { role = "system", content = system },
+                        new { role = "user", content = user, images },
+                    },
+                    options = new { temperature = 0, num_predict = 180, num_ctx = 4096 },
+                }
+                : new
+                {
+                    model, stream = true, keep_alive = "30m",
+                    messages = new object[]
+                    {
+                        new { role = "system", content = system },
+                        new { role = "user", content = user, images },
+                    },
+                    options = new { temperature = 0, num_predict = 220, num_ctx = 4096 },
+                };
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Post, Base + "/api/chat")
