@@ -250,14 +250,14 @@ internal static class AgentLoop
 
                 IntPtr foreground = Actions.ForegroundWindow();
                 var titleTask = UiaBridge.TitleAsync(foreground, ct);
-                bool skipUia = fast && mode == RunMode.Continuous && lastBatchWasArrows;
+                bool skipUia = mode == RunMode.Continuous && lastBatchWasArrows;
                 var elementsTask = Actions.ForegroundWindowOverride == null && !skipUia
                     ? UiaBridge.ListAsync(foreground, 32, ct)
                     : Task.FromResult(new List<UiaBridge.ElementInfo>());
                 using Bitmap shot = Actions.CaptureScreen();
                 byte[] beforeThumb = DownsampleGray(shot);
-                int imgWidth = fast && mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 896;
-                byte[] jpeg = LiveContext.EncodeJpeg(shot, imgWidth, fast && lastBatchWasArrows ? 68 : 76);
+                int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 896;
+                byte[] jpeg = LiveContext.EncodeJpeg(shot, imgWidth, lastBatchWasArrows ? 66 : 76);
                 string title = SanitizeLine(await titleTask.ConfigureAwait(false), 90);
                 List<UiaBridge.ElementInfo> uiElements = await elementsTask.ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
@@ -634,7 +634,7 @@ internal static class AgentLoop
                                 }
                                 else
                                 {
-                                    await Task.Delay(isArrow && fast ? 18 : (fast ? 45 : 85), sct).ConfigureAwait(false);
+                                    await Task.Delay(isArrow ? (fast ? 12 : 22) : (fast ? 45 : 85), sct).ConfigureAwait(false);
                                 }
                                 break;
                             }
@@ -744,7 +744,7 @@ internal static class AgentLoop
                 if (batchMutated && Actions.CaptureScreenOverride == null)
                 {
                     double delta = 0;
-                    int[] waits = lastBatchWasArrows && fast ? [35, 80] : (fast ? [55, 130, 180] : [95, 160, 200]);
+                    int[] waits = lastBatchWasArrows ? [35, 80] : (fast ? [55, 130, 180] : [95, 160, 200]);
                     foreach (int waitMs in waits)
                     {
                         await Task.Delay(waitMs, ct).ConfigureAwait(false);

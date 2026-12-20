@@ -84,6 +84,7 @@ public sealed class SherpaAsr : IDisposable
     readonly List<float> activeSpeech = new(SampleRate * 4);
     int sileroSamplesSincePartial;
     bool partialEmittedForUtterance;
+    bool lastParakeetCorroborated;
 
     // Energy-VAD fallback state (used only if silero_vad.onnx is missing)
     readonly float[] preRoll = new float[PreRollCapacity];
@@ -799,9 +800,10 @@ public sealed class SherpaAsr : IDisposable
                 bool cliche = IsShortCliche(localWhisper);
                 bool nonAscii = HasNonAsciiLetter(localWhisper);
                 float rawAvg = Rms(rawSamples);
-                bool ultraQuiet = rawAvg < 0.0025F;
+                bool ultraQuiet = rawAvg < 0.0030F;
                 if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii || ultraQuiet) && offlineRecognizer != null)
                     pText = DecodeOfflineParakeet(prepared);
+                lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText);
                 // Any ultra-quiet room noise where Parakeet hears nothing is a Whisper hallucination.
                 string fused = ultraQuiet && string.IsNullOrWhiteSpace(pText) ? "" : FuseTranscripts(localWhisper, pText);
                 Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' rms={rawAvg:0.0000} -> '{fused}'");
@@ -1124,8 +1126,9 @@ public sealed class SherpaAsr : IDisposable
         int len = Math.Max(0, utterance.Count - trim);
         var slice = new float[len];
         if (len > 0) utterance.CopyTo(0, slice, 0, len);
+        lastParakeetCorroborated = false;
         string finalText = voicedSamples >= MinSpeechSamples ? DecodeFinalOrPartial(slice, allowCloud: true, lastParakeet: partial) : "";
-        bool parakeetCorroborated = !string.IsNullOrWhiteSpace(partial) && uttMaxRms >= 0.010F;
+        bool parakeetCorroborated = (lastParakeetCorroborated || !string.IsNullOrWhiteSpace(partial)) && uttMaxRms >= 0.010F;
         if (finalText.Length > 0 && !parakeetCorroborated && IsLikelyHallucination(finalText, uttAvgRms, uttMaxRms, noiseFloorRms))
         {
             Program.Log($"asr dropped hallucination rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
