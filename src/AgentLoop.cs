@@ -596,6 +596,14 @@ internal static class AgentLoop
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
+                                // Never press ctrl+l + type + enter inside non-browser apps (prevents hijacking chat/IDE windows).
+                                if (k == "ctrl+l" && Actions.ForegroundWindowOverride == null && !Actions.IsBrowserWindow(fg))
+                                {
+                                    Program.Log($"agent blocked ctrl+l in non-browser window fg={fg}");
+                                    AddHistory(recentHistory, $"{executedCount}) blocked ctrl+l — not a browser, use open/focus_app first");
+                                    stopBatchForFreshFrame = true;
+                                    break;
+                                }
                                 // Rotate away from arrow keys that just produced zero screen change (prevents stalling on blocked edge).
                                 bool isArrow = k is "left" or "right" or "up" or "down";
                                 if (isArrow && mode == RunMode.Continuous && deadArrowKeys.Contains(k))

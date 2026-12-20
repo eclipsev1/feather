@@ -607,6 +607,19 @@ public static class Actions
 
     public static bool WindowRect(IntPtr hWnd, out RECT rect) => GetWindowRect(hWnd, out rect);
 
+    public static bool IsBrowserWindow(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            GetWindowThreadProcessId(h, out uint pid);
+            if (pid == 0) return false;
+            string proc = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant();
+            return proc is "chrome" or "msedge" or "brave" or "firefox" or "helium" or "opera" or "vivaldi" or "arc" or "chromium" or "waterfox" or "librewolf";
+        }
+        catch { return false; }
+    }
+
     public static void GlideTo(int x, int y, int durationMs, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
