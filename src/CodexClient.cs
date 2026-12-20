@@ -70,6 +70,21 @@ internal static class CodexClient
         if (explicitBin.Length > 0)
             return Path.IsPathRooted(explicitBin) && File.Exists(explicitBin) ? explicitBin : null;
 
+        // Prefer explicit FEATHER_CODEX_BIN, then the newest Codex Desktop bundled CLI (newer catalog than older standalone CLI).
+        try
+        {
+            string winApps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+            if (Directory.Exists(winApps))
+            {
+                string desktopCodex = Directory.EnumerateDirectories(winApps, "OpenAI.Codex_*")
+                    .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
+                    .Select(d => Path.Combine(d, "app", "resources", "codex.exe"))
+                    .FirstOrDefault(File.Exists);
+                if (desktopCodex != null) return desktopCodex;
+            }
+        }
+        catch { }
+
         string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string[] candidates =
         [
