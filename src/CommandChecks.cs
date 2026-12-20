@@ -326,6 +326,8 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Oh, yeah.") == "", test, "cliche+backchannel leak (09:58:06)");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Yeah.") == "", test, "cliche+yeah leak (09:58:10)");
         Check(SherpaAsr.FuseTranscripts("I'll see you next time.", "") == "", test, "outro ghost leak");
+        Check(SherpaAsr.FuseTranscripts("you", "Funny") == "", test, "bare 'you' whisper leak (09:55:16)");
+        Check(SherpaAsr.IsLikelyHallucination("I don't know.", 0.0035f, 0.015f, 0.0016f), test, "quiet 'I don't know.' leak (10:04:47)");
         Check(!Brain.ShouldSteerActiveAgent("Thank you.", false, false), test, "Thank you should never steer");
         Check(!Brain.ShouldSteerActiveAgent("you", false, false), test, "'you' should never steer");
         Check(!Brain.ShouldSteerActiveAgent("Wow.", false, false), test, "'Wow.' should never steer");
@@ -573,6 +575,20 @@ static class CommandChecks
         Check(darkRead != null, test, "Dark-mode VisualTileReader failed: " + VisualTileReader.LastFailure);
         for (int i = 0; i < 16; i++)
             Check(darkRead.Value.Board[i] == darkExpected[i], test, $"Dark-mode cell {i}: expected {darkExpected[i]}, got {darkRead.Value.Board[i]}");
+        var layout = darkRead.Value.Layout;
+        var roiRect = Rectangle.Intersect(new Rectangle(layout.FrameX, layout.FrameY, layout.FrameW, layout.FrameH), new Rectangle(0, 0, darkBmp.Width, darkBmp.Height));
+        using (var roiBmp = darkBmp.Clone(roiRect, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+        {
+            var rSw = System.Diagnostics.Stopwatch.StartNew();
+            int[] roiBoard = null;
+            for (int k = 0; k < 20; k++)
+                roiBoard = VisualTileReader.TryReadBoardInRegionAsync(roiBmp, layout, CancellationToken.None).GetAwaiter().GetResult();
+            rSw.Stop();
+            Check(roiBoard != null, test, "ROI TryReadBoardInRegionAsync failed: " + VisualTileReader.LastFailure);
+            for (int i = 0; i < 16; i++)
+                Check(roiBoard[i] == darkExpected[i], test, $"ROI cell {i}: expected {darkExpected[i]}, got {roiBoard[i]}");
+            Program.Log($"VisualTileReader ROI bench: {rSw.Elapsed.TotalMilliseconds / 20.0:0.00} ms/read ({roiBmp.Width}x{roiBmp.Height})");
+        }
         VisualTileReader.ResetCache();
     }
 

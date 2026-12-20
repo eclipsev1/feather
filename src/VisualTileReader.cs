@@ -315,6 +315,26 @@ internal static class VisualTileReader
         catch { return false; }
     }
 
+    internal static async Task<int[]> TryReadBoardInRegionAsync(Bitmap roiShot, GridLayout layout, CancellationToken ct)
+    {
+        if (roiShot == null || layout == null || roiShot.Width < 40 || roiShot.Height < 40) return null;
+        var shiftedCells = new Rectangle[16];
+        for (int i = 0; i < 16; i++)
+        {
+            var c = layout.Cells[i];
+            shiftedCells[i] = new Rectangle(c.X - layout.FrameX, c.Y - layout.FrameY, c.Width, c.Height);
+        }
+        var shifted = new GridLayout(shiftedCells, 0, 0, layout.FrameW, layout.FrameH, layout.BgR, layout.BgG, layout.BgB);
+        if (!VerifyLayoutStillPresent(roiShot, shifted)) { LastFailure = "roi-moved"; return null; }
+        var board = await ReadCellsAsync(roiShot, shifted, ct).ConfigureAwait(false);
+        if (board == null) return null;
+        int nonZero = 0;
+        for (int i = 0; i < 16; i++) if (board[i] != 0) nonZero++;
+        if (nonZero < 2) { LastFailure = $"few-tiles({nonZero})"; return null; }
+        LastFailure = "";
+        return board;
+    }
+
     static async Task<int[]> ReadCellsAsync(Bitmap shot, GridLayout layout, CancellationToken ct)
     {
         var board = new int[16];
@@ -322,25 +342,30 @@ internal static class VisualTileReader
 
         try
         {
-            var rect = new Rectangle(0, 0, shot.Width, shot.Height);
-            var bd = shot.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            // Lock and copy ONLY the grid ROI (~1 MB) instead of the entire 1920x1080 desktop (~8.3 MB).
+            var roi = Rectangle.Intersect(
+                new Rectangle(layout.FrameX, layout.FrameY, layout.FrameW, layout.FrameH),
+                new Rectangle(0, 0, shot.Width, shot.Height));
+            if (roi.Width < 32 || roi.Height < 32) { LastFailure = "bad-roi"; return null; }
+            var bd = shot.LockBits(roi, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try
             {
                 int stride = bd.Stride;
-                int bytes = stride * shot.Height;
+                int bytes = stride * roi.Height;
                 byte[] pixels = new byte[bytes];
                 System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, pixels, 0, bytes);
 
                 for (int i = 0; i < 16; i++)
                 {
-                    var cell = layout.Cells[i];
-                    var (mr, mg, mb) = SampleRingMedian(pixels, stride, shot.Width, shot.Height, cell);
+                    var rawCell = layout.Cells[i];
+                    var cell = new Rectangle(rawCell.X - roi.X, rawCell.Y - roi.Y, rawCell.Width, rawCell.Height);
+                    var (mr, mg, mb) = SampleRingMedian(pixels, stride, roi.Width, roi.Height, cell);
 
                     // Compute tight bounding box of interior glyph pixels differing from the tile background color.
-                    int x0 = cell.Left + Math.Max(2, (int)(cell.Width * 0.08f));
-                    int x1 = cell.Right - Math.Max(2, (int)(cell.Width * 0.08f));
-                    int y0 = cell.Top + Math.Max(2, (int)(cell.Height * 0.14f));
-                    int y1 = cell.Bottom - Math.Max(2, (int)(cell.Height * 0.14f));
+                    int x0 = Math.Clamp(cell.Left + Math.Max(2, (int)(cell.Width * 0.08f)), 0, roi.Width - 1);
+                    int x1 = Math.Clamp(cell.Right - Math.Max(2, (int)(cell.Width * 0.08f)), x0, roi.Width);
+                    int y0 = Math.Clamp(cell.Top + Math.Max(2, (int)(cell.Height * 0.14f)), 0, roi.Height - 1);
+                    int y1 = Math.Clamp(cell.Bottom - Math.Max(2, (int)(cell.Height * 0.14f)), y0, roi.Height);
                     int total = 0, fg = 0;
                     int gx0 = x1, gy0 = y1, gx1 = x0, gy1 = y0;
                     for (int y = y0; y < y1; y++)

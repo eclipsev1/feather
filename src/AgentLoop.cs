@@ -1466,9 +1466,12 @@ internal static class AgentLoop
         // When a conditional goal (e.g. "stop at 1000") is active, yield every ~2.2 s so the planner checks the visible indicator.
         int maxMoves = hasStopCondition ? 8 : (fastRun ? 60 : 25);
         int maxMs = hasStopCondition ? 2200 : (fastRun ? 15_000 : 8_000);
-        int[] waits = fastRun ? [40, 55, 70] : [65, 85, 100];
+        int[] waits = fastRun ? [28, 42, 60] : [55, 75, 95];
         var sw = Stopwatch.StartNew();
         int moves = 0, maxTile = 0, failedReads = 0;
+        VisualTileReader.GridLayout activeLayout = null;
+        Rectangle boardScreenRect = Rectangle.Empty;
+        var vs = Actions.VirtualScreen;
 
         while (moves < maxMoves && sw.ElapsedMilliseconds < maxMs && PendingHints.IsEmpty && !ct.IsCancellationRequested)
         {
@@ -1478,14 +1481,36 @@ internal static class AgentLoop
                 if (fg != expectedFg || Actions.WindowMatches(fg, "feather", "feather")) break;
             }
 
-            (int[] Board, VisualTileReader.GridLayout Layout)? read;
-            byte[] before;
-            using (Bitmap shot = Actions.CaptureScreen())
+            int[] board = null;
+            byte[] before = null;
+            if (activeLayout != null && boardScreenRect.Width >= 40)
             {
-                read = await VisualTileReader.TryReadBoardAsync(shot, ct).ConfigureAwait(false);
-                before = read != null ? DownsampleGray(shot) : null;
+                using Bitmap roiShot = Actions.CaptureRegion(boardScreenRect);
+                board = await VisualTileReader.TryReadBoardInRegionAsync(roiShot, activeLayout, ct).ConfigureAwait(false);
+                if (board != null) before = DownsampleGray(roiShot);
+                else activeLayout = null;
             }
-            if (read == null)
+            if (board == null)
+            {
+                using Bitmap shot = Actions.CaptureScreen();
+                var fullRead = await VisualTileReader.TryReadBoardAsync(shot, ct).ConfigureAwait(false);
+                if (fullRead != null)
+                {
+                    board = fullRead.Value.Board;
+                    activeLayout = fullRead.Value.Layout;
+                    boardScreenRect = new Rectangle(vs.Left + activeLayout.FrameX, vs.Top + activeLayout.FrameY, activeLayout.FrameW, activeLayout.FrameH);
+                    var rel = Rectangle.Intersect(
+                        new Rectangle(activeLayout.FrameX, activeLayout.FrameY, activeLayout.FrameW, activeLayout.FrameH),
+                        new Rectangle(0, 0, shot.Width, shot.Height));
+                    if (rel.Width >= 40 && rel.Height >= 40)
+                    {
+                        using var crop = shot.Clone(rel, shot.PixelFormat);
+                        before = DownsampleGray(crop);
+                    }
+                    else before = DownsampleGray(shot);
+                }
+            }
+            if (board == null)
             {
                 failedReads++;
                 if (failedReads >= 2) break;
@@ -1494,7 +1519,6 @@ internal static class AgentLoop
                 continue;
             }
             failedReads = 0;
-            int[] board = read.Value.Board;
             maxTile = Math.Max(maxTile, TilePlayer.MaxTile(board));
             int empty = 0;
             foreach (int v in board) if (v == 0) empty++;
@@ -1515,8 +1539,8 @@ internal static class AgentLoop
             foreach (int w in waits)
             {
                 await Task.Delay(w, ct).ConfigureAwait(false);
-                using Bitmap aShot = Actions.CaptureScreen();
-                if (FrameDelta(before, DownsampleGray(aShot)) >= 0.002) { moved = true; break; }
+                using Bitmap aShot = boardScreenRect.Width >= 40 ? Actions.CaptureRegion(boardScreenRect) : Actions.CaptureScreen();
+                if (FrameDelta(before, DownsampleGray(aShot)) >= 0.004) { moved = true; break; }
             }
             if (!moved)
             {
@@ -1527,13 +1551,16 @@ internal static class AgentLoop
                 {
                     if (alt == dir || (legal & (1 << alt)) == 0) continue;
                     string altKey = alt switch { TilePlayer.Up => "up", TilePlayer.Right => "right", TilePlayer.Down => "down", _ => "left" };
-                    if (Actions.PressKey(altKey, ct)) { await Task.Delay(55, ct).ConfigureAwait(false); retried = true; break; }
+                    if (Actions.PressKey(altKey, ct)) { await Task.Delay(45, ct).ConfigureAwait(false); retried = true; break; }
                 }
                 if (!retried) break;
             }
         }
         if (moves > 0)
-            Program.Log($"agent smart-grid burst moves={moves} maxTile={maxTile} ms={sw.ElapsedMilliseconds}");
+        {
+            double mps = moves / Math.Max(0.05, sw.Elapsed.TotalSeconds);
+            Program.Log($"agent smart-grid burst moves={moves} maxTile={maxTile} ms={sw.ElapsedMilliseconds} ({mps:0.0} moves/s)");
+        }
         else if (VisualTileReader.LastFailure.Length > 0)
             Program.Log($"agent smart-grid miss reason={VisualTileReader.LastFailure}");
         return moves;

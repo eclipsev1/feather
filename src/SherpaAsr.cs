@@ -1225,6 +1225,7 @@ public sealed class SherpaAsr : IDisposable
         if (outro && (p.Length == 0 || !System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:see you|subscribe|watching|next time)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
             return "";
         if ((cliche || nonAscii) && (p.Length == 0 || (cliche && IsBackchannelOrFiller(p)))) return "";
+        if (StripPunctLower(w) == "you" && StripPunctLower(p) != "you") return "";
         if (p.Length == 0) return w;
 
         // If Parakeet clearly heard an app name installed/open on this PC while Whisper misheard a command verb/object
@@ -1328,7 +1329,7 @@ public sealed class SherpaAsr : IDisposable
             "subscribe" or "okay" or "ok" or "yeah" or "yes" or "no" or "huh" or "oh" or "ah" or "uh" or "um" or
             "hmm" or "wow" or "whoa" or "hello" or "hey" or "hi" or "music" or "silence" or "applause" or
             "ill see you next time" or "see you next time" or "see you in the next video" or "see you soon" or
-            "take care" or "have a good one";
+            "take care" or "have a good one" or "i dont know" or "im not sure";
     }
 
     internal static bool IsLikelyHallucination(string text, float avgRms, float maxRms, float floorRms)

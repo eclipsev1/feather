@@ -592,9 +592,15 @@ public static class Actions
     }
 
     /// <summary>Compact list of currently open visible desktop apps for AgentLoop context.</summary>
+    static string cachedOpenApps = "none";
+    static long cachedOpenAppsAt;
+
     public static string ListOpenApps()
     {
         if (ForegroundWindowOverride != null) return "none";
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref cachedOpenAppsAt) < 1000 && cachedOpenApps.Length > 0)
+            return cachedOpenApps;
         var names = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int selfPid = Environment.ProcessId;
@@ -607,14 +613,18 @@ public static class Actions
             if (title.Length == 0) return true;
             try
             {
-                string proc = Process.GetProcessById((int)pid).ProcessName;
+                using var p = Process.GetProcessById((int)pid);
+                string proc = p.ProcessName;
                 if (ProtectedProcesses.Contains(proc)) return true;
                 if (seen.Add(proc)) names.Add(proc);
             }
             catch { }
             return names.Count < 14;
         }, IntPtr.Zero);
-        return names.Count == 0 ? "none" : string.Join(", ", names);
+        string res = names.Count == 0 ? "none" : string.Join(", ", names);
+        cachedOpenApps = res;
+        Interlocked.Exchange(ref cachedOpenAppsAt, now);
+        return res;
     }
 
     static string CleanName(string s)
@@ -669,6 +679,27 @@ public static class Actions
         var bmp = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
             g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
+        return bmp;
+    }
+
+    public static Bitmap CaptureRegion(Rectangle screenRect)
+    {
+        var vs = VirtualScreen;
+        var clamped = Rectangle.Intersect(screenRect, vs);
+        if (clamped.Width < 16 || clamped.Height < 16) return CaptureScreen();
+        var handler = CaptureScreenOverride;
+        if (handler != null)
+        {
+            using var full = handler();
+            var rel = Rectangle.Intersect(
+                new Rectangle(clamped.X - vs.Left, clamped.Y - vs.Top, clamped.Width, clamped.Height),
+                new Rectangle(0, 0, full.Width, full.Height));
+            if (rel.Width < 16 || rel.Height < 16) return full.Clone(new Rectangle(0, 0, full.Width, full.Height), full.PixelFormat);
+            return full.Clone(rel, PixelFormat.Format32bppArgb);
+        }
+        var bmp = new Bitmap(clamped.Width, clamped.Height, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+            g.CopyFromScreen(clamped.Left, clamped.Top, 0, 0, clamped.Size, CopyPixelOperation.SourceCopy);
         return bmp;
     }
 
