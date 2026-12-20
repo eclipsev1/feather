@@ -125,6 +125,7 @@ internal static class AgentLoop
             !Regex.IsMatch(s, @"\b(?:and\s+then|then|and)\b"))
             return RunMode.Command;
         if (Regex.IsMatch(s, @"\b(?:write|draft|compose|email|reply|fill|sign\s*up|set\s*up|book|order|research|find|compare|build|create|fix|install|upload|post|message|send|video|launch|latest|stream|channel|youtube|tutorial)\b") ||
+            Regex.IsMatch(s, @"\bplay\s+(?!button\b|icon\b|pause\b)\S+") ||
             Regex.IsMatch(s, @"\b(?:and\s+then|then|and)\b"))
             return RunMode.Goal;
         return RunMode.Command;
@@ -389,7 +390,10 @@ internal static class AgentLoop
                                 if (act.Action == "drag" && Regex.IsMatch(target, @"^\[\d+\]\s"))
                                     target = effectiveGoal;
                                 else
+                                {
                                     target = Regex.Replace(target, @"^\[\d+\]\s*", "").Trim();
+                                    target = Regex.Replace(target, @"^(?:Button|Edit|ComboBox|Link|TabItem|MenuItem|ListItem|TreeItem|CheckBox|RadioButton|Text|Document|Image)\s+", "", RegexOptions.IgnoreCase).Trim().Trim('"', '\'');
+                                }
                                 bool pointOnly = act.Action == "point" ||
                                     Regex.IsMatch(effectiveGoal, @"^(?:please\s+|can you\s+)?(?:point(?:\s+to|\s+at)?|show me where)\b", RegexOptions.IgnoreCase);
                                 bool userAskedClose = Regex.IsMatch(effectiveGoal, @"\b(?:close|exit|quit|shut\s*down|dismiss|cancel|abort|never\s*mind|back)\b", RegexOptions.IgnoreCase);
@@ -683,6 +687,12 @@ internal static class AgentLoop
             AnnotationBoard.I?.ShowResponse(doneText);
             return doneText;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            if (Actions.ForegroundWindowOverride == null)
+                AnnotationBoard.I?.ShowResponse("Stopped.");
+            throw;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Program.Log("agent error: " + ex);
@@ -916,15 +926,26 @@ internal static class AgentLoop
         if (el.ValueKind != JsonValueKind.Object) return null;
         string action = ReadStr(el, "action").ToLowerInvariant();
         if (action.Length == 0) return null;
+        string target = ReadStr(el, "target");
+        int id = ReadInt(el, "id");
+        if (action == "click" && id == 0 && target.Length > 0)
+        {
+            var mId = Regex.Match(target, @"^\[\s*(\d+)\s*\]");
+            if (mId.Success && int.TryParse(mId.Groups[1].Value, out int parsedId) && parsedId > 0)
+            {
+                action = "click_id";
+                id = parsedId;
+            }
+        }
         string key = ReadStr(el, "key");
         if (action is "ctrl" or "alt" or "shift" or "win" && key.Length > 0)
         {
             key = action + "+" + key;
             action = "press";
         }
-        return new StepAction(action, ReadStr(el, "target"), ReadStr(el, "text"),
+        return new StepAction(action, target, ReadStr(el, "text"),
             key, ReadStr(el, "direction"), ReadStr(el, "summary"), ReadStr(el, "query"),
-            ReadInt(el, "ms"), ReadInt(el, "id"), ReadBool(el, "verified"));
+            ReadInt(el, "ms"), id, ReadBool(el, "verified"));
     }
 
     internal static bool AllowsTyping(string goal) =>

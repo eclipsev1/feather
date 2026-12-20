@@ -1406,6 +1406,8 @@ public sealed class Brain
             SpeedMode = false;
             Overlay.I?.SetSpeed(false);
         }
+        if (hadWork && Actions.ForegroundWindowOverride == null)
+            AnnotationBoard.I?.ShowResponse("Stopped.");
         Overlay.I?.Log("stopped", 0, true);
     }
 
@@ -1420,6 +1422,8 @@ public sealed class Brain
             SpeedMode = false;
             Overlay.I?.SetSpeed(false);
         }
+        if (Actions.ForegroundWindowOverride == null)
+            AnnotationBoard.I?.ShowResponse("Stopped.");
         Overlay.I?.Log("stopped", 0, true);
         StopSpeaking();
         Stopped?.Invoke();

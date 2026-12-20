@@ -796,13 +796,20 @@ public sealed class SherpaAsr : IDisposable
                     if (ms > maxDecodeMs) maxDecodeMs = ms;
                 }
                 Program.Log($"Whisper Local ({ms:0} ms): {localWhisper}");
-                // Cross-check short Whisper silence-clichés against local Parakeet so ghost words never wake Feather.
-                if (IsShortCliche(localWhisper) && offlineRecognizer != null)
+                // Cross-check Whisper silence-clichés and non-English letter drift against local Parakeet.
+                bool cliche = IsShortCliche(localWhisper);
+                bool nonAscii = HasNonAsciiLetter(localWhisper);
+                if ((cliche || nonAscii) && offlineRecognizer != null)
                 {
                     string check = DecodeOfflineParakeet(prepared);
+                    if (nonAscii && !string.IsNullOrWhiteSpace(check) && !HasNonAsciiLetter(check))
+                    {
+                        Program.Log($"asr replaced non-ascii whisper='{localWhisper}' with parakeet='{check}'");
+                        return check;
+                    }
                     if (string.IsNullOrWhiteSpace(check))
                     {
-                        Program.Log($"asr dropped uncorroborated whisper cliche='{localWhisper}' (parakeet empty)");
+                        Program.Log($"asr dropped uncorroborated whisper {(cliche ? "cliche" : "non-ascii")}='{localWhisper}' (parakeet empty)");
                         return "";
                     }
                 }
@@ -1201,19 +1208,31 @@ public sealed class SherpaAsr : IDisposable
         return t;
     }
 
+    internal static bool HasNonAsciiLetter(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (char c in text)
+            if (c > 0x7F && char.IsLetter(c)) return true;
+        return false;
+    }
+
     internal static bool IsShortCliche(string text)
     {
-        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""']+", "").Trim();
-        return bare is "thank you" or "thanks" or "you" or "bye" or "goodbye" or "subscribe" or "okay" or "ok" or
+        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""'’]+", "").Trim();
+        return bare is "thank you" or "thanks" or "you" or "bye" or "goodbye" or "bye bye" or "subscribe" or "okay" or "ok" or
             "yeah" or "yes" or "no" or "huh" or "oh" or "ah" or "uh" or "um" or "hmm" or
-            "hello" or "hey" or "hi" or "music" or "silence" or "applause";
+            "hello" or "hey" or "hi" or "music" or "silence" or "applause" or
+            "ill see you next time" or "see you next time" or "see you in the next video" or "see you soon" or
+            "take care" or "have a good one";
     }
 
     internal static bool IsLikelyHallucination(string text, float avgRms, float maxRms, float floorRms)
     {
-        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""']+", "").Trim();
+        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""'’]+", "").Trim();
         if (bare.Length == 0) return true;
-        if (bare.Contains("subtitles by") || bare.Contains("amara.org") || bare.Contains("thanks for watching") || bare.Contains("thank you for watching") || bare.Contains("please subscribe"))
+        if (bare.Contains("subtitles by") || bare.Contains("amara.org") || bare.Contains("thanks for watching") ||
+            bare.Contains("thank you for watching") || bare.Contains("please subscribe") ||
+            bare.Contains("dont forget to subscribe") || bare.Contains("like and subscribe"))
             return true;
         if (!IsShortCliche(bare)) return false;
         // Absolute + relative gate: quiet rooms drive floorRms down to 0.0005-0.0012 where ratio alone leaks ghosts.

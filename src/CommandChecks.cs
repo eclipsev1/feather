@@ -314,8 +314,16 @@ static class CommandChecks
         Check(SherpaAsr.IsLikelyHallucination("Ah.", 0.0019f, 0.0138f, 0.0007f), test, "missed 07:14:29 Ah ghost");
         Check(SherpaAsr.IsLikelyHallucination("Hello.", 0.0015f, 0.0170f, 0.0008f), test, "missed 07:14:31 Hello ghost");
         Check(SherpaAsr.IsLikelyHallucination("Bye.", 0.0029f, 0.0223f, 0.0008f), test, "missed 02:28:29 Bye ghost");
+        Check(SherpaAsr.IsLikelyHallucination("I'll see you next time.", 0.0017f, 0.0135f, 0.0007f), test, "missed 07:59:50 outro ghost");
+        Check(SherpaAsr.HasNonAsciiLetter("Hei föður."), test, "missed non-ascii drift");
+        Check(!SherpaAsr.HasNonAsciiLetter("I’ll open Brave — okay."), test, "flagged smart punctuation as non-ascii letter");
         Check(!SherpaAsr.IsLikelyHallucination("Hello.", 0.0055f, 0.0320f, 0.0008f), test, "dropped real Hello");
         Check(!SherpaAsr.IsLikelyHallucination("Open notepad.", 0.0030f, 0.0180f, 0.0008f), test, "dropped real command");
+        Check(!Overlay.IsPhysicalRawInput(0, IntPtr.Zero, 1, 0, 0), test, "synthetic mouse SendInput must not interrupt work");
+        Check(!Overlay.IsPhysicalRawInput(1, IntPtr.Zero, 0, 0, 0), test, "synthetic keyboard SendInput must not interrupt work");
+        Check(!Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0, 2, 1), test, "tiny desk bump must not interrupt work");
+        Check(Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0, 10, 0), test, "real mouse move should interrupt");
+        Check(Overlay.IsPhysicalRawInput(1, (IntPtr)1, 0, 0, 0), test, "real keyboard press should interrupt");
     }
 
     static void AutonomousLoopAndSteeringChecks()
@@ -326,6 +334,7 @@ static class CommandChecks
         Actions.CaptureScreenOverride = () => new Bitmap(64, 36);
 
         Check(AgentLoop.InferMode("click Send") == AgentLoop.RunMode.Command, test, "click Send should be Command");
+        Check(AgentLoop.InferMode("Open Braven play 2048.") == AgentLoop.RunMode.Goal, test, "merged brave+play should be Goal");
         Check(AgentLoop.InferMode("write an email to Sam") == AgentLoop.RunMode.Goal, test, "write email should be Goal");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");

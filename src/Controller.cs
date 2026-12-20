@@ -76,7 +76,11 @@ internal sealed class Controller : IDisposable
         overlay.UserInput += () =>
         {
             inputEpoch++;
-            if (!disposed && (Busy || voice.Speaking)) brain.Interrupt();
+            if (!disposed && (Busy || voice.Speaking))
+            {
+                if (Busy) Program.Log("physical user input interrupted active work");
+                brain.Interrupt();
+            }
         };
         brain.LocalAction += () => PostUi(() =>
         {

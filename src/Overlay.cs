@@ -76,10 +76,41 @@ public sealed class Overlay : LayerWindow
         Render();
     }
 
+    [DllImport("user32.dll")]
+    static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, byte[] pData, ref uint pcbSize, uint cbSizeHeader);
+
+    internal static bool IsPhysicalRawInput(uint dwType, IntPtr hDevice, uint buttonFlags, int lastX, int lastY)
+    {
+        // SendInput / synthetic events deliver WM_INPUT with hDevice == IntPtr.Zero — never treat those as user takeover.
+        if (hDevice == IntPtr.Zero) return false;
+        if (dwType == 1) return true; // RIM_TYPEKEYBOARD (device ID only; never read or store keys)
+        if (dwType == 0) return buttonFlags != 0 || Math.Abs(lastX) + Math.Abs(lastY) >= 6; // ignore desk bumps / 1-5px jitter
+        return false;
+    }
+
+    static bool TryIsPhysicalRawInput(IntPtr lParam)
+    {
+        uint headerSize = (uint)(IntPtr.Size == 8 ? 24 : 16);
+        uint size = 64;
+        byte[] buf = new byte[64];
+        uint ret = GetRawInputData(lParam, 0x10000003u, buf, ref size, headerSize);
+        if (ret == uint.MaxValue || ret < headerSize) return false;
+        uint dwType = BitConverter.ToUInt32(buf, 0);
+        IntPtr hDevice = IntPtr.Size == 8 ? (IntPtr)BitConverter.ToInt64(buf, 8) : (IntPtr)BitConverter.ToInt32(buf, 8);
+        if (dwType == 0 && ret >= headerSize + 20)
+        {
+            ushort btn = BitConverter.ToUInt16(buf, (int)headerSize + 4);
+            int lx = BitConverter.ToInt32(buf, (int)headerSize + 12);
+            int ly = BitConverter.ToInt32(buf, (int)headerSize + 16);
+            return IsPhysicalRawInput(dwType, hDevice, btn, lx, ly);
+        }
+        return IsPhysicalRawInput(dwType, hDevice, 0, 0, 0);
+    }
+
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == 0x007E && Visible) BeginInvoke(Position);
-        if (m.Msg == 0x00FF) UserInput?.Invoke(); // Physical input only; never read or store the keys.
+        if (m.Msg == 0x00FF && TryIsPhysicalRawInput(m.LParam)) UserInput?.Invoke(); // Physical input only; never read or store keys.
         base.WndProc(ref m);
     }
 
