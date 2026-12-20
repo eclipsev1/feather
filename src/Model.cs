@@ -383,7 +383,8 @@ public static class Model
             if (!resp.IsSuccessStatusCode)
             {
                 int code = (int)resp.StatusCode;
-                if (code == 429) Interlocked.Exchange(ref externalCooldownUntil, Environment.TickCount64 + 15_000);
+                if (code == 429 || code >= 500)
+                    Interlocked.Exchange(ref externalCooldownUntil, Environment.TickCount64 + 30_000);
                 Program.Log($"external planner HTTP {code} ({model}) — falling back to local");
                 return ("", sw.Elapsed.TotalMilliseconds);
             }
@@ -400,6 +401,7 @@ public static class Model
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            Interlocked.Exchange(ref externalCooldownUntil, Environment.TickCount64 + 30_000);
             Program.Log($"external planner fallback ({model}): {ex.Message}");
             return ("", sw.Elapsed.TotalMilliseconds);
         }
