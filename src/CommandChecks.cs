@@ -322,6 +322,21 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Search 24-8.", "Surge twenty forty eight.") == "Search 2048.", test, "split-digit fusion failed");
         Check(SherpaAsr.FuseTranscripts("Hope and brave.", "Open brave.") == "Open brave.", test, "Hope and->Open fusion failed");
         Check(SherpaAsr.FuseTranscripts("You can kill him.", "Can you open helium?", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)) == "Can you open helium?", test, "dynamic app-name fusion failed");
+        Check(SherpaAsr.FuseTranscripts("Open kill him.", "I'll be in helium.", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)) == "Open helium", test, "verb+known-app fusion failed");
+        Check(SherpaAsr.FuseTranscripts("Thank you.", "Oh, yeah.") == "", test, "cliche+backchannel leak (09:58:06)");
+        Check(SherpaAsr.FuseTranscripts("Thank you.", "Yeah.") == "", test, "cliche+yeah leak (09:58:10)");
+        Check(SherpaAsr.FuseTranscripts("I'll see you next time.", "") == "", test, "outro ghost leak");
+        Check(!Brain.ShouldSteerActiveAgent("Thank you.", false, false), test, "Thank you should never steer");
+        Check(!Brain.ShouldSteerActiveAgent("you", false, false), test, "'you' should never steer");
+        Check(!Brain.ShouldSteerActiveAgent("Wow.", false, false), test, "'Wow.' should never steer");
+        Check(Brain.ShouldSteerActiveAgent("Use Chrome instead.", false, false), test, "correction should steer");
+        Check(Brain.ShouldSteerActiveAgent("Stop when you reach 1000.", false, false), test, "stop condition should steer");
+        Check(Brain.ShouldSteerActiveAgent("Why didn't you stop when I reached a thousand?", false, false), test, "directed question should steer");
+        Check(!Brain.LooksLikeIntentionalQuestion("Can I eat?", "can i eat"), test, "background chatter woke Live Q&A");
+        Check(Brain.LooksLikeIntentionalQuestion("Do you see the score right now?", "do you see the score right now"), test, "directed question dropped");
+        Check(!Brain.LooksLikeIntentionalQuestion("I'll see you next time.", "ill see you next time"), test, "outro ghost woke Live Q&A");
+        Check(!AgentLoop.HasStopCondition("play until I stop"), test, "unconditional stop phrase misclassified");
+        Check(AgentLoop.HasStopCondition("Until the score reaches a thousand, keep playing, but when it reaches a thousand, stop it."), test, "conditional score goal missed");
         Check(Brain.HasSpeedPhrase("Go lightning mode, play it as fast as you can."), test, "HasSpeedPhrase failed");
         var rOrder = AgentLoop.BuildReflexOrder(new[] { "left", "right", "up", "down" });
         Check(rOrder.Length == 4 && rOrder[0] == "left" && (rOrder[1] is "up" or "down"), test, "BuildReflexOrder must prioritize orthogonal pair first");
@@ -437,6 +452,18 @@ static class CommandChecks
         try { AgentLoop.RunAsync("play puzzle until I stop", true, cts.Token).GetAwaiter().GetResult(); }
         catch (OperationCanceledException) { canceled = true; }
         Check(canceled && cTurns >= 10, test, $"Continuous mode stopped early: turns={cTurns} canceled={canceled}");
+
+        // 3. Conditional Continuous mode exits cleanly once planner confirms threshold reached.
+        int condTurns = 0;
+        Model.ChatOverride = (_, _, _, _) =>
+        {
+            condTurns++;
+            return Task.FromResult((condTurns == 1
+                ? "{\"steps\":[{\"action\":\"wait\",\"ms\":100}],\"note\":\"playing\"}"
+                : "{\"action\":\"done\",\"summary\":\"Reached 1000\",\"verified\":true}", 5.0));
+        };
+        string condOut = AgentLoop.RunAsync("play until score reaches 1000, then stop", true, CancellationToken.None).GetAwaiter().GetResult();
+        Check(condOut.Contains("Reached 1000", StringComparison.Ordinal) && condTurns == 2, test, $"Conditional Continuous failed: turns={condTurns} out={condOut}");
         ResetHooks();
     }
 
@@ -505,11 +532,47 @@ static class CommandChecks
             }
         }
         var read = VisualTileReader.TryReadBoardAsync(bmp, CancellationToken.None).GetAwaiter().GetResult();
-        Check(read != null, test, "VisualTileReader failed to detect/read synthetic 4x4 grid");
+        Check(read != null, test, "VisualTileReader failed to detect/read synthetic 4x4 grid: " + VisualTileReader.LastFailure);
         for (int i = 0; i < 16; i++)
             Check(read.Value.Board[i] == expected[i], test, $"VisualTileReader cell {i}: expected {expected[i]}, got {read.Value.Board[i]}");
         int move = TilePlayer.ChooseMove(read.Value.Board, fast: true, out _);
         Check(move >= 0, test, "TilePlayer returned no move on synthetic board");
+
+        // Dark-mode repro (09:58:02): 5 simultaneous unknown tiles (2,4,4,4,2) must never glue into "24442".
+        VisualTileReader.ResetCache();
+        int[] darkExpected = { 2, 4, 4, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        using var darkBmp = new Bitmap(1280, 720, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(darkBmp))
+        {
+            g.Clear(Color.FromArgb(24, 22, 20));
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            const int bx = 400, by = 120, cell = 104, gap = 14;
+            int bw = cell * 4 + gap * 5;
+            using var frameBrush = new SolidBrush(Color.FromArgb(62, 56, 50));
+            g.FillRectangle(frameBrush, bx, by, bw, bw);
+            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            for (int r = 0; r < 4; r++)
+            {
+                for (int c = 0; c < 4; c++)
+                {
+                    int v = darkExpected[r * 4 + c];
+                    var bg = v == 0 ? Color.FromArgb(78, 71, 63) : (v == 2 ? Color.FromArgb(90, 82, 72) : Color.FromArgb(105, 92, 76));
+                    var rect = new Rectangle(bx + gap + c * (cell + gap), by + gap + r * (cell + gap), cell, cell);
+                    using var cb = new SolidBrush(bg);
+                    g.FillRectangle(cb, rect);
+                    if (v > 0)
+                    {
+                        using var f = new Font("Segoe UI", 38f, FontStyle.Bold);
+                        using var fb = new SolidBrush(Color.FromArgb(238, 228, 218));
+                        g.DrawString(v.ToString(), f, fb, rect, sf);
+                    }
+                }
+            }
+        }
+        var darkRead = VisualTileReader.TryReadBoardAsync(darkBmp, CancellationToken.None).GetAwaiter().GetResult();
+        Check(darkRead != null, test, "Dark-mode VisualTileReader failed: " + VisualTileReader.LastFailure);
+        for (int i = 0; i < 16; i++)
+            Check(darkRead.Value.Board[i] == darkExpected[i], test, $"Dark-mode cell {i}: expected {darkExpected[i]}, got {darkRead.Value.Board[i]}");
         VisualTileReader.ResetCache();
     }
 

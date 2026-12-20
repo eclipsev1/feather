@@ -1128,7 +1128,7 @@ public sealed class SherpaAsr : IDisposable
         if (len > 0) utterance.CopyTo(0, slice, 0, len);
         lastParakeetCorroborated = false;
         string finalText = voicedSamples >= MinSpeechSamples ? DecodeFinalOrPartial(slice, allowCloud: true, lastParakeet: partial) : "";
-        bool parakeetCorroborated = (lastParakeetCorroborated || !string.IsNullOrWhiteSpace(partial)) && uttMaxRms >= 0.010F;
+        bool parakeetCorroborated = lastParakeetCorroborated && uttMaxRms >= 0.010F;
         if (finalText.Length > 0 && !parakeetCorroborated && IsLikelyHallucination(finalText, uttAvgRms, uttMaxRms, noiseFloorRms))
         {
             Program.Log($"asr dropped hallucination rms=({uttMinRms:0.0000}/{uttAvgRms:0.0000}/{uttMaxRms:0.0000}) floor={noiseFloorRms:0.0000} text='{finalText}'");
@@ -1217,31 +1217,39 @@ public sealed class SherpaAsr : IDisposable
     {
         string w = (whisperText ?? "").Trim();
         string p = (parakeetText ?? "").Trim();
-        if (w.Length == 0) return p;
+        if (w.Length == 0) return IsOutroGhost(p) ? "" : p;
         bool cliche = IsShortCliche(w);
+        bool outro = IsOutroGhost(w);
         bool nonAscii = HasNonAsciiLetter(w);
         if (nonAscii && p.Length > 0 && !HasNonAsciiLetter(p)) return p;
-        if ((cliche || nonAscii) && p.Length == 0) return "";
+        if (outro && (p.Length == 0 || !System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:see you|subscribe|watching|next time)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+            return "";
+        if ((cliche || nonAscii) && (p.Length == 0 || (cliche && IsBackchannelOrFiller(p)))) return "";
         if (p.Length == 0) return w;
 
-        // If Parakeet clearly heard an app name installed/open on this PC inside an action command while Whisper dropped it
-        // (e.g. "Can you open helium?" vs Whisper "You can kill him."), trust Parakeet.
-        if (matchesKnownApp != null &&
-            System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:open|close|kill|focus|switch\s+to|launch|click(?:\s+on)?)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        // If Parakeet clearly heard an app name installed/open on this PC while Whisper misheard a command verb/object
+        // (e.g. "I'll be in helium." vs Whisper "Open kill him.", or "Open helium." vs "You can kill him."), prefer Parakeet
+        // (repairing the leading verb when Parakeet dropped it).
+        if (matchesKnownApp != null)
         {
-            foreach (System.Text.RegularExpressions.Match tok in System.Text.RegularExpressions.Regex.Matches(p, @"\b[A-Za-z][A-Za-z0-9\-]{3,}\b"))
+            bool pHasAction = System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:open|close|kill|focus|switch\s+to|launch|click(?:\s+on)?)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var wVerb = System.Text.RegularExpressions.Regex.Match(w, @"^(open|launch|focus|switch\s+to|click(?:\s+on)?)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (pHasAction || wVerb.Success)
             {
-                string word = tok.Value;
-                if (word.Equals("open", StringComparison.OrdinalIgnoreCase) || word.Equals("close", StringComparison.OrdinalIgnoreCase) ||
-                    word.Equals("kill", StringComparison.OrdinalIgnoreCase) || word.Equals("click", StringComparison.OrdinalIgnoreCase) ||
-                    word.Equals("focus", StringComparison.OrdinalIgnoreCase) || word.Equals("launch", StringComparison.OrdinalIgnoreCase) ||
-                    word.Equals("play", StringComparison.OrdinalIgnoreCase) || word.Equals("with", StringComparison.OrdinalIgnoreCase) ||
-                    word.Equals("from", StringComparison.OrdinalIgnoreCase) || word.Equals("that", StringComparison.OrdinalIgnoreCase) ||
-                    word.Equals("this", StringComparison.OrdinalIgnoreCase) || word.Equals("browser", StringComparison.OrdinalIgnoreCase) ||
-                    word.Equals("window", StringComparison.OrdinalIgnoreCase) || word.Equals("switch", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (matchesKnownApp(word) && !w.Contains(word, StringComparison.OrdinalIgnoreCase))
-                    return p;
+                foreach (System.Text.RegularExpressions.Match tok in System.Text.RegularExpressions.Regex.Matches(p, @"\b[A-Za-z][A-Za-z0-9\-]{3,}\b"))
+                {
+                    string word = tok.Value;
+                    if (word.Equals("open", StringComparison.OrdinalIgnoreCase) || word.Equals("close", StringComparison.OrdinalIgnoreCase) ||
+                        word.Equals("kill", StringComparison.OrdinalIgnoreCase) || word.Equals("click", StringComparison.OrdinalIgnoreCase) ||
+                        word.Equals("focus", StringComparison.OrdinalIgnoreCase) || word.Equals("launch", StringComparison.OrdinalIgnoreCase) ||
+                        word.Equals("play", StringComparison.OrdinalIgnoreCase) || word.Equals("with", StringComparison.OrdinalIgnoreCase) ||
+                        word.Equals("from", StringComparison.OrdinalIgnoreCase) || word.Equals("that", StringComparison.OrdinalIgnoreCase) ||
+                        word.Equals("this", StringComparison.OrdinalIgnoreCase) || word.Equals("browser", StringComparison.OrdinalIgnoreCase) ||
+                        word.Equals("window", StringComparison.OrdinalIgnoreCase) || word.Equals("switch", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (matchesKnownApp(word) && !w.Contains(word, StringComparison.OrdinalIgnoreCase))
+                        return pHasAction ? p : $"{wVerb.Value} {word}";
+                }
             }
         }
 
@@ -1290,24 +1298,44 @@ public sealed class SherpaAsr : IDisposable
         return a >= 20 && b >= 20 ? $"{a:00}{b:00}" : null;
     }
 
+    static string StripPunctLower(string text) =>
+        System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""'’]+", "").Trim();
+
+    internal static bool IsOutroGhost(string text)
+    {
+        string bare = StripPunctLower(text);
+        return bare.Contains("subtitles by") || bare.Contains("amara.org") || bare.Contains("thanks for watching") ||
+               bare.Contains("thank you for watching") || bare.Contains("please subscribe") ||
+               bare.Contains("dont forget to subscribe") || bare.Contains("like and subscribe") ||
+               bare.Contains("ill see you next time") || bare.Contains("see you next time") ||
+               bare.Contains("see you in the next video") || bare.Contains("see you soon");
+    }
+
+    internal static bool IsBackchannelOrFiller(string text)
+    {
+        string bare = StripPunctLower(text);
+        if (bare.Length == 0) return true;
+        return bare is "oh" or "yeah" or "oh yeah" or "yep" or "yup" or "nah" or "uh" or "um" or "hmm" or
+            "ah" or "er" or "mm" or "mhm" or "ok" or "okay" or "well" or "so" or "right" or "huh" or
+            "wow" or "whoa" or "you" or "thanks" or "thank you" or "thank you so much" or "alright" or
+            "all right" or "cool" or "nice" or "oh okay" or "oh ok" or "yeah yeah";
+    }
+
     internal static bool IsShortCliche(string text)
     {
-        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""'’]+", "").Trim();
-        return bare is "thank you" or "thanks" or "you" or "bye" or "goodbye" or "bye bye" or "subscribe" or "okay" or "ok" or
-            "yeah" or "yes" or "no" or "huh" or "oh" or "ah" or "uh" or "um" or "hmm" or
-            "hello" or "hey" or "hi" or "music" or "silence" or "applause" or
+        string bare = StripPunctLower(text);
+        return bare is "thank you" or "thanks" or "thank you so much" or "you" or "bye" or "goodbye" or "bye bye" or
+            "subscribe" or "okay" or "ok" or "yeah" or "yes" or "no" or "huh" or "oh" or "ah" or "uh" or "um" or
+            "hmm" or "wow" or "whoa" or "hello" or "hey" or "hi" or "music" or "silence" or "applause" or
             "ill see you next time" or "see you next time" or "see you in the next video" or "see you soon" or
             "take care" or "have a good one";
     }
 
     internal static bool IsLikelyHallucination(string text, float avgRms, float maxRms, float floorRms)
     {
-        string bare = System.Text.RegularExpressions.Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[.!?,;:\""'’]+", "").Trim();
+        string bare = StripPunctLower(text);
         if (bare.Length == 0) return true;
-        if (bare.Contains("subtitles by") || bare.Contains("amara.org") || bare.Contains("thanks for watching") ||
-            bare.Contains("thank you for watching") || bare.Contains("please subscribe") ||
-            bare.Contains("dont forget to subscribe") || bare.Contains("like and subscribe"))
-            return true;
+        if (IsOutroGhost(bare)) return true;
         if (!IsShortCliche(bare)) return false;
         // Absolute + relative gate: quiet rooms drive floorRms down to 0.0005-0.0012 where ratio alone leaks ghosts.
         bool quiet = avgRms < 0.0042F || maxRms < 0.022F;

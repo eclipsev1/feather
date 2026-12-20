@@ -175,7 +175,7 @@ internal static class CodexClient
         catch { }
     }
 
-    internal static async Task<(string text, double ms)> TryChatAsync(string system, string user, byte[] jpeg, CancellationToken ct)
+    internal static async Task<(string text, double ms)> TryChatAsync(string system, string user, byte[] jpeg, CancellationToken ct, bool jsonFormat = true)
     {
         if (!IsEnabled || Environment.TickCount64 < Interlocked.Read(ref cooldownUntil))
             return ("", 0);
@@ -194,10 +194,13 @@ internal static class CodexClient
             }
 
             string chosenModel = ActiveModel.Length > 0 ? ActiveModel : resolvedModel;
+            string effectiveSystem = jsonFormat
+                ? system + "\nYou have no tools enabled. Reply directly with ONLY the requested single-line JSON object."
+                : system + "\nYou have no tools enabled. Reply directly in plain natural English.";
             lock (SessionGate)
             {
                 if (sessionThreadId.Length > 0 && sessionTurns < MaxSessionTurns &&
-                    sessionSystem == system && sessionModel == chosenModel)
+                    sessionSystem == effectiveSystem && sessionModel == chosenModel)
                 {
                     threadId = sessionThreadId;
                     sessionTurns++;
@@ -210,7 +213,7 @@ internal static class CodexClient
                 string workdir = GetWorkdir();
                 var threadParams = new Dictionary<string, object>
                 {
-                    ["baseInstructions"] = system + "\nYou have no tools enabled. Reply directly with ONLY the requested single-line JSON object.",
+                    ["baseInstructions"] = effectiveSystem,
                     ["sandbox"] = "read-only",
                     ["approvalPolicy"] = "never",
                     ["ephemeral"] = true,
@@ -228,7 +231,7 @@ internal static class CodexClient
                 lock (SessionGate)
                 {
                     sessionThreadId = threadId;
-                    sessionSystem = system;
+                    sessionSystem = effectiveSystem;
                     sessionModel = chosenModel;
                     sessionTurns = 1;
                 }

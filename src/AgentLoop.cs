@@ -89,6 +89,7 @@ internal static class AgentLoop
         "- Honor USER STEERING / UPDATED REQUEST immediately (it replaces the earlier plan/text).\n" +
         "- In Goal mode, never set verified:true on the same turn as typing/clicking; wait for the next screenshot to confirm the whole task is done.\n" +
         "- In Continuous mode, keep taking helpful actions every turn until the user says stop.\n" +
+        "- When a Continuous goal has a numeric/state stop condition (e.g. 'stop when score reaches 1000'), check the visible indicator every turn; as soon as it meets or passes the condition, immediately output {\"action\":\"done\",\"summary\":\"Reached <value>\",\"verified\":true}.\n" +
         "- Never press enter after type unless the user asked to send, submit, search, or open a URL.\n" +
         "- Never click Cancel, Close, X, Restore, New Game, Reset, or Save unless the user explicitly asked for it.\n" +
         "- Never call kill_app unless the user explicitly asked to close/kill/quit an app.\n" +
@@ -107,6 +108,11 @@ internal static class AgentLoop
     {
         hint = SanitizeLine(hint, 180);
         if (hint.Length == 0 || runningCount <= 0) return false;
+        if (SherpaAsr.IsOutroGhost(hint) || SherpaAsr.IsBackchannelOrFiller(hint) || SherpaAsr.IsShortCliche(hint))
+        {
+            Program.Log("agent steer ignored filler/ghost: " + hint);
+            return false;
+        }
         if (Brain.HasSpeedPhrase(hint)) pendingFastBoost = true;
         PendingHints.Enqueue(hint);
         AnnotationBoard.I?.ShowResponse("Steered: " + Clip(hint, 64));
@@ -115,6 +121,15 @@ internal static class AgentLoop
         try { activeStepCts?.Cancel(); } catch { }
         Program.Log("agent steered: " + hint);
         return true;
+    }
+
+    internal static bool HasStopCondition(string goal)
+    {
+        string s = (goal ?? "").Trim().ToLowerInvariant();
+        if (s.Length == 0) return false;
+        string stripped = Regex.Replace(s, @"\b(?:until|till)\s+i\s+stop\b", " ");
+        return Regex.IsMatch(stripped,
+            @"\b(?:until|till|when|once|after|reach(?:es|ing)?|hit(?:s|ting)?|get(?:s|ting)?\s+to)\b.*\b(?:score|level|round|win|lose|finish|done|complete|thousand|hundred|\d{2,})\b|\bstop\s+(?:when|once|at|after|if)\b");
     }
 
     internal static bool TryAnswerApproval(bool approve)
@@ -230,6 +245,7 @@ internal static class AgentLoop
 
                 // Absorb any live mid-run user steering immediately before observing the next frame.
                 bool justSteered = false;
+                bool resetCodexForSteer = false;
                 while (PendingHints.TryDequeue(out string hint))
                 {
                     justSteered = true;
@@ -241,9 +257,25 @@ internal static class AgentLoop
                     idleSw.Restart();
                     steeringLog.Add(hint);
                     if (steeringLog.Count > 4) steeringLog.RemoveAt(0);
-                    activeGoal = IsStandaloneSteer(hint) ? hint : $"{goal} [UPDATED BY USER: {hint}]";
+                    bool standalone = IsStandaloneSteer(hint);
+                    bool pureQuestion = !standalone && hint.TrimEnd().EndsWith('?') &&
+                        Regex.IsMatch(hint, @"\b(?:why|what|how|where|when|did|are|is|do)\b", RegexOptions.IgnoreCase) &&
+                        !Regex.IsMatch(hint, @"\b(?:stop\s+now|open|click|press|search|play|type|write|close|kill)\b", RegexOptions.IgnoreCase);
+                    if (standalone)
+                    {
+                        activeGoal = hint;
+                        resetCodexForSteer = true;
+                    }
+                    else if (pureQuestion)
+                    {
+                        activeGoal = $"{goal} [USER ASKED: {hint}]";
+                    }
+                    else
+                    {
+                        activeGoal = $"{goal} [UPDATED BY USER: {hint}]";
+                    }
                     var steeredMode = InferMode(hint);
-                    if (steeredMode == RunMode.Command && IsStandaloneSteer(hint) &&
+                    if (steeredMode == RunMode.Command && standalone &&
                         Regex.IsMatch(hint, @"\b(?:open|search|find|go\s+to|navigate|type|write|send)\b", RegexOptions.IgnoreCase))
                         steeredMode = RunMode.Goal;
                     if (steeredMode > mode)
@@ -258,10 +290,14 @@ internal static class AgentLoop
                 }
                 if (justSteered)
                 {
-                    CodexClient.ResetSession();
+                    // Preserve cached Codex thread on additive hints/questions; only reset when replacing the entire goal.
+                    if (resetCodexForSteer) CodexClient.ResetSession();
                     if (Actions.ForegroundWindowOverride == null)
                         AnnotationBoard.I?.ShowResponse("Pivoting: " + Clip(steeringLog[^1], 58));
                 }
+
+                string stopCheckGoal = steeringLog.Count > 0 ? activeGoal : goal;
+                bool hasStopCondition = HasStopCondition(stopCheckGoal);
 
                 IntPtr foreground = Actions.ForegroundWindow();
                 // Turn-0 local fast path: when Continuous starts on an already-visible 4x4 sliding-tile board,
@@ -269,7 +305,7 @@ internal static class AgentLoop
                 if (turn == 0 && mode == RunMode.Continuous && !justSteered && Actions.CaptureScreenOverride == null &&
                     !Regex.IsMatch(activeGoal, @"\b(?:new\s+game|restart|reset|click|open|close|kill|search|find|type|write|scroll|go\s+to|navigate)\b", RegexOptions.IgnoreCase))
                 {
-                    int preMoves = await RunSmartTileBurstAsync(foreground, fastRun, ct).ConfigureAwait(false);
+                    int preMoves = await RunSmartTileBurstAsync(foreground, fastRun, hasStopCondition, ct).ConfigureAwait(false);
                     if (preMoves > 0)
                     {
                         anyAction = true;
@@ -823,10 +859,18 @@ internal static class AgentLoop
                                 // Never let a premature "Starting..." narration exit an action/continuous task before doing real work!
                                 bool looksLikeQuestion = Regex.IsMatch(effectiveGoal.Trim(), @"^(?:what|why|how|who|when|where|which|is|are|can|could|do|does|did)\b", RegexOptions.IgnoreCase) &&
                                                          !Regex.IsMatch(effectiveGoal, @"\b(?:open|play|start|click|type|write|search|find|close|kill)\b", RegexOptions.IgnoreCase);
-                                if ((mode == RunMode.Continuous || !anyAction) && !looksLikeQuestion && turn < 3)
+                                if ((mode == RunMode.Continuous && !hasStopCondition || !anyAction) && !looksLikeQuestion && turn < 3)
                                 {
                                     AnnotationBoard.I?.ShowResponse(reply);
                                     AddHistory(recentHistory, $"{executedCount}) status '{Clip(reply, 28)}' (must act now)");
+                                    stopBatchForFreshFrame = true;
+                                    break;
+                                }
+                                if (mode == RunMode.Continuous && hasStopCondition &&
+                                    !Regex.IsMatch(reply, @"\b(?:reach|passed|hit|met|stop(?:ping|ped)?|done|already)\b", RegexOptions.IgnoreCase))
+                                {
+                                    AnnotationBoard.I?.ShowResponse(reply);
+                                    AddHistory(recentHistory, $"{executedCount}) status '{Clip(reply, 28)}' (continuing toward condition)");
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
@@ -837,9 +881,9 @@ internal static class AgentLoop
                             case "done":
                             {
                                 if (!PendingHints.IsEmpty) { pivotedMidBatch = true; break; }
-                                if (mode == RunMode.Continuous)
+                                if (mode == RunMode.Continuous && !hasStopCondition)
                                 {
-                                    // Continuous mode never self-exits; keep going until user stops.
+                                    // Unconditional continuous mode never self-exits; keep going until user stops.
                                     AddHistory(recentHistory, $"{executedCount}) continuing (mode=Continuous)");
                                     stopBatchForFreshFrame = true;
                                     break;
@@ -921,7 +965,7 @@ internal static class AgentLoop
                 // Otherwise fall back to the orthogonal-first arrow reflex burst when fast mode is active.
                 if (mode == RunMode.Continuous && lastBatchWasArrows && screenChanged && PendingHints.IsEmpty && Actions.CaptureScreenOverride == null)
                 {
-                    int smartMoves = await RunSmartTileBurstAsync(foreground, fastRun, ct).ConfigureAwait(false);
+                    int smartMoves = await RunSmartTileBurstAsync(foreground, fastRun, hasStopCondition, ct).ConfigureAwait(false);
                     if (smartMoves > 0)
                     {
                         executedCount += smartMoves;
@@ -1417,10 +1461,11 @@ internal static class AgentLoop
         return false;
     }
 
-    static async Task<int> RunSmartTileBurstAsync(IntPtr expectedFg, bool fastRun, CancellationToken ct)
+    static async Task<int> RunSmartTileBurstAsync(IntPtr expectedFg, bool fastRun, bool hasStopCondition, CancellationToken ct)
     {
-        int maxMoves = fastRun ? 60 : 25;
-        int maxMs = fastRun ? 15_000 : 8_000;
+        // When a conditional goal (e.g. "stop at 1000") is active, yield every ~2.2 s so the planner checks the visible indicator.
+        int maxMoves = hasStopCondition ? 8 : (fastRun ? 60 : 25);
+        int maxMs = hasStopCondition ? 2200 : (fastRun ? 15_000 : 8_000);
         int[] waits = fastRun ? [40, 55, 70] : [65, 85, 100];
         var sw = Stopwatch.StartNew();
         int moves = 0, maxTile = 0, failedReads = 0;

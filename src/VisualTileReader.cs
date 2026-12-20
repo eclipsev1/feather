@@ -472,22 +472,47 @@ internal static class VisualTileReader
         var ocr = Engine.Value;
         if (ocr == null) return (null, "");
 
-        const int padX = 48, padY = 28, slotGap = 80;
-        int totalW = padX * 2 + items.Sum(it => it.Glyph.Width) + Math.Max(0, items.Count - 1) * slotGap;
-        int totalH = padY * 2 + 72;
-        var slotCenters = new (int Left, int Right)[items.Count];
+        // Compact multi-row strip (<= 6 glyphs/row) with full cap-height "X" separators:
+        // - Keeps image dimensions compact (~1300x252 max) well inside Windows OCR limits.
+        // - Keeps digits on a shared cap-height baseline so 1-digit tiles ("2", "4", "8") aren't dropped.
+        // - "X" (not in ParseTileToken) prevents horizontal cross-tile gluing ("2 4 4 4 2" -> "24442").
+        const int padX = 48, padY = 32, gap = 28, rowGap = 52, maxPerRow = 6, sepW = 68, glyphH = 72;
+        using var sepFont = new Font("Segoe UI", 96f, FontStyle.Bold, GraphicsUnit.Pixel);
+        int rows = (items.Count + maxPerRow - 1) / maxPerRow;
+        int totalW = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int start = r * maxPerRow, end = Math.Min(items.Count, start + maxPerRow);
+            int count = end - start;
+            int rw = padX * 2 + (count + 1) * sepW + count * 2 * gap;
+            for (int i = start; i < end; i++) rw += items[i].Glyph.Width;
+            if (rw > totalW) totalW = rw;
+        }
+        int totalH = padY * 2 + rows * glyphH + Math.Max(0, rows - 1) * rowGap;
+        var slotBounds = new Rectangle[items.Count];
 
         using var strip = new Bitmap(totalW, totalH, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(strip))
         {
             g.Clear(Color.White);
-            int x = padX;
-            for (int i = 0; i < items.Count; i++)
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            for (int r = 0; r < rows; r++)
             {
-                var bmp = items[i].Glyph;
-                g.DrawImage(bmp, x, padY, bmp.Width, bmp.Height);
-                slotCenters[i] = (x - slotGap / 3, x + bmp.Width + slotGap / 3);
-                x += bmp.Width + slotGap;
+                int start = r * maxPerRow, end = Math.Min(items.Count, start + maxPerRow);
+                int y = padY + r * (glyphH + rowGap);
+                int x = padX;
+                g.DrawString("X", sepFont, Brushes.Black, new RectangleF(x, y - 16, sepW, 104), sf);
+                x += sepW + gap;
+                for (int i = start; i < end; i++)
+                {
+                    var bmp = items[i].Glyph;
+                    g.DrawImage(bmp, x, y, bmp.Width, bmp.Height);
+                    slotBounds[i] = new Rectangle(x - gap / 2, y - 16, bmp.Width + gap, bmp.Height + 32);
+                    x += bmp.Width + gap;
+                    g.DrawString("X", sepFont, Brushes.Black, new RectangleF(x, y - 16, sepW, 104), sf);
+                    x += sepW + gap;
+                }
             }
         }
 
@@ -502,22 +527,43 @@ internal static class VisualTileReader
 
         var values = new int[items.Count];
         var rawTokens = new List<string>();
+        var rowTokens = new List<int>[rows];
+        for (int r = 0; r < rows; r++) rowTokens[r] = new List<int>();
+
         foreach (var line in result.Lines)
         {
             foreach (var word in line.Words)
             {
                 rawTokens.Add(word.Text);
                 double wx = word.BoundingRect.X + word.BoundingRect.Width * 0.5;
+                double wy = word.BoundingRect.Y + word.BoundingRect.Height * 0.5;
+                int rowIdx = Math.Clamp((int)Math.Floor((wy - padY + rowGap * 0.5) / (glyphH + rowGap)), 0, rows - 1);
+                string[] parts = word.Text.Split(['x', 'X', ',', '.', ' '], StringSplitOptions.RemoveEmptyEntries);
+                foreach (string part in parts)
+                {
+                    int pv = ParseTileToken(part);
+                    if (pv > 0) rowTokens[rowIdx].Add(pv);
+                }
                 int val = ParseTileToken(word.Text);
                 if (val <= 0) continue;
-                for (int i = 0; i < slotCenters.Length; i++)
+                for (int i = 0; i < slotBounds.Length; i++)
                 {
-                    if (wx >= slotCenters[i].Left && wx <= slotCenters[i].Right)
+                    if (slotBounds[i].Contains((int)Math.Round(wx), (int)Math.Round(wy)))
                     {
                         values[i] = val;
                         break;
                     }
                 }
+            }
+        }
+        // If Windows OCR glued neighbors across an "X" separator (e.g. "x2x4x8x16x"), splitting on X yields exact row count.
+        for (int r = 0; r < rows; r++)
+        {
+            int start = r * maxPerRow, end = Math.Min(items.Count, start + maxPerRow);
+            if (rowTokens[r].Count == end - start)
+            {
+                for (int k = 0; k < rowTokens[r].Count; k++)
+                    values[start + k] = rowTokens[r][k];
             }
         }
         string raw = string.Join(",", rawTokens);

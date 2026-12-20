@@ -230,7 +230,7 @@ public static class Model
         {
             if (CodexClient.IsEnabled)
             {
-                var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct).ConfigureAwait(false);
+                var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct, jsonFormat).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(cdx.text))
                 {
                     onDelta?.Invoke(cdx.text);

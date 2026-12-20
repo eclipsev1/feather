@@ -326,18 +326,18 @@ public sealed class Brain
             }
         }
 
-        // Live mid-run voice steering: while AgentLoop is running, route corrections and follow-up instructions
-        // straight into the active run (pivots next frame without losing progress) instead of hard-canceling.
+        // Live mid-run voice steering: while AgentLoop is running, only steer on directed commands, corrections,
+        // stop-conditions, or questions about Feather — never let filler/ghost/background speech pivot the run.
         if (final && AgentLoop.IsRunning && !Regex.IsMatch(initial.TrimEnd('.'), @"^(?:clear|clear log)$"))
         {
             string trimmed = raw.Trim();
-            if (trimmed.Length >= 2)
+            if (ShouldSteerActiveAgent(trimmed, addressed, direct))
             {
                 MarkLocalAction();
-                AgentLoop.Steer(trimmed);
-                Overlay.I?.Log("steered: " + Clip(trimmed), 0, true);
-                return;
+                if (AgentLoop.Steer(trimmed))
+                    Overlay.I?.Log("steered: " + Clip(trimmed), 0, true);
             }
+            return;
         }
 
         if (MemorySkill.TryHandle(initial, final, MemoryStore.I, out string memoryReply, out string memoryOverlay))
@@ -421,9 +421,19 @@ public sealed class Brain
         if (!Regex.IsMatch(payloadCandidate, @"^(?:what time is it|what's the time|whats the time|tell me the time)\b") &&
             (Regex.IsMatch(payloadCandidate, @"^(?:what|what's|who|which|how|where|when|why|see|hear|explain|summari[sz]e|describe|translate|read|tell me (?:about|what|why|how)|can you (?:see|hear|explain|tell|read)|do you (?:see|hear|know|think)|are you)\b") ||
              Regex.IsMatch(payloadCandidate, @"^(?:type|write|say|speak)\s+(?:using|with|via|by|through|on my|in my|properly|correctly|faster|better)\b") ||
-             (raw.TrimEnd().EndsWith('?') && Regex.IsMatch(payloadCandidate, @"^(?:type|write|say|speak)\b") && !Regex.IsMatch(raw, "[\"'“”]"))))
+             (raw.TrimEnd().EndsWith('?') && Regex.IsMatch(payloadCandidate, @"^(?:type|write|say|speak)\b") &&
+              !Regex.IsMatch(raw, "[\"'“”]") &&
+              !Regex.IsMatch(payloadCandidate, @"\b(?:in(?:\s+the)?\s+chat|to\s+the\s+model|and\s+(?:click\s+)?(?:send|say|type|press))\b"))))
         {
-            Question?.Invoke(raw.Trim(), final);
+            if (direct || addressed || LooksLikeIntentionalQuestion(raw, payloadCandidate))
+                Question?.Invoke(raw.Trim(), final);
+            return;
+        }
+        // "say X in the chat" / "type and say X" / "say X and click send" -> AgentLoop (not TTS or Live Q&A).
+        if (final && Regex.IsMatch(payloadCandidate, @"^(?:(?:type|write|say)\s+and\s+(?:say|type|send)|(?:say|tell|type|write)\b.*\b(?:in(?:\s+the)?\s+chat|to\s+the\s+(?:model|chat)|and\s+(?:click\s+)?send))\b"))
+        {
+            string goal = RawFrom(n, start);
+            Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
             return;
         }
         bool tellTime = Regex.IsMatch(payloadCandidate, @"^tell me (?:the time|what time is it|what's the time|whats the time|current time)$");
@@ -729,22 +739,39 @@ public sealed class Brain
         if (direct || addressed || LooksLikeIntentionalQuestion(raw, t)) Question?.Invoke(raw.Trim(), true);
     }
 
-    static bool LooksLikeIntentionalQuestion(string raw, string normalized)
+    internal static bool ShouldSteerActiveAgent(string raw, bool addressed, bool direct)
+    {
+        if (direct) return !string.IsNullOrWhiteSpace(raw);
+        string t = (raw ?? "").Trim();
+        if (t.Length < 2) return false;
+        if (SherpaAsr.IsOutroGhost(t) || SherpaAsr.IsBackchannelOrFiller(t) || SherpaAsr.IsShortCliche(t))
+            return false;
+        if (addressed) return true;
+        string lower = t.ToLowerInvariant();
+        if (Regex.IsMatch(lower, @"\b(?:no|nope|nah|actually|instead|wait|hold\s+on|stop|pause|cancel|open|close|kill|focus|switch|click|tap|press|type|write|say|send|search|find|play|keep|continue|resume|faster|slower|lightning|normal|scroll|drag|hover|point|undo|refresh|reload|new\s+game|restart|reset|until|when|once|after|reach|score|thousand|hundred|\d{2,}|left|right|up|down|enter|tab|esc|full\s*screen|fullscreen|higher|lower|bigger|smaller|more|less|better|harder|that|this|there|here|chrome|brave|helium|browser|youtube|email|chat)\b"))
+            return true;
+        return Regex.IsMatch(lower, @"\b(?:why\s+didn'?t\s+you|why\s+did\s+you|what\s+are\s+you|did\s+you|are\s+you|can\s+you|could\s+you|do\s+you\s+see|what'?s\s+the\s+score|you\s+missed|it'?s\s+(?:at|already|over|past))\b");
+    }
+
+    internal static bool LooksLikeIntentionalQuestion(string raw, string normalized)
     {
         if (string.IsNullOrWhiteSpace(normalized)) return false;
+        if (SherpaAsr.IsOutroGhost(raw) || SherpaAsr.IsBackchannelOrFiller(raw)) return false;
         string s = Regex.Replace(normalized.Trim().TrimEnd('.', '!', '?'),
             @"\b(?:feather|heather|father|further|finder|jarvis|lightning)\b", " ").Trim();
         s = Regex.Replace(s, @"\s+", " ");
         string[] words = s.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length == 0) return false;
-        if (Regex.IsMatch(s, @"^(?:hello|hi|hey|yo|sup|good morning|good evening|thanks|thank you|can you hear me|you there|are you there)$"))
+        if (Regex.IsMatch(s, @"^(?:hello|hi|hey|yo|sup|good morning|good evening|can you hear me|you there|are you there)$"))
             return true;
-        // Ignore short stray fragments / background chatter ("it's the", "my third", "that's up", "uh", "okay").
+        // Ignore short stray fragments and casual room chatter ("it's the", "can I eat?", "thank you", "wow").
         if (words.Length <= 2 && !raw.TrimEnd().EndsWith('?'))
             return false;
-        if (raw.TrimEnd().EndsWith('?')) return words.Length >= 2;
+        if (raw.TrimEnd().EndsWith('?'))
+            return words.Length >= 2 &&
+                   Regex.IsMatch(s, @"\b(?:you|your|feather|this|that|here|screen|window|page|app|score|game|video|tab|file|code|time|date|weather|what|who|why|how|where|when|which)\b");
         return Regex.IsMatch(normalized,
-            @"\b(?:screen|see|window|page|app|open|what|who|why|how|where|when|explain|tell me|read|help|check|show|look)\b");
+            @"\b(?:screen|see|window|page|app|what|who|why|how|where|when|explain|tell me|read|help me|check|show me|look at)\b");
     }
 
     static bool LooksLikeActionTask(string raw)
