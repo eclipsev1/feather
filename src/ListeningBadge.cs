@@ -67,12 +67,12 @@ internal sealed class ListeningBadge : IDisposable
         float phase, float level, float pulse, bool hover, bool pressed)
     {
         g.ScaleTransform(scale, scale);
-        Color accent = fast ? Color.FromArgb(251, 191, 36) : resume ? Color.FromArgb(100, 116, 139) : Color.FromArgb(45, 212, 191);
+        Color accent = fast ? Color.FromArgb(255, 218, 145) : resume ? Color.FromArgb(152, 187, 212) : Color.FromArgb(99, 212, 250);
         float px = Center - PillW / 2f;
         var rect = new RectangleF(px, PillTop, PillW, PillH);
         using (var path = RoundedRect(rect, PillH / 2f))
-        using (var bg = new LinearGradientBrush(rect, Color.FromArgb(242, 15, 23, 36), Color.FromArgb(246, 8, 12, 20), LinearGradientMode.Vertical))
-        using (var rim = new Pen(Color.FromArgb(fast ? 130 : 88, accent.R, accent.G, accent.B), 1f))
+        using (var bg = new LinearGradientBrush(rect, Color.FromArgb(245, 56, 57, 62), Color.FromArgb(248, 40, 41, 45), LinearGradientMode.Vertical))
+        using (var rim = new Pen(Color.FromArgb(fast ? 110 : 48, fast ? accent.R : 255, fast ? accent.G : 255, fast ? accent.B : 255), 1f))
         {
             g.FillPath(bg, path);
             g.DrawPath(rim, path);
@@ -102,22 +102,19 @@ internal sealed class ListeningBadge : IDisposable
         // Status text
         g.DrawString(label, font, ink, new RectangleF(px + 41f, PillTop, PillW - 74f, PillH), leftFmt);
 
-        // Stop / Resume micro button
+        // Stop / Resume micro button (classic crisp light disk + dark icon)
         float r = 11f + (pressed ? -0.8f : hover ? 0.6f : 0f);
-        using var btnFill = new SolidBrush(Color.FromArgb(hover ? 42 : 20, 255, 255, 255));
-        using var btnRim = new Pen(Color.FromArgb(resume ? 180 : 75, resume ? accent.R : 255, resume ? accent.G : 255, resume ? accent.B : 255), 1f);
+        using var btnFill = new SolidBrush(hover ? Color.White : Color.FromArgb(236, 236, 238));
         g.FillEllipse(btnFill, ButtonX - r, PillY - r, 2 * r, 2 * r);
-        g.DrawEllipse(btnRim, ButtonX - r, PillY - r, 2 * r, 2 * r);
+        using var iconBrush = new SolidBrush(Color.FromArgb(32, 32, 34));
         if (resume)
         {
-            using var playBrush = new SolidBrush(accent);
-            g.FillPolygon(playBrush, new PointF[] { new(ButtonX - 2.5f, PillY - 4f), new(ButtonX + 4f, PillY), new(ButtonX - 2.5f, PillY + 4f) });
+            g.FillPolygon(iconBrush, new PointF[] { new(ButtonX - 2.5f, PillY - 4f), new(ButtonX + 4f, PillY), new(ButtonX - 2.5f, PillY + 4f) });
         }
         else
         {
-            using var stopBrush = new SolidBrush(Color.FromArgb(241, 245, 249));
             using var stop = RoundedRect(new RectangleF(ButtonX - 3.2f, PillY - 3.2f, 6.4f, 6.4f), 1.4f);
-            g.FillPath(stopBrush, stop);
+            g.FillPath(iconBrush, stop);
         }
     }
 

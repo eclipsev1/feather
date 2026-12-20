@@ -124,8 +124,8 @@ internal static class ScreenConsent
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(476, 256);
-            BackColor = Color.FromArgb(9, 13, 21);
-            ForeColor = Color.FromArgb(241, 245, 249);
+            BackColor = Color.FromArgb(20, 24, 32);
+            ForeColor = Color.FromArgb(236, 240, 246);
             TopMost = true;
             ShowInTaskbar = true;
             DoubleBuffered = true;
@@ -195,7 +195,7 @@ internal static class ScreenConsent
                 DialogResult = DialogResult.OK,
                 FlatStyle = FlatStyle.Flat,
                 Font = new Font("Segoe UI Semibold", 9.5f),
-                BackColor = Color.FromArgb(15, 118, 110),
+                BackColor = Color.FromArgb(56, 130, 246),
                 ForeColor = Color.White,
                 Location = new Point(350, 198),
                 Size = new Size(100, 36),
@@ -211,11 +211,9 @@ internal static class ScreenConsent
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            using var pen = new Pen(Color.FromArgb(30, 41, 59), 1);
+            using var pen = new Pen(Color.FromArgb(64, 78, 102), 1);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-            using var accent = new Pen(Color.FromArgb(160, 45, 212, 191), 1.5f);
-            e.Graphics.DrawLine(accent, 1, 1, Width - 2, 1);
         }
 
         protected override void OnShown(EventArgs e)

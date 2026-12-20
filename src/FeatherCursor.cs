@@ -12,7 +12,7 @@ namespace Lightning;
 /// </summary>
 internal static class FeatherCursor
 {
-    const float HotXNorm = 15f / 128f;
+    const float HotXNorm = 105f / 128f;
     const float HotYNorm = 13f / 128f;
     const int FadeMs = 260;
 
@@ -257,9 +257,9 @@ internal static class FeatherCursor
             int winY = pos.Y - (iconY + hotY);
             var bounds = new Rectangle(winX, winY, width, height);
 
-            Color accent = fast ? Color.FromArgb(251, 191, 36) : Color.FromArgb(45, 212, 191);
-            Color border = fast ? Color.FromArgb(215, 251, 191, 36) : Color.FromArgb(190, 45, 212, 191);
-            Color pillBg = Color.FromArgb(242, 9, 14, 23);
+            Color accent = fast ? Color.FromArgb(255, 212, 118) : Color.FromArgb(98, 178, 255);
+            Color border = fast ? Color.FromArgb(210, 255, 209, 116) : Color.FromArgb(200, 110, 184, 255);
+            Color pillBg = Color.FromArgb(236, 26, 28, 33);
 
             window.Present(bounds, g =>
             {

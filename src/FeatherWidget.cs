@@ -578,7 +578,7 @@ internal sealed class FeatherWidget : Form
 
     // Supplied brand cursor over the Feather UI only; the system cursor is never touched.
     const style = document.createElement('style');
-    style.textContent = '*{cursor:url("assets/Feather.cur"),url("CURSOR_DATA") 4 3,auto!important}'
+    style.textContent = '*{cursor:url("assets/Feather.cur"),url("CURSOR_DATA") 26 3,auto!important}'
       + 'button:focus-visible{outline:none!important}';
     document.head.append(style);
     document.addEventListener('pointerup', () => {

@@ -310,7 +310,7 @@ internal sealed class AnnotationBoard : IDisposable
             window ??= new LayerWindow();
 
             bool fast = Overlay.I != null && Overlay.I.IsFast;
-            Color accent = fast ? Color.FromArgb(251, 191, 36) : Color.FromArgb(45, 212, 191);
+            Color accent = fast ? Color.FromArgb(255, 214, 125) : Color.FromArgb(99, 212, 250);
 
             using var measureBitmap = new Bitmap(1, 1);
             using var measure = Graphics.FromImage(measureBitmap);
@@ -323,31 +323,29 @@ internal sealed class AnnotationBoard : IDisposable
             Font font = null;
             Font metaFont = null;
             int maxWidth = 0, cardWidth = 0, cardHeight = 0, left = 0, top = 0;
-            int padX = 22, padTop = 10, padBottom = 18, headerH = bg ? 24 : 0;
+            int padX = 24, padY = 16;
             try
             {
                 float s = showScale;
                 SizeF measured = SizeF.Empty;
                 int innerW = 0;
-                // Measure with generous width/height safety buffers so GDI+ wrapping never clips last characters or descenders.
+                // Measure with generous width/height buffers so GDI+ wrapping never clips last words or descenders.
                 for (int attempt = 0; attempt < 9; attempt++)
                 {
                     font?.Dispose();
                     metaFont?.Dispose();
-                    font = new Font("Segoe UI", 16.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-                    metaFont = new Font("Segoe UI Semibold", 10.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-                    padX = (int)Math.Round(22 * s);
-                    padTop = (int)Math.Round(10 * s);
-                    padBottom = (int)Math.Round(18 * s);
-                    headerH = bg ? (int)Math.Round(26 * s) : 0;
-                    maxWidth = Math.Max(260, Math.Min((int)Math.Round(840 * s), ScreenRect.Width - 48));
+                    metaFont = null;
+                    font = new Font("Segoe UI", 17f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+                    padX = (int)Math.Round(24 * s);
+                    padY = (int)Math.Round(16 * s);
+                    maxWidth = Math.Max(240, Math.Min((int)Math.Round(780 * s), ScreenRect.Width - 48));
                     innerW = Math.Max(120, maxWidth - padX * 2 - 14);
                     measured = showText.Length == 0 ? SizeF.Empty
                         : measure.MeasureString(showText, font, innerW, format);
                     int contentW = (int)Math.Ceiling(measured.Width) + 14;
-                    int minW = bg ? (int)Math.Round(220 * s) : (int)Math.Round(120 * s);
+                    int minW = bg ? (int)Math.Round(120 * s) : (int)Math.Round(80 * s);
                     cardWidth = showText.Length == 0 ? 0 : Math.Min(maxWidth, Math.Max(minW, contentW + padX * 2));
-                    cardHeight = showText.Length == 0 ? 0 : headerH + padTop + (int)Math.Ceiling(measured.Height) + padBottom + 6;
+                    cardHeight = showText.Length == 0 ? 0 : (int)Math.Ceiling(measured.Height) + padY * 2 + 8;
                     if (showText.Length == 0 || cardHeight <= ScreenRect.Height - 28 || s <= 0.58f) break;
                     s *= 0.9f;
                 }
@@ -393,37 +391,19 @@ internal sealed class AnnotationBoard : IDisposable
                         if (bg)
                         {
                             using var back = new LinearGradientBrush(rect,
-                                Color.FromArgb(242, 14, 21, 33),
-                                Color.FromArgb(244, 8, 12, 20),
+                                Color.FromArgb(240, 48, 49, 53),
+                                Color.FromArgb(242, 36, 37, 40),
                                 LinearGradientMode.Vertical);
-                            using var border = new Pen(Color.FromArgb(fast ? 96 : 68, accent.R, accent.G, accent.B), 1f);
-                            using var path = RoundedRect(rect, Math.Min(14, Math.Max(8, rect.Height / 3)));
+                            using var border = new Pen(Color.FromArgb(46, 255, 255, 255), 1f);
+                            using var path = RoundedRect(rect, Math.Min(16, Math.Max(10, rect.Height / 3)));
                             g.FillPath(back, path);
                             g.DrawPath(border, path);
-
-                            // Subtle top hairline divider beneath the mini HUD header.
-                            int lineY = rect.Y + headerH;
-                            using var div = new Pen(Color.FromArgb(28, 255, 255, 255), 1f);
-                            g.DrawLine(div, rect.X + padX, lineY, rect.Right - padX, lineY);
-
-                            // Header dot + "FEATHER" + right-aligned mode label.
-                            int dotSize = (int)Math.Max(5, Math.Round(6 * s));
-                            using var dotBrush = new SolidBrush(accent);
-                            g.FillEllipse(dotBrush, rect.X + padX, rect.Y + (headerH - dotSize) / 2f, dotSize, dotSize);
-                            using var metaBrush = new SolidBrush(Color.FromArgb(170, 203, 213, 225));
-                            using var accentBrush = new SolidBrush(Color.FromArgb(220, accent.R, accent.G, accent.B));
-                            using var lfmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
-                            using var rfmt = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
-                            g.DrawString("FEATHER", metaFont, metaBrush,
-                                new RectangleF(rect.X + padX + dotSize + 7 * s, rect.Y, 140 * s, headerH), lfmt);
-                            g.DrawString(fast ? "LIGHTNING" : "LIVE", metaFont, accentBrush,
-                                new RectangleF(rect.Right - padX - 110 * s, rect.Y, 110 * s, headerH), rfmt);
                         }
                         var textRect = new RectangleF(
                             rect.X + padX - 2,
-                            rect.Y + headerH + padTop,
+                            rect.Y + padY,
                             Math.Max(1, rect.Width - padX * 2 + 8),
-                            Math.Max(1, rect.Height - headerH - padTop - padBottom + 10));
+                            Math.Max(1, rect.Height - padY * 2 + 8));
                         using var brush = new SolidBrush(color);
                         g.DrawString(showText, font, brush, textRect, format);
                     }
