@@ -197,6 +197,12 @@ internal static class AgentLoop
     {
         goal = (goal ?? "").Trim();
         if (goal.Length == 0) return "Nothing to do.";
+        if (!ScreenConsent.IsAllowed)
+        {
+            const string denied = "Screen recording is off — allow Feather to record your screen first.";
+            AnnotationBoard.I?.ShowResponse(denied);
+            return denied;
+        }
 
         // Drain stale steering hints from any previous run.
         while (PendingHints.TryDequeue(out _)) { }

@@ -217,6 +217,12 @@ internal sealed class Controller : IDisposable
             Refresh();
             return;
         }
+        if (!ScreenConsent.EnsureAllowed(Launcher.Visible ? Launcher : null))
+        {
+            SetFeedback("Screen recording permission was denied.");
+            Refresh();
+            return;
+        }
         bool keepLauncher = Launcher.Visible;
         SetFeedback("");
         voice.Start(playback);

@@ -30,6 +30,7 @@ static class Program
         {
             try
             {
+                ScreenConsent.BypassForTests = true;
                 CommandChecks.Run();
                 SelfChecks.Run();
                 Log("SELF TEST PASS");
@@ -43,7 +44,8 @@ static class Program
         }
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log("UNHANDLED " + e.ExceptionObject);
         ApplicationConfiguration.Initialize();
-        if (args.Contains("--smoke")) return Smoke.Run(args.Contains("--devices"));
+        if (args.Contains("--reset-screen-consent")) ScreenConsent.Reset();
+        if (args.Contains("--smoke")) { ScreenConsent.BypassForTests = true; return Smoke.Run(args.Contains("--devices")); }
         using var mutex = new Mutex(true, "Feather_SingleInstance", out bool first);
         if (!first) return 0;
         Log("start");

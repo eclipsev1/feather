@@ -675,6 +675,8 @@ public static class Actions
     {
         var handler = CaptureScreenOverride;
         if (handler != null) return handler();
+        if (!ScreenConsent.IsAllowed)
+            return new Bitmap(16, 16, PixelFormat.Format32bppArgb);
         var vs = VirtualScreen;
         var bmp = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
@@ -684,10 +686,12 @@ public static class Actions
 
     public static Bitmap CaptureRegion(Rectangle screenRect)
     {
+        var handler = CaptureScreenOverride;
+        if (handler == null && !ScreenConsent.IsAllowed)
+            return new Bitmap(16, 16, PixelFormat.Format32bppArgb);
         var vs = VirtualScreen;
         var clamped = Rectangle.Intersect(screenRect, vs);
         if (clamped.Width < 16 || clamped.Height < 16) return CaptureScreen();
-        var handler = CaptureScreenOverride;
         if (handler != null)
         {
             using var full = handler();

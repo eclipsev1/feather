@@ -359,6 +359,7 @@ static class CommandChecks
               cmdPlan.Steps[3].Action == "inspect", test, "ParseCommandLines failed");
         Check(UiaBridge.IsHighRisk("Delete file"), test, "HighRisk guard must block Delete");
         Check(CodexClient.IsSafeMcpName("Roblox_Studio") && !CodexClient.IsSafeMcpName("bad.name=true"), test, "CodexClient MCP name guard failed");
+        Check(ScreenConsent.ParseDecision("allowed") == true && ScreenConsent.ParseDecision("denied") == false && ScreenConsent.ParseDecision("") == null, test, "ScreenConsent parse failed");
         var codexEnv = CodexClient.BuildChildEnv();
         Check(!codexEnv.ContainsKey("OPENAI_API_KEY") && !codexEnv.ContainsKey("GROQ_API_KEY") && !codexEnv.ContainsKey("FEATHER_PLANNER_KEY"), test, "CodexClient child env leaked API keys");
         VerifySyntheticTileReader(test);
