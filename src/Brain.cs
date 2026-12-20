@@ -293,21 +293,6 @@ public sealed class Brain
             QuitRequested?.Invoke();
             return;
         }
-        if (final && IsByeText(initial))
-        {
-            if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
-            StopAll();
-            if (Actions.ForegroundWindowOverride == null)
-                AnnotationBoard.I?.ShowResponse("Paused.");
-            return;
-        }
-        if (final && IsStopText(initial))
-        {
-            if (AgentLoop.WaitingForApproval) AgentLoop.TryAnswerApproval(false);
-            StopAll();
-            return;
-        }
-
         // Voice approval / rejection while a high-risk click is paused under the orb.
         if (final && AgentLoop.WaitingForApproval)
         {
@@ -318,13 +303,16 @@ public sealed class Brain
                 MarkLocalAction();
                 return;
             }
-            if (bare is "no" or "deny" or "reject" or "dont" or "don't" or "abort")
+            if (bare is "no" or "deny" or "reject" or "dont" or "don't" or "abort" or "cancel")
             {
                 AgentLoop.TryAnswerApproval(false);
                 MarkLocalAction();
                 return;
             }
         }
+        // Only pressing Esc twice stops/pauses Feather; ignore bare spoken stop/bye phrases completely
+        // (conditional phrases like "stop when you reach 1000" fail IsStopText and still route normally).
+        if (IsByeText(initial) || IsStopText(initial)) return;
 
         // Live mid-run voice steering: while AgentLoop is running, only steer on directed commands, corrections,
         // stop-conditions, or questions about Feather — never let filler/ghost/background speech pivot the run.

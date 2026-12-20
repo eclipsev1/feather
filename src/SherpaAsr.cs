@@ -1354,8 +1354,7 @@ public sealed class SherpaAsr : IDisposable
             "go back" or "go forward" or "refresh" or "reload" or "find" or "zoom in" or "zoom out" or "reset zoom" or
             "full screen" or "fullscreen" or "undo" or "undo that" or "copy" or "paste" or "select all" or
             "enter" or "press enter" or "escape" or "esc" or
-            "stop" or "stop it" or "stop now" or "stop playing" or "cancel" or "abort" or "pause" or "pause listening" or
-            "bye" or "bye feather" or "goodbye" or "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode")
+            "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode")
             return true;
         if (matchesKnownApp != null)
         {

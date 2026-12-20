@@ -400,7 +400,11 @@ static class CommandChecks
         var byeBrain = new Brain(null);
         byeBrain.Stopped += () => byeStopped = true;
         byeBrain.InjectHeard("Can you stop?", false);
-        Check(!byeStopped, test, "partial 'Can you stop?' stopped prematurely");
+        Check(!byeStopped, test, "partial 'Can you stop?' stopped Feather");
+        byeBrain.InjectHeard("Can you stop?", true);
+        Check(!byeStopped, test, "spoken 'Can you stop?' should not stop Feather (Esc twice only)");
+        byeBrain.InjectHeard("Stop it.", true);
+        Check(!byeStopped, test, "spoken 'Stop it.' should not stop Feather (Esc twice only)");
         byeBrain.InjectHeard("Can you stop when you reach score 2000?", true);
         Check(!byeStopped, test, "conditional stop phrase stopped Feather");
         byeBrain.InjectHeard("Stop at 2000.", true);
@@ -410,12 +414,7 @@ static class CommandChecks
         byeBrain.InjectHeard("Can you say bye when you hit 2000?", true);
         Check(!byeStopped, test, "'say bye when' paused Feather");
         byeBrain.InjectHeard("Bye, Father.", true);
-        Check(byeStopped, test, "Bye, Father did not pause Feather");
-        bool stopStopped = false;
-        var stopBrain = new Brain(null);
-        stopBrain.Stopped += () => stopStopped = true;
-        stopBrain.InjectHeard("Can you stop?", true);
-        Check(stopStopped, test, "final 'Can you stop?' did not stop Feather");
+        Check(!byeStopped, test, "spoken 'Bye, Father.' should not pause Feather (Esc twice only)");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
 
