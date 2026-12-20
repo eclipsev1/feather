@@ -12,6 +12,7 @@ internal static class UiaBridge
         public string Type = "";
         public int X, Y, W, H;
         public bool Enabled;
+        public int[] RuntimeId;
     }
 
     static readonly HashSet<string> HighRisk = new(StringComparer.OrdinalIgnoreCase)
@@ -104,17 +105,90 @@ internal static class UiaBridge
                 if (cx < vs.Left || cy < vs.Top || cx > vs.Right || cy > vs.Bottom) continue;
                 string typeName = type.ProgrammaticName.Replace("ControlType.", "");
                 if (!seen.Add($"{typeName}|{name}|{cx / 12}|{cy / 12}")) continue;
+                int[] rid = null;
+                try { rid = e.GetRuntimeId(); } catch { }
                 list.Add(new ElementInfo
                 {
                     Name = name,
                     Type = typeName,
                     X = rx, Y = ry, W = rw, H = rh,
-                    Enabled = true
+                    Enabled = true,
+                    RuntimeId = rid
                 });
             }
             catch { }
         }
         return list;
+    }
+
+    internal static async Task<bool> TryInvokeElementAsync(IntPtr foreground, ElementInfo el, CancellationToken ct = default)
+    {
+        if (el?.RuntimeId == null || el.RuntimeId.Length == 0 || IsHighRisk(el.Name)) return false;
+        ct.ThrowIfCancellationRequested();
+        return await Task.Run(() => OnMta(() => InvokeElementCore(foreground, el.RuntimeId), 240, ct), ct).ConfigureAwait(false);
+    }
+
+    static bool InvokeElementCore(IntPtr foreground, int[] runtimeId)
+    {
+        if (GetForegroundWindow() != foreground) return false;
+        var el = FindByRuntimeId(foreground, runtimeId);
+        if (el == null) return false;
+        try
+        {
+            if (el.Current.IsOffscreen || !el.Current.IsEnabled || el.Current.IsPassword || IsHighRisk(el.Current.Name ?? ""))
+                return false;
+            if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object inv)) { ((InvokePattern)inv).Invoke(); return true; }
+            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object tog)) { ((TogglePattern)tog).Toggle(); return true; }
+            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object sel)) { ((SelectionItemPattern)sel).Select(); return true; }
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object exp))
+            {
+                var p = (ExpandCollapsePattern)exp;
+                if (p.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) p.Expand();
+                else p.Collapse();
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    internal static async Task<bool> TrySetElementValueAsync(IntPtr foreground, ElementInfo el, string text, CancellationToken ct = default)
+    {
+        if (el?.RuntimeId == null || el.RuntimeId.Length == 0 || text == null) return false;
+        ct.ThrowIfCancellationRequested();
+        return await Task.Run(() => OnMta(() => SetValueCore(foreground, el.RuntimeId, text), 240, ct), ct).ConfigureAwait(false);
+    }
+
+    static bool SetValueCore(IntPtr foreground, int[] runtimeId, string text)
+    {
+        if (GetForegroundWindow() != foreground) return false;
+        var el = FindByRuntimeId(foreground, runtimeId);
+        if (el == null) return false;
+        try
+        {
+            if (el.Current.IsOffscreen || !el.Current.IsEnabled || el.Current.IsPassword) return false;
+            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out object valPat))
+            {
+                var vp = (ValuePattern)valPat;
+                if (vp.Current.IsReadOnly) return false;
+                try { el.SetFocus(); } catch { }
+                vp.SetValue(text);
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    static AutomationElement FindByRuntimeId(IntPtr foreground, int[] runtimeId)
+    {
+        try
+        {
+            var root = AutomationElement.FromHandle(foreground);
+            if (root == null) return null;
+            return root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.RuntimeIdProperty, runtimeId));
+        }
+        catch { return null; }
     }
 
     internal static async Task<bool> ClickByNameAsync(IntPtr foreground, string name, CancellationToken ct = default)

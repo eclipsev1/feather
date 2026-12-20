@@ -325,6 +325,12 @@ static class CommandChecks
         Check(Brain.HasSpeedPhrase("Go lightning mode, play it as fast as you can."), test, "HasSpeedPhrase failed");
         var rOrder = AgentLoop.BuildReflexOrder(new[] { "left", "right", "up", "down" });
         Check(rOrder.Length == 4 && rOrder[0] == "left" && (rOrder[1] is "up" or "down"), test, "BuildReflexOrder must prioritize orthogonal pair first");
+        var cmdPlan = AgentLoop.ParsePlan("press #4\ntype #3 \"hello\"\npress ctrl+l\ninspect 100 100 400 300\ndone \"ok\"");
+        Check(cmdPlan != null && cmdPlan.Steps.Count == 4 && cmdPlan.Steps[0].Action == "click_id" && cmdPlan.Steps[0].Id == 4 &&
+              cmdPlan.Steps[1].Action == "type_id" && cmdPlan.Steps[1].Text == "hello" &&
+              cmdPlan.Steps[2].Action == "press" && cmdPlan.Steps[2].Key == "ctrl+l" &&
+              cmdPlan.Steps[3].Action == "inspect", test, "ParseCommandLines failed");
+        Check(UiaBridge.IsHighRisk("Delete file"), test, "HighRisk guard must block Delete");
         VerifySyntheticTileReader(test);
         Check(UiaBridge.MatchLabelScore("zink", "zinc") >= 60, test, "UIA 1-char homophone zinc/zink failed");
         Check(UiaBridge.MatchLabelScore("search", "address and search bar") == 0, test, "taskbar Search must not match browser address bar");

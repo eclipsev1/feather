@@ -48,6 +48,8 @@ internal static class AgentLoop
         "Batch 1-4 confident steps in \"steps\" (e.g. click input then type), OR output one action.\n" +
         "Actions:\n" +
         "{\"action\":\"click_id\",\"id\":4}\n" +
+        "{\"action\":\"type_id\",\"id\":3,\"text\":\"text\"}\n" +
+        "{\"action\":\"inspect\",\"target\":\"x,y,w,h (0-1000 zoom crop)\"}\n" +
         "{\"action\":\"click\",\"target\":\"element name\"}\n" +
         "{\"action\":\"double_click\",\"target\":\"element name\"}\n" +
         "{\"action\":\"right_click\",\"target\":\"element name\"}\n" +
@@ -211,6 +213,7 @@ internal static class AgentLoop
         var deadArrowKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var lastArrowKeys = new List<string>(4);
         bool lastBatchWasArrows = false;
+        Rectangle? pendingInspectCrop = null;
 
         string modeLabel = mode == RunMode.Continuous ? "Running until you stop" : "Working on";
         if (Actions.ForegroundWindowOverride == null)
@@ -264,7 +267,24 @@ internal static class AgentLoop
                 using Bitmap shot = Actions.CaptureScreen();
                 byte[] beforeThumb = DownsampleGray(shot);
                 int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 896;
-                byte[] jpeg = LiveContext.EncodeJpeg(shot, imgWidth, lastBatchWasArrows ? 66 : 76);
+                byte[] jpeg;
+                string inspectNote = "";
+                if (pendingInspectCrop is Rectangle ir && ir.Width >= 20 && ir.Height >= 20)
+                {
+                    var clamped = Rectangle.Intersect(ir, new Rectangle(0, 0, shot.Width, shot.Height));
+                    if (clamped.Width >= 20 && clamped.Height >= 20)
+                    {
+                        using var zoomed = shot.Clone(clamped, shot.PixelFormat);
+                        jpeg = LiveContext.EncodeJpeg(zoomed, Math.Min(896, Math.Max(480, clamped.Width)), 84);
+                        inspectNote = $"ZOOMED CROP attached: region ({clamped.X},{clamped.Y},{clamped.Width}x{clamped.Height}) of {shot.Width}x{shot.Height}.\n";
+                    }
+                    else jpeg = LiveContext.EncodeJpeg(shot, imgWidth, lastBatchWasArrows ? 66 : 76);
+                    pendingInspectCrop = null;
+                }
+                else
+                {
+                    jpeg = LiveContext.EncodeJpeg(shot, imgWidth, lastBatchWasArrows ? 66 : 76);
+                }
                 string title = SanitizeLine(await titleTask.ConfigureAwait(false), 90);
                 List<UiaBridge.ElementInfo> uiElements = await elementsTask.ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
@@ -281,6 +301,8 @@ internal static class AgentLoop
                     userSb.Append("Note: ").Append(scratchpad).Append('\n');
                 if (lastDiscovery.Length > 0)
                     userSb.Append("Discovery: ").Append(lastDiscovery).Append('\n');
+                if (inspectNote.Length > 0)
+                    userSb.Append(inspectNote);
                 if (pendingVerify)
                     userSb.Append("VERIFY: Previous step reported done. Inspect the screenshot carefully. Output verified:true ONLY if the whole user request is complete; otherwise take the next step.\n");
                 if (deadArrowKeys.Count > 0)
@@ -425,26 +447,107 @@ internal static class AgentLoop
                                     }
                                 }
                                 var safePt = SafeElementClickPoint(el);
-                                if (safePt == null)
+                                bool invoked = false;
+                                if (!pointOnly && Actions.ForegroundWindowOverride == null &&
+                                    el.Type is "Button" or "CheckBox" or "RadioButton" or "MenuItem" or "TabItem" or "Hyperlink" or "ListItem" or "TreeItem")
                                 {
-                                    consecutiveFailures++;
-                                    Program.Log($"agent skipped feather orb click_id [{act.Id}] '{Clip(el.Name, 32)}'");
-                                    AddHistory(recentHistory, $"{executedCount}) skipped feather orb — use ctrl+l or another element");
-                                    stopBatchForFreshFrame = true;
-                                    break;
+                                    invoked = await UiaBridge.TryInvokeElementAsync(foreground, el, sct).ConfigureAwait(false);
                                 }
-                                int cx = safePt.Value.x, cy = safePt.Value.y;
-                                FeatherCursor.Pulse((pointOnly ? "Here: " : "Clicking ") + Clip(el.Name, 16), 1100, fast);
-                                Actions.GlideTo(cx, cy, fast ? 50 : 105, sct);
-                                if (!pointOnly) Actions.ClickAt(cx, cy, false, 1, sct);
-                                Overlay.I?.Annotate(cx, cy);
-                                Program.Log($"pointer {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 32)}' -> ({cx},{cy})");
+                                if (invoked)
+                                {
+                                    if (safePt != null) Overlay.I?.Annotate(safePt.Value.x, safePt.Value.y);
+                                    FeatherCursor.Pulse("Clicking " + Clip(el.Name, 16), 900, fastRun);
+                                    Program.Log($"pointer uia-invoke [{act.Id}] '{Clip(el.Name, 32)}'");
+                                }
+                                else
+                                {
+                                    if (safePt == null)
+                                    {
+                                        consecutiveFailures++;
+                                        Program.Log($"agent skipped feather orb click_id [{act.Id}] '{Clip(el.Name, 32)}'");
+                                        AddHistory(recentHistory, $"{executedCount}) skipped feather orb — use ctrl+l or another element");
+                                        stopBatchForFreshFrame = true;
+                                        break;
+                                    }
+                                    int cx = safePt.Value.x, cy = safePt.Value.y;
+                                    FeatherCursor.Pulse((pointOnly ? "Here: " : "Clicking ") + Clip(el.Name, 16), 1100, fastRun);
+                                    Actions.GlideTo(cx, cy, fastRun ? 50 : 105, sct);
+                                    if (!pointOnly) Actions.ClickAt(cx, cy, false, 1, sct);
+                                    Overlay.I?.Annotate(cx, cy);
+                                    Program.Log($"pointer {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 32)}' -> ({cx},{cy})");
+                                }
                                 anyAction = true;
                                 batchMutated |= !pointOnly;
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 22)}'");
-                                if (!pointOnly) await Task.Delay(fast ? 45 : 80, sct).ConfigureAwait(false);
+                                if (!pointOnly) await Task.Delay(fastRun ? 45 : 80, sct).ConfigureAwait(false);
+                                break;
+                            }
+                            case "type_id":
+                            {
+                                if (string.IsNullOrEmpty(act.Text)) { AddHistory(recentHistory, $"{executedCount}) empty text"); break; }
+                                if (!userAskedType)
+                                {
+                                    const string clarify = "Did you want me to type that, or do something else?";
+                                    RecordTurn(goal, clarify);
+                                    AnnotationBoard.I?.ShowResponse(clarify);
+                                    return clarify;
+                                }
+                                if (act.Id < 1 || act.Id > uiElements.Count)
+                                {
+                                    AddHistory(recentHistory, $"{executedCount}) invalid id {act.Id}");
+                                    stopBatchForFreshFrame = true;
+                                    break;
+                                }
+                                var el = uiElements[act.Id - 1];
+                                bool setOk = Actions.ForegroundWindowOverride == null &&
+                                             await UiaBridge.TrySetElementValueAsync(foreground, el, act.Text, sct).ConfigureAwait(false);
+                                if (!setOk)
+                                {
+                                    var safePt = SafeElementClickPoint(el);
+                                    if (safePt == null)
+                                    {
+                                        consecutiveFailures++;
+                                        AddHistory(recentHistory, $"{executedCount}) skipped feather orb type_id [{act.Id}]");
+                                        stopBatchForFreshFrame = true;
+                                        break;
+                                    }
+                                    Actions.GlideTo(safePt.Value.x, safePt.Value.y, fastRun ? 45 : 95, sct);
+                                    Actions.ClickAt(safePt.Value.x, safePt.Value.y, false, 1, sct);
+                                    Actions.TypeText(act.Text, 0, sct);
+                                    if (Regex.IsMatch(el.Name, @"address|search", RegexOptions.IgnoreCase)) focusedAddressBar = true;
+                                }
+                                else if (Regex.IsMatch(el.Name, @"address|search", RegexOptions.IgnoreCase)) focusedAddressBar = true;
+                                Program.Log($"agent type_id [{act.Id}] uia={setOk} '{Clip(el.Name, 24)}'");
+                                anyAction = true;
+                                batchMutated = true;
+                                typedInBatch = true;
+                                consecutiveFailures = 0;
+                                idleSw.Restart();
+                                AddHistory(recentHistory, $"{executedCount}) type_id [{act.Id}] '{Clip(act.Text, 24)}'");
+                                await Task.Delay(fastRun ? 40 : 80, sct).ConfigureAwait(false);
+                                break;
+                            }
+                            case "inspect":
+                            {
+                                var parts = Regex.Matches(act.Target ?? "", @"\d+");
+                                if (parts.Count >= 4 &&
+                                    int.TryParse(parts[0].Value, out int ix) &&
+                                    int.TryParse(parts[1].Value, out int iy) &&
+                                    int.TryParse(parts[2].Value, out int iw) &&
+                                    int.TryParse(parts[3].Value, out int ih))
+                                {
+                                    bool norm = ix <= 1000 && iy <= 1000 && iw <= 1000 && ih <= 1000 && (ix + iw <= 1005) && (iy + ih <= 1005);
+                                    int px = norm ? ix * shot.Width / 1000 : ix;
+                                    int py = norm ? iy * shot.Height / 1000 : iy;
+                                    int pw = norm ? iw * shot.Width / 1000 : iw;
+                                    int ph = norm ? ih * shot.Height / 1000 : ih;
+                                    pendingInspectCrop = new Rectangle(px, py, Math.Max(40, pw), Math.Max(40, ph));
+                                    AddHistory(recentHistory, $"{executedCount}) inspect ({px},{py},{pw}x{ph})");
+                                    stopBatchForFreshFrame = true;
+                                }
+                                else AddHistory(recentHistory, $"{executedCount}) invalid inspect rect");
                                 break;
                             }
                             case "click":
@@ -1170,8 +1273,49 @@ internal static class AgentLoop
             }
             catch { }
         }
-        return salvaged.Count > 0 ? new TurnPlan(TrimRepeatedKeys(salvaged), "", "", false) : null;
+        if (salvaged.Count > 0) return new TurnPlan(TrimRepeatedKeys(salvaged), "", "", false);
+        return ParseCommandLines(s);
     }
+
+    // Fallback parser for compact Freefall-style single-line commands (e.g. "press #4", "type \"hi\"", "press ctrl+l").
+    internal static TurnPlan ParseCommandLines(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var steps = new List<StepAction>();
+        string doneSummary = "";
+        foreach (string rawLine in raw.Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#') || line.StartsWith("//")) continue;
+            Match m;
+            if ((m = Regex.Match(line, @"^(?:press|click|focus)\s+#(\d+)$", RegexOptions.IgnoreCase)).Success && int.TryParse(m.Groups[1].Value, out int cid))
+                steps.Add(new StepAction("click_id", "", "", "", "", "", "", 0, cid, false));
+            else if ((m = Regex.Match(line, @"^type\s+#(\d+)\s+""((?:[^""\\]|\\.)*)""$", RegexOptions.IgnoreCase)).Success && int.TryParse(m.Groups[1].Value, out int tid))
+                steps.Add(new StepAction("type_id", "", UnescapeCmd(m.Groups[2].Value), "", "", "", "", 0, tid, false));
+            else if ((m = Regex.Match(line, @"^type\s+""((?:[^""\\]|\\.)*)""$", RegexOptions.IgnoreCase)).Success)
+                steps.Add(new StepAction("type", "", UnescapeCmd(m.Groups[1].Value), "", "", "", "", 0, 0, false));
+            else if ((m = Regex.Match(line, @"^press\s+([a-z0-9_+]+)$", RegexOptions.IgnoreCase)).Success)
+                steps.Add(new StepAction("press", "", "", m.Groups[1].Value.ToLowerInvariant(), "", "", "", 0, 0, false));
+            else if ((m = Regex.Match(line, @"^open\s+""([^""]+)""$", RegexOptions.IgnoreCase)).Success)
+                steps.Add(new StepAction("open", m.Groups[1].Value.Trim(), "", "", "", "", "", 0, 0, false));
+            else if ((m = Regex.Match(line, @"^scroll\s+(up|down)\b", RegexOptions.IgnoreCase)).Success)
+                steps.Add(new StepAction("scroll", "", "", "", m.Groups[1].Value.ToLowerInvariant(), "", "", 0, 0, false));
+            else if ((m = Regex.Match(line, @"^inspect\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)$", RegexOptions.IgnoreCase)).Success)
+                steps.Add(new StepAction("inspect", $"{m.Groups[1].Value},{m.Groups[2].Value},{m.Groups[3].Value},{m.Groups[4].Value}", "", "", "", "", "", 0, 0, false));
+            else if ((m = Regex.Match(line, @"^say\s+""((?:[^""\\]|\\.)*)""$", RegexOptions.IgnoreCase)).Success)
+                steps.Add(new StepAction("say", "", UnescapeCmd(m.Groups[1].Value), "", "", "", "", 0, 0, false));
+            else if ((m = Regex.Match(line, @"^done(?:\s+""((?:[^""\\]|\\.)*)"")?$", RegexOptions.IgnoreCase)).Success)
+            {
+                string sum = m.Groups[1].Success ? UnescapeCmd(m.Groups[1].Value) : "Done.";
+                doneSummary = sum;
+                steps.Add(new StepAction("done", "", "", "", "", sum, "", 0, 0, false));
+            }
+            if (steps.Count >= MaxBatchActions * 2) break;
+        }
+        return steps.Count > 0 ? new TurnPlan(TrimRepeatedKeys(steps), doneSummary, "", false) : null;
+    }
+
+    static string UnescapeCmd(string s) => s.Replace("\\\"", "\"").Replace("\\n", "\n").Replace("\\t", "\t").Replace("\\\\", "\\");
 
     static List<StepAction> TrimRepeatedKeys(List<StepAction> steps)
     {

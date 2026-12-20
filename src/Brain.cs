@@ -695,19 +695,24 @@ public sealed class Brain
         if (t == "select all") { FireQuick("key:all", "select all", _ => Actions.SelectAll(), direct); return; }
         if (t == "enter" || t == "press enter") { FireQuick("key:enter", "press enter", _ => Actions.Enter(), direct); return; }
         if (t == "escape" || t == "cancel that" || t == "esc") { FireQuick("key:esc", "press escape", _ => Actions.Escape(), direct); return; }
-        if (Regex.IsMatch(t, @"^(?:open\s+)?(?:a\s+)?new\s+tab$")) { FireQuick("key:newtab", "new tab", _ => Actions.PressKey("ctrl+t"), direct); return; }
-        if (Regex.IsMatch(t, @"^(?:reopen|restore)\s+(?:the\s+|last\s+)?tab$")) { FireQuick("key:reopentab", "reopen tab", _ => Actions.PressKey("ctrl+shift+t"), direct); return; }
-        if (Regex.IsMatch(t, @"^(?:go\s+back|navigate\s+back|back\s+a\s+page)$")) { FireQuick("key:back", "go back", _ => Actions.PressKey("alt+left"), direct); return; }
-        if (Regex.IsMatch(t, @"^(?:go\s+forward|navigate\s+forward|forward\s+a\s+page)$")) { FireQuick("key:fwd", "go forward", _ => Actions.PressKey("alt+right"), direct); return; }
-        if (Regex.IsMatch(t, @"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?(?:page|tab))?$")) { FireQuick("key:refresh", "refresh", _ => Actions.PressKey("ctrl+r"), direct); return; }
-        if (Regex.IsMatch(t, @"^zoom\s+in$")) { FireQuick("key:zoomin", "zoom in", _ => Actions.PressKey("ctrl+="), direct); return; }
-        if (Regex.IsMatch(t, @"^zoom\s+out$")) { FireQuick("key:zoomout", "zoom out", _ => Actions.PressKey("ctrl+-"), direct); return; }
+        bool inBrowser = Actions.ForegroundWindowOverride != null || Actions.IsBrowserWindow(Actions.ForegroundWindow());
+        if (inBrowser && Regex.IsMatch(t, @"^(?:open\s+)?(?:a\s+)?new\s+tab$")) { FireQuick("key:newtab", "new tab", _ => Actions.PressKey("ctrl+t"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:reopen|restore)\s+(?:the\s+|last\s+)?tab$")) { FireQuick("key:reopentab", "reopen tab", _ => Actions.PressKey("ctrl+shift+t"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?next\s+tab$")) { FireQuick("key:nexttab", "next tab", _ => Actions.PressKey("ctrl+tab"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(?:prev(?:ious)?|last)\s+tab$")) { FireQuick("key:prevtab", "previous tab", _ => Actions.PressKey("ctrl+shift+tab"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:go\s+back|navigate\s+back|back\s+a\s+page)$")) { FireQuick("key:back", "go back", _ => Actions.PressKey("alt+left"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:go\s+forward|navigate\s+forward|forward\s+a\s+page)$")) { FireQuick("key:fwd", "go forward", _ => Actions.PressKey("alt+right"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?(?:page|tab))?$")) { FireQuick("key:refresh", "refresh", _ => Actions.PressKey("ctrl+r"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:find(?:\s+(?:on|in)\s+(?:this\s+|the\s+)?page)?|(?:open|show)\s+(?:the\s+)?find(?:\s+bar)?)$")) { FireQuick("key:find", "find", _ => Actions.PressKey("ctrl+f"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^zoom\s+in$")) { FireQuick("key:zoomin", "zoom in", _ => Actions.PressKey("ctrl+="), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^zoom\s+out$")) { FireQuick("key:zoomout", "zoom out", _ => Actions.PressKey("ctrl+-"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:reset\s+zoom|zoom\s+reset)$")) { FireQuick("key:zoomreset", "reset zoom", _ => Actions.PressKey("ctrl+0"), direct); return; }
         if (Regex.IsMatch(t, @"^(?:(?:go|make\s+it|put\s+it|exit)\s+)?full\s*screen(?:\s+(?:it|this|that|the\s+(?:game|page|video|window)))?$")) { FireQuick("key:fullscreen", "fullscreen", _ => Actions.PressKey("f11"), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+(?:down|a\s+bit\s+down)$")) { FireQuick("scroll:down", "scroll down", _ => Actions.Scroll(-480), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+(?:up|a\s+bit\s+up)$")) { FireQuick("scroll:up", "scroll up", _ => Actions.Scroll(480), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+to\s+(?:the\s+)?top$")) { FireQuick("key:top", "top", _ => Actions.Tap(0x24), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+to\s+(?:the\s+)?bottom$")) { FireQuick("key:bottom", "bottom", _ => Actions.Tap(0x23), direct); return; }
-        if (Regex.IsMatch(t, @"^(?:show|switch\s+to|focus)\s+(?:the\s+)?address\s+bar$")) { FireQuick("key:addr", "address bar", _ => Actions.PressKey("ctrl+l"), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^(?:show|switch\s+to|focus)\s+(?:the\s+)?address\s+bar$")) { FireQuick("key:addr", "address bar", _ => Actions.PressKey("ctrl+l"), direct); return; }
         if (Regex.IsMatch(t, @"^(?:undo|undo that|delete what you (?:just )?typed)$"))
         {
             FireQuick("key:undo", "undo", _ => Actions.Chord(0x11, 0x5A), direct);
