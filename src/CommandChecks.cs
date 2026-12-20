@@ -325,6 +325,7 @@ static class CommandChecks
         Check(Brain.HasSpeedPhrase("Go lightning mode, play it as fast as you can."), test, "HasSpeedPhrase failed");
         var rOrder = AgentLoop.BuildReflexOrder(new[] { "left", "right", "up", "down" });
         Check(rOrder.Length == 4 && rOrder[0] == "left" && (rOrder[1] is "up" or "down"), test, "BuildReflexOrder must prioritize orthogonal pair first");
+        VerifySyntheticTileReader(test);
         Check(UiaBridge.MatchLabelScore("zink", "zinc") >= 60, test, "UIA 1-char homophone zinc/zink failed");
         Check(UiaBridge.MatchLabelScore("search", "address and search bar") == 0, test, "taskbar Search must not match browser address bar");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "") == "", test, "uncorroborated cliche was not dropped");
@@ -427,6 +428,63 @@ static class CommandChecks
         Check(ranked[0].Url == "https://www.youtube.com/watch?v=abc123", test, "ranking failed: top=" + ranked[0].Url);
         string apiJson = "{\"choices\":[{\"message\":{\"content\":\"{\\\"action\\\":\\\"done\\\",\\\"verified\\\":true}\"}}]}";
         Check(Model.ParseOpenAiContent(apiJson).Contains("verified", StringComparison.Ordinal), test, "OpenAI response parse failed");
+    }
+
+    static void VerifySyntheticTileReader(string test)
+    {
+        VisualTileReader.ResetCache();
+        int[] expected = { 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 0, 0, 0, 0, 0 };
+        var palette = new Dictionary<int, (Color Bg, Color Fg)>
+        {
+            [0] = (Color.FromArgb(205, 193, 180), Color.Transparent),
+            [2] = (Color.FromArgb(238, 228, 218), Color.FromArgb(119, 110, 101)),
+            [4] = (Color.FromArgb(237, 224, 200), Color.FromArgb(119, 110, 101)),
+            [8] = (Color.FromArgb(242, 177, 121), Color.White),
+            [16] = (Color.FromArgb(245, 149, 99), Color.White),
+            [32] = (Color.FromArgb(246, 124, 95), Color.White),
+            [64] = (Color.FromArgb(246, 94, 59), Color.White),
+            [128] = (Color.FromArgb(237, 207, 114), Color.White),
+            [256] = (Color.FromArgb(237, 204, 97), Color.White),
+            [512] = (Color.FromArgb(237, 200, 80), Color.White),
+            [1024] = (Color.FromArgb(237, 197, 63), Color.White),
+            [2048] = (Color.FromArgb(237, 194, 46), Color.White),
+        };
+        using var bmp = new Bitmap(1280, 720, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(250, 248, 239));
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            const int bx = 400, by = 120, cell = 104, gap = 14;
+            int bw = cell * 4 + gap * 5;
+            using var frameBrush = new SolidBrush(Color.FromArgb(187, 173, 160));
+            g.FillRectangle(frameBrush, bx, by, bw, bw);
+            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            for (int r = 0; r < 4; r++)
+            {
+                for (int c = 0; c < 4; c++)
+                {
+                    int v = expected[r * 4 + c];
+                    var (bg, fg) = palette[v];
+                    var rect = new Rectangle(bx + gap + c * (cell + gap), by + gap + r * (cell + gap), cell, cell);
+                    using var cb = new SolidBrush(bg);
+                    g.FillRectangle(cb, rect);
+                    if (v > 0)
+                    {
+                        float em = v < 100 ? 38f : v < 1000 ? 30f : 24f;
+                        using var f = new Font("Segoe UI", em, FontStyle.Bold);
+                        using var fb = new SolidBrush(fg);
+                        g.DrawString(v.ToString(), f, fb, rect, sf);
+                    }
+                }
+            }
+        }
+        var read = VisualTileReader.TryReadBoardAsync(bmp, CancellationToken.None).GetAwaiter().GetResult();
+        Check(read != null, test, "VisualTileReader failed to detect/read synthetic 4x4 grid");
+        for (int i = 0; i < 16; i++)
+            Check(read.Value.Board[i] == expected[i], test, $"VisualTileReader cell {i}: expected {expected[i]}, got {read.Value.Board[i]}");
+        int move = TilePlayer.ChooseMove(read.Value.Board, fast: true, out _);
+        Check(move >= 0, test, "TilePlayer returned no move on synthetic board");
+        VisualTileReader.ResetCache();
     }
 
     static void WaitIdle(Brain brain, string test)
