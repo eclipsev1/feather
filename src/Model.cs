@@ -377,20 +377,29 @@ public static class Model
                     new { type = "text", text = user },
                     new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg), detail = "low" } },
                 };
-            object body = jsonFormat
-                ? new
+            string reasoningEffort = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_REASONING") ?? "none").Trim().ToLowerInvariant();
+            object body;
+            if (jsonFormat)
+            {
+                var dict = new Dictionary<string, object>
                 {
-                    model,
-                    temperature = 0,
-                    max_tokens = 110,
-                    response_format = new { type = "json_object" },
-                    messages = new object[]
+                    ["model"] = model,
+                    ["temperature"] = 0,
+                    ["max_tokens"] = 120,
+                    ["response_format"] = new { type = "json_object" },
+                    ["messages"] = new object[]
                     {
                         new { role = "system", content = system },
                         new { role = "user", content = userContent },
                     },
-                }
-                : new
+                };
+                if (reasoningEffort.Length > 0 && reasoningEffort != "default")
+                    dict["reasoning_effort"] = reasoningEffort;
+                body = dict;
+            }
+            else
+            {
+                body = new
                 {
                     model,
                     temperature = 0.2,
@@ -401,6 +410,7 @@ public static class Model
                         new { role = "user", content = userContent },
                     },
                 };
+            }
             using var req = new HttpRequestMessage(HttpMethod.Post, url)
             {
                 Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
