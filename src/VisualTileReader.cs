@@ -318,7 +318,7 @@ internal static class VisualTileReader
     static async Task<int[]> ReadCellsAsync(Bitmap shot, GridLayout layout, CancellationToken ct)
     {
         var board = new int[16];
-        var unknowns = new List<(int Index, int R, int G, int B, Bitmap Glyph)>();
+        var unknowns = new List<(int Index, int R, int G, int B, float Fg, int Bw, int Bh, Bitmap Glyph)>();
 
         try
         {
@@ -378,19 +378,24 @@ internal static class VisualTileReader
 
                     // Render isolated crisp black-on-white glyph bitmap for batched Windows OCR.
                     Bitmap glyph = RenderGlyphBinary(pixels, stride, gx0, gy0, gx1 - gx0 + 1, gy1 - gy0 + 1, mr, mg, mb);
-                    unknowns.Add((i, mr, mg, mb, glyph));
+                    unknowns.Add((i, mr, mg, mb, fg / (float)total, gx1 - gx0 + 1, gy1 - gy0 + 1, glyph));
                 }
             }
             finally { shot.UnlockBits(bd); }
 
             if (unknowns.Count > 0)
             {
-                var recognized = await OcrGlyphStripAsync(unknowns, ct).ConfigureAwait(false);
+                var (recognized, rawWords) = await OcrGlyphStripAsync(unknowns, ct).ConfigureAwait(false);
                 if (recognized == null) { LastFailure = "ocr-null"; return null; }
                 for (int u = 0; u < unknowns.Count; u++)
                 {
                     int val = recognized[u];
-                    if (!ValidTiles.Contains(val)) { LastFailure = $"bad-val({val})"; return null; }
+                    if (!ValidTiles.Contains(val))
+                    {
+                        var it = unknowns[u];
+                        LastFailure = $"bad-val({val} c={it.Index} rgb={it.R},{it.G},{it.B} fg={it.Fg:0.00} box={it.Bw}x{it.Bh} raw='{rawWords}')";
+                        return null;
+                    }
                     board[unknowns[u].Index] = val;
                     RememberColor(unknowns[u].R, unknowns[u].G, unknowns[u].B, val);
                 }
@@ -462,10 +467,10 @@ internal static class VisualTileReader
         return scaled;
     }
 
-    static async Task<int[]> OcrGlyphStripAsync(List<(int Index, int R, int G, int B, Bitmap Glyph)> items, CancellationToken ct)
+    static async Task<(int[] Values, string RawWords)> OcrGlyphStripAsync(List<(int Index, int R, int G, int B, float Fg, int Bw, int Bh, Bitmap Glyph)> items, CancellationToken ct)
     {
         var ocr = Engine.Value;
-        if (ocr == null) return null;
+        if (ocr == null) return (null, "");
 
         const int padX = 48, padY = 28, slotGap = 80;
         int totalW = padX * 2 + items.Sum(it => it.Glyph.Width) + Math.Max(0, items.Count - 1) * slotGap;
@@ -496,10 +501,12 @@ internal static class VisualTileReader
         ct.ThrowIfCancellationRequested();
 
         var values = new int[items.Count];
+        var rawTokens = new List<string>();
         foreach (var line in result.Lines)
         {
             foreach (var word in line.Words)
             {
+                rawTokens.Add(word.Text);
                 double wx = word.BoundingRect.X + word.BoundingRect.Width * 0.5;
                 int val = ParseTileToken(word.Text);
                 if (val <= 0) continue;
@@ -513,7 +520,9 @@ internal static class VisualTileReader
                 }
             }
         }
-        return values;
+        string raw = string.Join(",", rawTokens);
+        if (raw.Length > 80) raw = raw[..80];
+        return (values, raw);
     }
 
     internal static int ParseTileToken(string raw)

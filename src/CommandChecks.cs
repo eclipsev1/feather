@@ -366,6 +366,8 @@ static class CommandChecks
         Check(!AgentLoop.IsStandaloneSteer("use chrome instead"), test, "modifier hint should stay additive");
         var salvaged = AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down\"},{\"action\":\"press\",\"key\":\"down");
         Check(salvaged != null && salvaged.Steps.Count == 2 && salvaged.Steps[0].Key == "down", test, "truncated JSON step salvage failed");
+        var doneOnly = AgentLoop.ParsePlan("{\"done\":\"Opened Helium.\",\"verified\":true}");
+        Check(doneOnly != null && doneOnly.Steps.Count == 1 && doneOnly.Steps[0].Action == "done" && doneOnly.Verified, test, "done-only JSON parse failed");
         Check(Brain.StripSpeedPhrases("Play the game as fast as you can in lightning mode.") == "Play the game.", test, "StripSpeedPhrases failed");
         bool byeStopped = false;
         var byeBrain = new Brain(null);

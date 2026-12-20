@@ -1279,6 +1279,9 @@ internal static class AgentLoop
                 }
                 var single = ReadStep(root);
                 if (single != null) return new TurnPlan(new List<StepAction> { single }, "", note, verified || single.Verified);
+                string topDone = ReadStr(root, "done");
+                if (topDone.Length > 0)
+                    return new TurnPlan(new List<StepAction> { new StepAction("done", "", "", "", "", topDone, "", 0, 0, verified) }, topDone, note, verified);
             }
             catch { }
         }
