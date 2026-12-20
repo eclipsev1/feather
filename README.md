@@ -1,50 +1,89 @@
 <p align="center">
-  <img src="ui/assets/App.png" width="96" height="96" alt="Feather logo" />
+  <img src="reference/screens/banner.png" width="100%" alt="Feather — Local-first Windows desktop agent with Listening and golden Lightning modes" />
 </p>
-
-<h1 align="center">Feather</h1>
 
 <p align="center">
-  <strong>Fast, local-first personal desktop assistant for Windows.</strong><br />
-  Talk or type naturally — Feather sees your screen, clicks and types across any app, and keeps your data on your PC by default.
+  <strong>A fast, local-first personal desktop assistant for Windows.</strong><br />
+  Talk or type naturally — Feather sees your screen, clicks and types across any app, and keeps everything on your PC by default.
 </p>
 
-> **Early Beta:** Feather is in an **extremely early beta**. Bugs, rough edges, and occasional mishears are expected and are being actively fixed.
+<p align="center">
+  <a href="#install"><b>Install</b></a> &nbsp;·&nbsp;
+  <a href="#lightning-mode"><b>Lightning Mode</b></a> &nbsp;·&nbsp;
+  <a href="#how-it-works"><b>How It Works</b></a> &nbsp;·&nbsp;
+  <a href="#things-to-try"><b>Examples</b></a> &nbsp;·&nbsp;
+  <a href="#controls--safety"><b>Safety</b></a> &nbsp;·&nbsp;
+  <a href="#optional-backends"><b>Config</b></a>
+</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Status-Early%20Beta-F59E0B?style=flat-square" alt="Early Beta" />
-  <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/.NET-9.0-512BD4?style=flat-square&logo=dotnet" alt=".NET 9" />
-  <img src="https://img.shields.io/badge/Default-Local--First-2EA043?style=flat-square" alt="Local-First" />
-  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64" />
+  <img src="https://img.shields.io/badge/.NET-9.0-512BD4?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 9" />
+  <img src="https://img.shields.io/badge/Default-100%25%20Local-2EA043?style=flat-square" alt="Local-First" />
+  <img src="https://img.shields.io/badge/License-MIT-3B82F6?style=flat-square" alt="MIT License" />
 </p>
 
-<p align="center">
-  <img src="reference/screens/badge_listening.png" width="380" alt="Feather listening bar" />
-  &nbsp;
-  <img src="reference/screens/badge_lightning.png" width="380" alt="Feather golden Lightning mode bar" />
-</p>
+> **Early Beta:** Feather is in an **extremely early beta**. Bugs, rough edges, and occasional speech mishears are expected and are being actively fixed.
 
-## What Feather is
+---
 
-Feather is an open-source Windows desktop agent controlled by voice or text. It sits quietly at the top of your screen as a small floating orb, asks permission before recording your screen, and uses your apps directly through Windows UI Automation, keyboard shortcuts, and vision — without hardcoded per-site rules.
+## Why Feather?
 
-- **Local-first and private by default.** Speech recognition, memory, and screen inference run locally on your machine with zero telemetry. Cloud providers are strictly opt-in.
-- **No robot voice.** Replies show cleanly on a compact card right beneath the orb.
-- **General desktop control.** Works across browsers, chat apps, editors, settings, and games using live UI elements, vision, and fast local reflexes.
-- **Instant takeover.** Press `Esc` twice to pause immediately, say **"stop"** to cancel just the active task while staying listening, or move your mouse / hit a key to take back control.
+Feather sits quietly at the top of your screen as a sleek floating bar. Instead of brittle per-app scripts or mandatory cloud APIs, it combines **Windows UI Automation**, **smart StartApps launching**, **local dual-engine speech recognition**, **live vision**, and **fast keyboard/mouse reflexes** to control any desktop app or game.
+
+- **Local-first by default.** Speech recognition (Parakeet v2 + Silero VAD + optional local GPU Whisper), memory, OCR, and Ollama vision all stay on your PC with zero telemetry. External backends are strictly opt-in.
+- **No robot voice.** Replies appear on a minimal, text-only card directly below the floating bar — clean, quiet, and readable without clipping.
+- **Works across any app.** Launches installed apps dynamically via StartApps (including multi-word and slightly misheard names), resolves controls via Set-of-Mark + UI Automation, controls exact per-app audio via CoreAudio, and handles video seeking and browser tabs directly.
+- **Built for instant takeover.** Say `"stop"` to cancel just the active task, `"stop working"` to pause, press `Esc` twice as a hardware kill switch, or just move your mouse / hit a key.
+
+---
+
+## Lightning Mode
+
+Say **"turn on lightning mode"**, **"lightning mode"**, or **"as fast as you can"** — even in the middle of an active task — and Feather flips golden (`bar`, `droplet`, `meter`, `card`, and `cursor`) while cutting local pacing across every loop:
+
+| Mode | Visual Bar | Sliding-Grid Bursts | Action & Key Delays | Vision Frames |
+| :--- | :--- | :--- | :--- | :--- |
+| **Normal** | Pearl-blue on charcoal (`Listening`) | Up to `20` moves (`6` conditional), `[48, 72, 96] ms` poll | `45–85 ms` settle, `60–120 ms` glide | `1024 px q=78` (`512 q=60` arrows) |
+| **Lightning** | Burnished gold (`Lightning`) + sheen | Up to **`90`** moves (`16` conditional), **`[10, 18, 28] ms`** poll | **`10–22 ms`** settle, **`18–35 ms`** glide | **`768 px q=66`** (`480 q=54` arrows) |
+
+<sub>Cloud planner round-trips (when opted in) still set the external TTFT floor, while local reflexes, Parakeet `0 ms` fast-paths, and grid bursts run dramatically faster.</sub>
+
+---
 
 ## Things to try
 
-Speak normally or click the orb to type a command:
+Speak normally or click the Feather droplet to type quietly:
 
-1. **"Open Notepad and type hello"** — launches the app and types directly into it.
-2. **"Open a browser and go to the news"** — navigates inside the active browser instead of hijacking another window.
-3. **"Type it in there"** — understands context from the previous turn and targets the right input box visually.
-4. **"What's on my screen right now?"** — reads live UI labels plus a crisp screenshot and answers briefly under the orb.
-5. **"Play this game until score reaches 1000, then stop"** — runs fast local bursts and stops cleanly when the visible goal is met.
+| Say or type | What Feather does |
+| :--- | :--- |
+| `"Open Notepad and type hello"` | Launches the app and types directly inside it |
+| `"Open <installed app>"` | Searches taskbar/StartApps dynamically with fuzzy & compound matching |
+| `"Type it in there"` / `"Type in <site>"` | Targets the right input box visually instead of typing literally |
+| `"Turn volume to 10%"` / `"Mute this app"` | Sets master or active-app audio directly via CoreAudio |
+| `"Skip halfway in the video"` | Seeks via progress bar or player shortcuts instead of refusing |
+| `"Play this game until score reaches 500, then stop"` | Runs fast local `Continuous` bursts and checks the visible goal |
+| `"What's on my screen right now?"` | Reads exact UI labels + a crisp screenshot and answers briefly |
+| `"Turn on lightning mode"` / `"Normal speed"` | Flips golden high-speed mode on or off without dropping your task |
 
-Add **"lightning mode"**, **"turn on lightning mode"**, or **"as fast as you can"** to turn the entire bar golden and speed up local bursts, action delays, and loop pacing — even mid-task without canceling your current goal.
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+  Input["Voice / Typed Input"] --> ASR["Parakeet v2 + Silero VAD\n+ Local Whisper"]
+  ASR --> Brain["Brain Router\n(Fuzzy Cleanup & Smart Stop)"]
+  Brain --> Fast["Fast Paths\nStartApps · CoreAudio · Shortcuts"]
+  Brain --> Loop["Steerable AgentLoop\n(Command / Goal / Continuous)"]
+  Loop --> Perc["UIA Elements + Set-of-Mark\n+ OCR / Tile Reader"]
+  Perc --> Plan["Ollama Vision (Default)\nor Opt-in External Planner"]
+  Fast --> Act["SendInput + UIA Invoke\n+ Floating HUD Card"]
+  Plan --> Act
+```
+
+---
 
 ## Install
 
@@ -52,91 +91,112 @@ Add **"lightning mode"**, **"turn on lightning mode"**, or **"as fast as you can
 
 - **Windows 10 or 11 (x64, build 19041+)**
 - **[.NET 9 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)**
-- **[Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)** (already pre-installed on most Windows 11 PCs)
-- **[Ollama](https://ollama.com)** running on `http://127.0.0.1:11434`
+- **[Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)** (pre-installed on most Windows 11 PCs)
+- **[Ollama](https://ollama.com)** running locally on `http://127.0.0.1:11434`
 - **Recommended GPU:** ~8 GB VRAM if running local vision + GPU Whisper + Dexter-1 together (CPU fallback works, just slower)
 
 ### Quick start
 
 ```powershell
-# 1. Clone the repo
+# 1. Clone the repository
 git clone https://github.com/eclipsev1/feather.git
 cd feather
 
-# 2. Download default local models (and see optional GPU ASR / Dexter paths)
+# 2. Download default local models (plus optional GPU Whisper / Dexter paths)
 powershell -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
 
 # 3. Build Release
 dotnet build Lightning.csproj -c Release
 
-# 4. Run self-checks (no hardware or network needed)
-.\bin\Release\net9.0-windows10.0.19041.0\Feather.exe --self-test
+# 4. Run self-tests (logic, UIA, tile reader, ASR, safety guards)
+Start-Process -Wait -PassThru -NoNewWindow `
+  .\bin\Release\net9.0-windows10.0.19041.0\Feather.exe "--self-test"
 
 # 5. Launch Feather
 .\bin\Release\net9.0-windows10.0.19041.0\Feather.exe
 ```
 
-On first launch, Feather displays a dark permission dialog: **"Allow Feather to record your screen?"**. Click **Allow** (optionally check **Remember my choice**), and Feather is ready. To show that prompt again later, run:
+On first launch, Feather asks: **"Allow Feather to record your screen?"**. Click **Allow** (optionally **Remember my choice**). Reset that choice anytime with:
 
 ```powershell
 .\bin\Release\net9.0-windows10.0.19041.0\Feather.exe --reset-screen-consent
 ```
 
+<details>
+<summary>Preview the Settings Launcher</summary>
+<br />
+<p align="center">
+  <img src="reference/screens/launcher.png" width="320" alt="Feather settings launcher" />
+</p>
+</details>
+
+---
+
 ## Controls & Safety
 
 | Action | How |
-| --- | --- |
-| Stop current task | Say **"stop"** / **"stop playing"** / **"cancel"** (cancels only the active task and keeps listening; conditional goals like `"stop when score reaches 500"` pass through) |
-| Pause listening / kill switch | Say **"stop working"** / **"stop listening"** / **"bye"**, or press **`Esc` twice** anywhere |
-| Take back control mid-task | Move your mouse or press a key |
-| Type a command quietly | Click the orb |
-| Open menu / settings | Right-click the orb |
-| Approve / deny a risky click | Click the card, say **"confirm"** / **"cancel"**, or wait 30 s for auto-cancel |
-| Reset screen-recording choice | Launch with `--reset-screen-consent` |
+| :--- | :--- |
+| Cancel current task (stay listening) | Say **"stop"**, **"stop playing"**, or **"cancel"** *(conditional goals like `"stop when score reaches 500"` pass through)* |
+| Pause listening / kill switch | Say **"stop working"**, **"stop listening"**, or **"bye"** — or press **`Esc` twice** anywhere |
+| Take back control immediately | Move your mouse or press a key (`WM_INPUT` physical-input check) |
+| Type a command quietly | Click the Feather droplet |
+| Open settings / launcher | Right-click the floating bar |
+| Approve / deny a risky click | Say **"confirm"** or **"cancel"** within 30 s (auto-cancels if window changes) |
 
-Feather hides its own orb from screen captures (`SetWindowDisplayAffinity`), asks before high-risk actions, blocks unrequested Close/Reset/New Game/Restore popups, and never sends screenshots or mic audio anywhere unless you explicitly opt into an external backend.
+Feather excludes its own HUD from screen captures (`SetWindowDisplayAffinity`), redacts secrets/keys/Luhn card numbers from UI labels before sending context to any model (`PrivacyRedactor`), blocks unrequested Close/Reset/New Game/Restore clicks, and keeps screenshots and audio local unless you explicitly opt into an external backend.
 
-## Optional backends & configuration
+---
 
-Default setup uses **100% local Ollama + local ASR**. You can optionally override any piece with environment variables:
+## Optional Backends
+
+Default setup is **100% local Ollama + local ASR**. Override any component with environment variables:
 
 <details>
-<summary>Show all environment overrides</summary>
+<summary>Show all environment variables</summary>
 
 | Variable | Purpose |
-| --- | --- |
+| :--- | :--- |
 | `FEATHER_VISION_MODEL` / `FEATHER_PLANNER_MODEL` | Override local Ollama model tags |
-| `FEATHER_CODEX=1` | Optional read-only Codex Desktop app-server planner (`FEATHER_CODEX_MODEL`, `FEATHER_CODEX_EFFORT`) |
-| `FEATHER_EXTERNAL_CONTINUOUS=1` / `FEATHER_EXTERNAL_LIVE=1` | Allow continuous agent loops or live Q&A to use the configured external planner |
-| `FEATHER_PLANNER_KEY` / `FEATHER_PLANNER_URL` / `FEATHER_PLANNER_API_MODEL` | Optional OpenAI-compatible planner endpoint (falls back to local Ollama on error/timeout) |
-| `FEATHER_SILERO_VAD=0` | Disable Silero VAD (enabled by default for tighter speech endpoints) |
+| `FEATHER_CODEX=1` | Opt-in read-only Codex Desktop app-server planner (`FEATHER_CODEX_MODEL`, `FEATHER_CODEX_EFFORT`) |
+| `FEATHER_EXTERNAL_CONTINUOUS=1` / `FEATHER_EXTERNAL_LIVE=1` | Allow continuous loops or live Q&A to use the configured external planner |
+| `FEATHER_PLANNER_KEY` / `FEATHER_PLANNER_URL` / `FEATHER_PLANNER_API_MODEL` | Opt-in OpenAI-compatible planner endpoint (falls back to Ollama on error/timeout) |
+| `FEATHER_SILERO_VAD=0` | Disable Silero VAD (on by default for tighter speech endpoints) |
 | `FEATHER_LOCAL_WHISPER=0` | Disable local `whisper-server.exe` GPU backend |
 | `FEATHER_ASR_PROMPT` | Override the local ASR vocabulary hint |
-| `FEATHER_DEXTER=0` / `FEATHER_DEXTER_VARIANT=q8\|fp16` | Toggle or pick the optional Dexter-1 closed-loop pointer worker |
+| `FEATHER_DEXTER=0` / `FEATHER_DEXTER_VARIANT=q8\|fp16` | Toggle or select the optional Dexter-1 closed-loop pointer worker |
 | `FEATHER_GROQ=1` | Opt-in Groq Whisper fallback (`GROQ_API_KEY` or `%LOCALAPPDATA%\Lightning\groq.key`) |
 
 </details>
 
+---
+
 ## Troubleshooting
 
-- **Feather says it cannot capture the screen:** Run `Feather.exe --reset-screen-consent` and click **Allow**.
-- **Orb does not appear:** Make sure Microsoft Edge WebView2 Runtime is installed. Feather automatically falls back to its native badge orb if WebView2 isn't ready yet.
-- **No response from local model:** Verify Ollama is running (`http://127.0.0.1:11434`) and that your vision model was pulled by `scripts\fetch-models.ps1`.
-- **Logs & local state:** Stored in `%LOCALAPPDATA%\Lightning\` (`lightning.log`, `memory.json`, `screen-consent.txt`). Delete that folder anytime to reset Feather cleanly.
+- **Cannot capture screen:** Run `Feather.exe --reset-screen-consent` and click **Allow**.
+- **Bar does not appear:** Confirm **Microsoft Edge WebView2 Runtime** is installed (Feather falls back to its native badge automatically).
+- **No model reply:** Check Ollama is running on `http://127.0.0.1:11434` and models were pulled via `scripts\fetch-models.ps1`.
+- **Logs & local state:** `%LOCALAPPDATA%\Lightning\` (`lightning.log`, `memory.json`, `screen-consent.txt`). Delete that folder anytime to reset cleanly.
 
-## Project layout
+---
 
-| Path | What lives here |
-| --- | --- |
-| `src/Brain.cs`, `src/AgentLoop.cs` | Voice/text routing, local reflexes, steerable multi-step desktop loop, safety guards |
-| `src/SherpaAsr.cs`, `src/WhisperServer.cs`, `src/SoundFeed.cs` | Mic capture, Silero VAD, Parakeet/Kroko + local GPU Whisper ASR |
-| `src/UiaBridge.cs`, `src/AccessibleTarget.cs`, `src/DexterClient.cs` | Windows UI Automation indexing, native element actions, Dexter-1 pointer worker |
-| `src/Live.cs`, `src/FastStatus.cs`, `src/Model.cs`, `src/CodexClient.cs` | Live screen Q&A, OCR fast path, Ollama and optional external planner bridges |
-| `src/ScreenConsent.cs`, `src/FeatherWidget.cs`, `src/ListeningBadge.cs` | Screen-recording permission gate, floating orb, fallback badge, response card |
+## Project Layout
+
+| Path | Responsibility |
+| :--- | :--- |
+| `src/Brain.cs`, `src/AgentLoop.cs` | Voice/text router, smart stop, local reflexes, steerable desktop loop, safety guards |
+| `src/Actions.cs`, `src/FuzzyCommands.cs` | Input dispatch, CoreAudio volume/mute, dynamic StartApps fuzzy matching, stutter cleanup |
+| `src/SherpaAsr.cs`, `src/WhisperServer.cs`, `src/SoundFeed.cs` | Mic capture, Silero VAD, Parakeet v2 + local GPU Whisper fusion |
+| `src/UiaBridge.cs`, `src/TargetResolver.cs`, `src/PrivacyRedactor.cs` | UI Automation indexing, late-bound label/anchor resolver, secret/PII redaction |
+| `src/VisualTileReader.cs`, `src/TilePlayer.cs`, `src/DexterClient.cs` | Generic 4×4 board reader, expectimax burst engine, optional Dexter-1 worker |
+| `src/Live.cs`, `src/FastStatus.cs`, `src/Model.cs`, `src/CodexClient.cs` | Live screen Q&A, OCR shortcut, Ollama & opt-in external planner bridges |
+| `src/FeatherWidget.cs`, `src/ListeningBadge.cs`, `src/AnnotationBoard.cs` | Floating capsule bar, native fallback, minimal text-only card, golden Lightning visuals |
 | `src/Memory.cs`, `src/MemorySkill.cs` | Local episodic, semantic, and prospective memory |
-| `scripts/` | Model fetch script and headless Dexter-1 worker |
-| `ui/` | Feather SVG/PNG/ICO assets and WebView2 overlay |
+| `scripts/`, `ui/` | Model fetch script, Dexter-1 worker, Feather SVG/PNG/ICO assets & WebView2 overlay |
 
-## License
+---
 
-MIT for Feather's source code, helper scripts, and UI assets — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Models are downloaded separately under their own licenses.
+## Contributing & License
+
+Bug reports, reproducible logs, and pull requests are welcome while Feather is in early beta. Please keep external backends opt-in and preserve the local-first default.
+
+Released under the **MIT License** for Feather's source code, scripts, and UI assets — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Downloaded models carry their own licenses.
