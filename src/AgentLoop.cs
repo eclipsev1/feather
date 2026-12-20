@@ -222,6 +222,7 @@ internal static class AgentLoop
 
         try
         {
+            CodexClient.ResetSession();
             for (int turn = 0; turn < maxTurns; turn++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -255,10 +256,30 @@ internal static class AgentLoop
                     if (pendingFastBoost || Brain.HasSpeedPhrase(hint)) { fastRun = true; pendingFastBoost = false; }
                     AddHistory(recentHistory, $"STEER '{Clip(hint, 48)}'");
                 }
-                if (justSteered && Actions.ForegroundWindowOverride == null)
-                    AnnotationBoard.I?.ShowResponse("Pivoting: " + Clip(steeringLog[^1], 58));
+                if (justSteered)
+                {
+                    CodexClient.ResetSession();
+                    if (Actions.ForegroundWindowOverride == null)
+                        AnnotationBoard.I?.ShowResponse("Pivoting: " + Clip(steeringLog[^1], 58));
+                }
 
                 IntPtr foreground = Actions.ForegroundWindow();
+                // Turn-0 local fast path: when Continuous starts on an already-visible 4x4 sliding-tile board,
+                // start expectimax immediately without spending a 1-3 s planner turn first (0 tokens).
+                if (turn == 0 && mode == RunMode.Continuous && !justSteered && Actions.CaptureScreenOverride == null &&
+                    !Regex.IsMatch(activeGoal, @"\b(?:new\s+game|restart|reset|click|open|close|kill|search|find|type|write|scroll|go\s+to|navigate)\b", RegexOptions.IgnoreCase))
+                {
+                    int preMoves = await RunSmartTileBurstAsync(foreground, fastRun, ct).ConfigureAwait(false);
+                    if (preMoves > 0)
+                    {
+                        anyAction = true;
+                        lastBatchWasArrows = true;
+                        executedCount += preMoves;
+                        idleSw.Restart();
+                        AddHistory(recentHistory, $"expectimax({preMoves} tile moves)");
+                        continue;
+                    }
+                }
                 var titleTask = UiaBridge.TitleAsync(foreground, ct);
                 bool skipUia = mode == RunMode.Continuous && lastBatchWasArrows;
                 var elementsTask = Actions.ForegroundWindowOverride == null && !skipUia
@@ -961,6 +982,7 @@ internal static class AgentLoop
         }
         finally
         {
+            CodexClient.ResetSession();
             Program.Log($"agent exit mode={mode} anyAction={anyAction} executed={executedCount}");
             Interlocked.Decrement(ref runningCount);
         }
@@ -1394,9 +1416,9 @@ internal static class AgentLoop
 
     static async Task<int> RunSmartTileBurstAsync(IntPtr expectedFg, bool fastRun, CancellationToken ct)
     {
-        int maxMoves = fastRun ? 20 : 10;
-        int maxMs = fastRun ? 4500 : 2800;
-        int[] waits = fastRun ? [45, 55, 70] : [80, 90, 100];
+        int maxMoves = fastRun ? 60 : 25;
+        int maxMs = fastRun ? 15_000 : 8_000;
+        int[] waits = fastRun ? [40, 55, 70] : [65, 85, 100];
         var sw = Stopwatch.StartNew();
         int moves = 0, maxTile = 0, failedReads = 0;
 
@@ -1409,15 +1431,18 @@ internal static class AgentLoop
             }
 
             (int[] Board, VisualTileReader.GridLayout Layout)? read;
+            byte[] before;
             using (Bitmap shot = Actions.CaptureScreen())
             {
                 read = await VisualTileReader.TryReadBoardAsync(shot, ct).ConfigureAwait(false);
+                before = read != null ? DownsampleGray(shot) : null;
             }
             if (read == null)
             {
                 failedReads++;
-                if (moves == 0 || failedReads >= 2) break;
-                await Task.Delay(60, ct).ConfigureAwait(false);
+                if (failedReads >= 2) break;
+                // Wait once past any ~100ms CSS tile-slide animation before concluding no board is present.
+                await Task.Delay(moves == 0 ? 110 : 60, ct).ConfigureAwait(false);
                 continue;
             }
             failedReads = 0;
@@ -1435,8 +1460,6 @@ internal static class AgentLoop
                 TilePlayer.Down => "down",
                 _ => "left"
             };
-            byte[] before;
-            using (Bitmap bShot = Actions.CaptureScreen()) before = DownsampleGray(bShot);
             if (!Actions.PressKey(key, ct)) break;
             moves++;
 
@@ -1463,6 +1486,8 @@ internal static class AgentLoop
         }
         if (moves > 0)
             Program.Log($"agent smart-grid burst moves={moves} maxTile={maxTile} ms={sw.ElapsedMilliseconds}");
+        else if (VisualTileReader.LastFailure.Length > 0)
+            Program.Log($"agent smart-grid miss reason={VisualTileReader.LastFailure}");
         return moves;
     }
 

@@ -20,6 +20,7 @@ internal static class VisualTileReader
     static readonly object CacheGate = new();
     static string cachedBoardKey = "";
     static readonly List<(int R, int G, int B, int Value)> ColorCache = new();
+    internal static string LastFailure = "";
     static GridLayout cachedLayout;
     static long cachedLayoutTick;
 
@@ -41,7 +42,7 @@ internal static class VisualTileReader
 
     internal static async Task<(int[] Board, GridLayout Layout)?> TryReadBoardAsync(Bitmap shot, CancellationToken ct)
     {
-        if (shot == null || shot.Width < 200 || shot.Height < 200) return null;
+        if (shot == null || shot.Width < 200 || shot.Height < 200) { LastFailure = "too-small"; return null; }
 
         GridLayout layout;
         lock (CacheGate)
@@ -51,7 +52,7 @@ internal static class VisualTileReader
         if (layout == null || !VerifyLayoutStillPresent(shot, layout))
         {
             layout = FindGrid(shot);
-            if (layout == null) return null;
+            if (layout == null) { LastFailure = "no-grid"; return null; }
             lock (CacheGate)
             {
                 string key = $"{layout.FrameX / 12},{layout.FrameY / 12},{layout.FrameW / 12},{layout.BgR / 12},{layout.BgG / 12},{layout.BgB / 12}";
@@ -78,7 +79,8 @@ internal static class VisualTileReader
         }
         int nonZero = 0;
         for (int i = 0; i < 16; i++) if (board[i] != 0) nonZero++;
-        if (nonZero < 2) return null;
+        if (nonZero < 2) { LastFailure = $"few-tiles({nonZero})"; return null; }
+        LastFailure = "";
         return (board, layout);
     }
 
@@ -384,11 +386,11 @@ internal static class VisualTileReader
             if (unknowns.Count > 0)
             {
                 var recognized = await OcrGlyphStripAsync(unknowns, ct).ConfigureAwait(false);
-                if (recognized == null) return null;
+                if (recognized == null) { LastFailure = "ocr-null"; return null; }
                 for (int u = 0; u < unknowns.Count; u++)
                 {
                     int val = recognized[u];
-                    if (!ValidTiles.Contains(val)) return null;
+                    if (!ValidTiles.Contains(val)) { LastFailure = $"bad-val({val})"; return null; }
                     board[unknowns[u].Index] = val;
                     RememberColor(unknowns[u].R, unknowns[u].G, unknowns[u].B, val);
                 }

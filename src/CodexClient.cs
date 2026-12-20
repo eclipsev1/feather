@@ -43,6 +43,12 @@ internal static class CodexClient
     static readonly ConcurrentDictionary<string, System.Threading.Channels.Channel<JsonElement>> ThreadQueues = new();
     static readonly Queue<string> StderrTail = new();
     static readonly object StderrGate = new();
+    static readonly object SessionGate = new();
+    const int MaxSessionTurns = 6;
+    static string sessionThreadId = "";
+    static string sessionSystem = "";
+    static string sessionModel = "";
+    static int sessionTurns;
     static Process proc;
     static StreamWriter stdin;
     static Task readerTask;
@@ -116,6 +122,24 @@ internal static class CodexClient
         return outEnv;
     }
 
+    internal static void ResetSession()
+    {
+        lock (SessionGate)
+        {
+            sessionThreadId = "";
+            sessionSystem = "";
+            sessionModel = "";
+            sessionTurns = 0;
+        }
+    }
+
+    internal static async Task PrewarmAsync(CancellationToken ct = default)
+    {
+        if (!IsEnabled) return;
+        try { await EnsureReadyAsync(ct).ConfigureAwait(false); }
+        catch { }
+    }
+
     internal static async Task<(string text, double ms)> TryChatAsync(string system, string user, byte[] jpeg, CancellationToken ct)
     {
         if (!IsEnabled || Environment.TickCount64 < Interlocked.Read(ref cooldownUntil))
@@ -124,6 +148,7 @@ internal static class CodexClient
         var sw = Stopwatch.StartNew();
         string threadId = "";
         string turnId = "";
+        bool reused = false;
         bool completed = false;
         try
         {
@@ -133,25 +158,46 @@ internal static class CodexClient
                 return ("", 0);
             }
 
-            string workdir = GetWorkdir();
-            var threadParams = new Dictionary<string, object>
-            {
-                ["baseInstructions"] = system + "\nYou have no tools enabled. Reply directly with ONLY the requested single-line JSON object.",
-                ["sandbox"] = "read-only",
-                ["approvalPolicy"] = "never",
-                ["ephemeral"] = true,
-                ["config"] = new Dictionary<string, object> { ["web_search"] = "disabled" },
-                ["serviceName"] = "feather",
-                ["cwd"] = workdir
-            };
             string chosenModel = ActiveModel.Length > 0 ? ActiveModel : resolvedModel;
-            if (chosenModel.Length > 0) threadParams["model"] = chosenModel;
+            lock (SessionGate)
+            {
+                if (sessionThreadId.Length > 0 && sessionTurns < MaxSessionTurns &&
+                    sessionSystem == system && sessionModel == chosenModel)
+                {
+                    threadId = sessionThreadId;
+                    sessionTurns++;
+                    reused = true;
+                }
+            }
 
-            var started = await RequestAsync("thread/start", threadParams, TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
-            if (!started.TryGetProperty("thread", out var tObj) || !tObj.TryGetProperty("id", out var idEl))
-                throw new InvalidDataException("thread/start returned no thread id");
-            threadId = idEl.GetString() ?? "";
-            if (threadId.Length == 0) throw new InvalidDataException("empty thread id");
+            if (!reused)
+            {
+                string workdir = GetWorkdir();
+                var threadParams = new Dictionary<string, object>
+                {
+                    ["baseInstructions"] = system + "\nYou have no tools enabled. Reply directly with ONLY the requested single-line JSON object.",
+                    ["sandbox"] = "read-only",
+                    ["approvalPolicy"] = "never",
+                    ["ephemeral"] = true,
+                    ["config"] = new Dictionary<string, object> { ["web_search"] = "disabled" },
+                    ["serviceName"] = "feather",
+                    ["cwd"] = workdir
+                };
+                if (chosenModel.Length > 0) threadParams["model"] = chosenModel;
+
+                var started = await RequestAsync("thread/start", threadParams, TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
+                if (!started.TryGetProperty("thread", out var tObj) || !tObj.TryGetProperty("id", out var idEl))
+                    throw new InvalidDataException("thread/start returned no thread id");
+                threadId = idEl.GetString() ?? "";
+                if (threadId.Length == 0) throw new InvalidDataException("empty thread id");
+                lock (SessionGate)
+                {
+                    sessionThreadId = threadId;
+                    sessionSystem = system;
+                    sessionModel = chosenModel;
+                    sessionTurns = 1;
+                }
+            }
 
             var chan = System.Threading.Channels.Channel.CreateUnbounded<JsonElement>();
             ThreadQueues[threadId] = chan;
@@ -173,7 +219,7 @@ internal static class CodexClient
                 turnId = tidEl.GetString() ?? "";
 
             var sb = new StringBuilder();
-            long inTok = 0, outTok = 0;
+            long inTok = 0, cachedTok = 0, outTok = 0;
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadlineCts.CancelAfter(TimeSpan.FromSeconds(40));
 
@@ -208,6 +254,7 @@ internal static class CodexClient
                              prms.TryGetProperty("tokenUsage", out var tu) && tu.TryGetProperty("last", out var last))
                     {
                         if (last.TryGetProperty("inputTokens", out var it)) inTok = it.GetInt64();
+                        if (last.TryGetProperty("cachedInputTokens", out var cit)) cachedTok = cit.GetInt64();
                         if (last.TryGetProperty("outputTokens", out var ot)) outTok = ot.GetInt64();
                     }
                     else if (method == "error" && prms.ValueKind == JsonValueKind.Object)
@@ -224,19 +271,22 @@ internal static class CodexClient
                             throw new InvalidOperationException("Codex turn failed");
                         string answer = sb.ToString().Trim();
                         double ms = sw.Elapsed.TotalMilliseconds;
-                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, {ms:0} ms, in={inTok} out={outTok})");
+                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, {ms:0} ms, cached={cachedTok}/{inTok} out={outTok}{(reused ? " reused" : "")})");
                         return (answer, ms);
                     }
                 }
             }
+            ResetSession();
             return ("", 0);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            ResetSession();
             throw;
         }
         catch (Exception ex)
         {
+            ResetSession();
             Program.Log("codex planner fallback: " + ex.Message);
             if (ex is IOException or InvalidDataException) ResetClient();
             return ("", 0);
@@ -580,6 +630,7 @@ internal static class CodexClient
     static void KillLocked()
     {
         ready = false;
+        ResetSession();
         try { stdin?.Dispose(); } catch { }
         stdin = null;
         try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
