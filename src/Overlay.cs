@@ -138,6 +138,7 @@ public sealed class Overlay : LayerWindow
     {
         fast = on;
         if (widgetActive) widget.PushSpeed(on);
+        AnnotationBoard.I?.RepositionIfAnchored();
         Flash();
     });
     public void Flash() => Ui(() => flashAt = Environment.TickCount64);

@@ -257,12 +257,17 @@ internal static class FeatherCursor
             int winY = pos.Y - (iconY + hotY);
             var bounds = new Rectangle(winX, winY, width, height);
 
-            Color accent = fast ? Color.FromArgb(255, 212, 118) : Color.FromArgb(98, 178, 255);
-            Color border = fast ? Color.FromArgb(210, 255, 209, 116) : Color.FromArgb(200, 110, 184, 255);
-            Color pillBg = Color.FromArgb(236, 26, 28, 33);
+            Color accent = fast ? Color.FromArgb(255, 222, 118) : Color.FromArgb(98, 178, 255);
+            Color border = fast ? Color.FromArgb(235, 255, 216, 108) : Color.FromArgb(200, 110, 184, 255);
+            Color pillBg = fast ? Color.FromArgb(242, 58, 40, 12) : Color.FromArgb(236, 26, 28, 33);
 
             window.Present(bounds, g =>
             {
+                if (fast)
+                {
+                    using var aura = new SolidBrush(Color.FromArgb(72, 255, 214, 102));
+                    g.FillEllipse(aura, iconX - 2 * dpiScale, iconY - 2 * dpiScale, iconSize + 4 * dpiScale, iconSize + 4 * dpiScale);
+                }
                 if (cursorArt != null)
                 {
                     g.DrawImage(cursorArt, new Rectangle(iconX, iconY, iconSize, iconSize));

@@ -44,7 +44,7 @@ internal static class CodexClient
     static readonly Queue<string> StderrTail = new();
     static readonly object StderrGate = new();
     static readonly object SessionGate = new();
-    const int MaxSessionTurns = 6;
+    const int MaxSessionTurns = 12;
     const long SessionIdleTimeoutMs = 90_000;
     static string sessionThreadId = "";
     static string sessionSystem = "";
@@ -331,7 +331,8 @@ internal static class CodexClient
                         }
                         string answer = sb.ToString().Trim();
                         double ms = sw.Elapsed.TotalMilliseconds;
-                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, ttft={(ttftMs >= 0 ? $"{ttftMs:0}" : "?")} total={ms:0} ms, cached={cachedTok}/{inTok} out={outTok}{(reused ? " reused" : "")})");
+                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, effort={Effort}, ttft={(ttftMs >= 0 ? $"{ttftMs:0}" : "?")} total={ms:0} ms, cached={cachedTok}/{inTok} out={outTok}{(reused ? " reused" : "")})");
+                        if (inTok > 30_000 || (inTok > 22_000 && !AgentLoop.IsRunning)) ResetSession();
                         return (answer, ms);
                     }
                 }

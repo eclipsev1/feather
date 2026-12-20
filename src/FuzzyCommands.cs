@@ -58,6 +58,13 @@ internal static class FuzzyCommands
         if (sentRestart.Success)
             s = sentRestart.Groups[2].Value.Trim();
 
+        // Trailing-verb self-correction ("anti-gravity no open" -> "open anti-gravity"), never overriding "don't/do not".
+        var trailingVerb = Regex.Match(s, @"^([a-z0-9][a-z0-9\s\-]{2,28})\s+no\s+(open|launch|click|play|close|focus)$", Rx);
+        if (trailingVerb.Success &&
+            !Regex.IsMatch(trailingVerb.Groups[1].Value, @"\b(?:don'?t|do\s+not|say|type|write|please|stop|no|there'?s|i)\b", Rx))
+        {
+            s = $"{trailingVerb.Groups[2].Value} {trailingVerb.Groups[1].Value.Trim()}";
+        }
         // 3. Remove mid-utterance hesitation sounds ("uh", "um", "erm", "uhh", "umm").
         s = Regex.Replace(s, @"(?<=\s|^)(?:uh+|um+|erm+|hmm+)(?=\s|$|[,.])", " ", Rx);
         // 4. Collapse consecutive immediate stuttered word duplicates ("open open" -> "open", "the the" -> "the").

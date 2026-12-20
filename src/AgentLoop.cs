@@ -111,6 +111,14 @@ internal static class AgentLoop
     internal static bool WaitingForApproval => pendingApproval != null;
 
     static volatile bool pendingFastBoost;
+    static volatile int liveFastRequest = -1; // -1=unchanged, 0=normal, 1=lightning
+
+    internal static void SetFast(bool on)
+    {
+        liveFastRequest = on ? 1 : 0;
+        if (on) pendingFastBoost = true;
+        Program.Log($"agent live fast override -> {on}");
+    }
 
     internal static bool Steer(string hint)
     {
@@ -138,7 +146,7 @@ internal static class AgentLoop
         if (s.Length == 0) return false;
         string stripped = Regex.Replace(s, @"\b(?:until|till)\s+i\s+stop\b", " ");
         return Regex.IsMatch(stripped,
-            @"\b(?:until|till|when|once|after|reach(?:es|ing)?|hit(?:s|ting)?|get(?:s|ting)?\s+to)\b.*\b(?:score|level|round|win|lose|finish|done|complete|thousand|hundred|\d{2,})\b|\bstop\s+(?:when|once|at|after|if)\b");
+            @"\b(?:until|till|when|once|after|as\s+soon\s+as|reach(?:es|ing)?|hit(?:s|ting)?|go(?:es)?\s+to|get(?:s|ting)?\s+to|pass(?:es)?|beat(?:s)?)\b.*\b(?:score|points?|level|round|win|lose|finish|done|complete|thousand|hundred|\d{2,})\b|\bstop\s+(?:when|once|at|after|if|playing)\b|\bscore\b.*\b\d{2,}\b");
     }
 
     internal static bool TryAnswerApproval(bool approve)
@@ -154,8 +162,12 @@ internal static class AgentLoop
     internal static RunMode InferMode(string goal)
     {
         string s = (goal ?? "").Trim().ToLowerInvariant();
-        if (Regex.IsMatch(s, @"^(?:keep|watch|monitor|play)\b|\b(?:start\s+playing|keep\s+playing|play(?:ing)?\s+(?:the\s+|this\s+)?(?:game|it)|until\s+i\s+stop|don'?t\s+stop|keep\s+going|continuously|auto[\s-]*play)\b") &&
-            !Regex.IsMatch(s, @"\bplay\s+(?:button|icon|music|song|track|video)\b"))
+        bool isMediaPlay = Regex.IsMatch(s, @"\bplay\s+(?:button|icon|music|song|track|video)\b");
+        bool isScoreQuery = Regex.IsMatch(s, @"^(?:what|what'?s|how|check|read|tell\s+me|show\s+me)\b") && !Regex.IsMatch(s, @"\b(?:play|playing|stop\s+playing|make\s+it|get\s+the\s+score|reach|hit)\b");
+        if (!isMediaPlay &&
+            ((Regex.IsMatch(s, @"^(?:keep|watch|monitor|play)\b|\b(?:start\s+playing|keep\s+playing|play(?:ing)?\s+(?:the\s+|this\s+)?(?:game|it)|until\s+i\s+stop|don'?t\s+stop|keep\s+going|continuously|auto[\s-]*play)\b")) ||
+             (!isScoreQuery && Regex.IsMatch(s, @"\b(?:score|points?|level|round|combo|high\s*score)\b.*\b(?:reach(?:es|ing)?|hit(?:s|ting)?|go(?:es)?\s+to|get(?:s)?\s+to|pass(?:es)?|beat(?:s)?|\d{2,})\b")) ||
+             (!isScoreQuery && Regex.IsMatch(s, @"\b(?:stop\s+playing)\b") && Regex.IsMatch(s, @"\b(?:score|points?|level|round|thousand|hundred|\d{2,}|when|once|as\s+soon\s+as|until|till)\b"))))
             return RunMode.Continuous;
         if (Regex.IsMatch(s, @"^(?:click|tap|double[\s-]*click|right[\s-]*click|hover|point|show me where)\b") &&
             !Regex.IsMatch(s, @"\b(?:and\s+then|then|and)\b"))
@@ -173,14 +185,24 @@ internal static class AgentLoop
         lock (TurnGate)
         {
             long now = Environment.TickCount64;
+            Interlocked.Exchange(ref lastTurnAtTick, now);
             RecentTurns.RemoveAll(t => now - t.At > 120_000);
             RecentTurns.Add((SanitizeLine(user, 140), SanitizeLine(feather, 160), now));
             while (RecentTurns.Count > MaxTurns) RecentTurns.RemoveAt(0);
         }
     }
 
+    static long lastTurnAtTick;
+
+    internal static bool HasRecentTurn(int windowMs = 16_000)
+    {
+        long last = Interlocked.Read(ref lastTurnAtTick);
+        return last > 0 && Environment.TickCount64 - last <= windowMs;
+    }
+
     internal static void ClearTurns()
     {
+        Interlocked.Exchange(ref lastTurnAtTick, 0);
         lock (TurnGate) RecentTurns.Clear();
     }
 
@@ -216,6 +238,7 @@ internal static class AgentLoop
         // Drain stale steering hints from any previous run.
         while (PendingHints.TryDequeue(out _)) { }
         pendingFastBoost = false;
+        liveFastRequest = -1;
         bool fastRun = fast;
 
         RunMode mode = InferMode(goal);
@@ -248,7 +271,7 @@ internal static class AgentLoop
         string modeLabel = mode == RunMode.Continuous ? "Running until you stop" : "Working on";
         if (Actions.ForegroundWindowOverride == null)
             AnnotationBoard.I?.ShowResponse($"{modeLabel}: {Clip(goal, 58)}");
-        Program.Log($"agent start mode={mode} goal='{Clip(goal, 120)}'");
+        Program.Log($"agent start mode={mode} fast={fastRun} goal='{Clip(goal, 120)}'");
 
         try
         {
@@ -256,6 +279,8 @@ internal static class AgentLoop
             {
                 ct.ThrowIfCancellationRequested();
                 if (mode != RunMode.Continuous && idleSw.Elapsed > idleLimit) break;
+                int fastOverride = Interlocked.Exchange(ref liveFastRequest, -1);
+                if (fastOverride >= 0) fastRun = fastOverride == 1;
 
                 // Absorb any live mid-run user steering immediately before observing the next frame.
                 bool justSteered = false;
@@ -336,12 +361,12 @@ internal static class AgentLoop
                 var titleTask = UiaBridge.TitleAsync(foreground, ct);
                 bool skipUia = mode == RunMode.Continuous && lastBatchWasArrows;
                 var elementsTask = Actions.ForegroundWindowOverride == null && !skipUia
-                    ? UiaBridge.ListAsync(foreground, 32, ct)
+                    ? UiaBridge.ListAsync(foreground, fastRun ? 24 : 32, ct)
                     : Task.FromResult(new List<UiaBridge.ElementInfo>());
                 using Bitmap shot = Actions.CaptureScreen();
                 byte[] beforeThumb = DownsampleGray(shot);
-                int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? 512 : 1024;
-                int imgQuality = lastBatchWasArrows ? 60 : 78;
+                int imgWidth = mode == RunMode.Continuous && lastBatchWasArrows ? (fastRun ? 480 : 512) : (fastRun ? 768 : 1024);
+                int imgQuality = lastBatchWasArrows ? (fastRun ? 54 : 60) : (fastRun ? 66 : 78);
                 byte[] jpeg;
                 string inspectNote = "";
                 List<UiaBridge.ElementInfo> uiElements = await elementsTask.ConfigureAwait(false);
@@ -441,7 +466,7 @@ internal static class AgentLoop
                 }
                 ct.ThrowIfCancellationRequested();
                 if (string.IsNullOrWhiteSpace(result.text))
-                    return "Couldn't get a response from Ollama.";
+                    return CodexClient.IsEnabled ? "Couldn't get a reply right now — try again." : "Couldn't get a response from Ollama.";
 
                 Program.Log($"agent turn {turn + 1}/{mode} ({result.ms:0} ms): {Clip(result.text.ReplaceLineEndings(" "), 180)}");
                 var plan = ParsePlan(result.text);
@@ -615,7 +640,7 @@ internal static class AgentLoop
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 22)}'");
-                                if (!pointOnly) await Task.Delay(fastRun ? 22 : 45, sct).ConfigureAwait(false);
+                                if (!pointOnly) await Task.Delay(fastRun ? 10 : 45, sct).ConfigureAwait(false);
                                 break;
                             }
                             case "type_id":
@@ -661,7 +686,7 @@ internal static class AgentLoop
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) type_id [{act.Id}] '{Clip(act.Text, 24)}'");
-                                await Task.Delay(fastRun ? 22 : 45, sct).ConfigureAwait(false);
+                                await Task.Delay(fastRun ? 10 : 45, sct).ConfigureAwait(false);
                                 break;
                             }
                             case "inspect":
@@ -782,7 +807,7 @@ internal static class AgentLoop
                                     }
                                 }
                                 string pMode = pointOnly ? "point" : act.Action;
-                                var (ok, how) = await ExecutePointerAsync(foreground, shot, uiElements, target, pMode, fast, sct).ConfigureAwait(false);
+                                var (ok, how) = await ExecutePointerAsync(foreground, shot, uiElements, target, pMode, fastRun, sct).ConfigureAwait(false);
                                 if (how == "user took control")
                                 {
                                     const string stopped = "Stopped — you moved the mouse.";
@@ -794,7 +819,7 @@ internal static class AgentLoop
                                 batchMutated |= ok && !pointOnly && act.Action != "hover";
                                 if (!ok) consecutiveFailures++; else { consecutiveFailures = 0; idleSw.Restart(); }
                                 AddHistory(recentHistory, $"{executedCount}) {(ok ? act.Action : "missed")} '{Clip(target, 24)}' {how}");
-                                if (ok && !pointOnly && act.Action != "hover") await Task.Delay(fast ? 22 : 45, sct).ConfigureAwait(false);
+                                if (ok && !pointOnly && act.Action != "hover") await Task.Delay(fastRun ? 10 : 45, sct).ConfigureAwait(false);
                                 if (!ok || act.Action is "double_click" or "right_click" or "drag") stopBatchForFreshFrame = true;
                                 break;
                             }
@@ -811,21 +836,22 @@ internal static class AgentLoop
                                     consecutiveFailures = 0;
                                     idleSw.Restart();
                                     AddHistory(recentHistory, $"{executedCount}) clicked taskbar '{Clip(arg, 22)}'");
-                                    await Task.Delay(fast ? 100 : 220, sct).ConfigureAwait(false);
+                                    await Task.Delay(fastRun ? 60 : 220, sct).ConfigureAwait(false);
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
                                 bool isUrl = target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                                              target.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
-                                bool opened = isUrl ? Actions.OpenTarget(target) : Actions.OpenAppDynamic(arg, out _);
+                                string matchedApp = arg;
+                                bool opened = isUrl ? Actions.OpenTarget(target) : Actions.OpenAppDynamic(arg, out matchedApp);
                                 if (!opened) { consecutiveFailures++; AddHistory(recentHistory, $"{executedCount}) open '{Clip(arg, 20)}' failed"); stopBatchForFreshFrame = true; break; }
-                                if (!isUrl) await WaitForWindowAsync(target, arg, sct).ConfigureAwait(false);
-                                else await Task.Delay(fast ? 300 : 600, sct).ConfigureAwait(false);
+                                if (!isUrl) await WaitForWindowAsync(ResolveTarget(matchedApp), matchedApp, sct).ConfigureAwait(false);
+                                else await Task.Delay(fastRun ? 160 : 600, sct).ConfigureAwait(false);
                                 anyAction = true;
                                 batchMutated = true;
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
-                                AddHistory(recentHistory, $"{executedCount}) opened '{Clip(arg, 22)}'");
+                                AddHistory(recentHistory, $"{executedCount}) opened '{Clip(matchedApp, 22)}'");
                                 stopBatchForFreshFrame = true;
                                 break;
                             }
@@ -878,7 +904,7 @@ internal static class AgentLoop
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
-                                FeatherCursor.Pulse("Typing", 900, fast);
+                                FeatherCursor.Pulse("Typing", 900, fastRun);
                                 Actions.TypeText(act.Text, 0, sct);
                                 anyAction = true;
                                 batchMutated = true;
@@ -886,7 +912,7 @@ internal static class AgentLoop
                                 consecutiveFailures = 0;
                                 idleSw.Restart();
                                 AddHistory(recentHistory, $"{executedCount}) typed '{Clip(act.Text, 30)}'");
-                                await Task.Delay(fast ? 22 : 45, sct).ConfigureAwait(false);
+                                await Task.Delay(fastRun ? 10 : 45, sct).ConfigureAwait(false);
                                 break;
                             }
                             case "press":
@@ -939,12 +965,12 @@ internal static class AgentLoop
                                 AddHistory(recentHistory, $"{executedCount}) pressed '{k}'");
                                 if (k is "enter" or "return" or "alt+tab" or "win")
                                 {
-                                    await Task.Delay(fast ? 150 : 300, sct).ConfigureAwait(false);
+                                    await Task.Delay(fastRun ? 80 : 300, sct).ConfigureAwait(false);
                                     stopBatchForFreshFrame = true;
                                 }
                                 else
                                 {
-                                    await Task.Delay(isArrow ? (fastRun ? 12 : 22) : (fastRun ? 45 : 85), sct).ConfigureAwait(false);
+                                    await Task.Delay(isArrow ? (fastRun ? 6 : 22) : (fastRun ? 22 : 85), sct).ConfigureAwait(false);
                                 }
                                 break;
                             }
@@ -980,7 +1006,7 @@ internal static class AgentLoop
                                 {
                                     var cur = Actions.Cursor();
                                     if (cur.X <= wr.Left + 20 || cur.X >= wr.Right - 20 || cur.Y <= wr.Top + 140 || cur.Y >= wr.Bottom - 20)
-                                        Actions.GlideTo((wr.Left + wr.Right) / 2, (wr.Top + wr.Bottom) / 2, fast ? 35 : 70, sct);
+                                        Actions.GlideTo((wr.Left + wr.Right) / 2, (wr.Top + wr.Bottom) / 2, fastRun ? 18 : 70, sct);
                                 }
                                 Actions.Scroll(up ? 360 : -360, sct);
                                 anyAction = true;
@@ -1086,7 +1112,7 @@ internal static class AgentLoop
                 if (batchMutated && Actions.CaptureScreenOverride == null)
                 {
                     double delta = 0;
-                    int[] waits = lastBatchWasArrows ? (fastRun ? [16, 36] : [26, 55]) : (fastRun ? [32, 80, 130] : [50, 100, 150]);
+                    int[] waits = lastBatchWasArrows ? (fastRun ? [10, 22] : [26, 55]) : (fastRun ? [20, 48, 90] : [50, 100, 150]);
                     foreach (int waitMs in waits)
                     {
                         await Task.Delay(waitMs, ct).ConfigureAwait(false);
@@ -1119,7 +1145,7 @@ internal static class AgentLoop
                     }
                     else if (fastRun)
                     {
-                        int burstMoves = await RunFastArrowBurstAsync(foreground, latestThumb ?? beforeThumb, lastArrowKeys, ct).ConfigureAwait(false);
+                        int burstMoves = await RunFastArrowBurstAsync(foreground, latestThumb ?? beforeThumb, lastArrowKeys, fastRun, ct).ConfigureAwait(false);
                         if (burstMoves > 0)
                         {
                             executedCount += burstMoves;
@@ -1397,7 +1423,7 @@ internal static class AgentLoop
         return picked.ToArray();
     }
 
-    static async Task<int> RunFastArrowBurstAsync(IntPtr expectedFg, byte[] startThumb, List<string> emittedArrows, CancellationToken ct)
+    static async Task<int> RunFastArrowBurstAsync(IntPtr expectedFg, byte[] startThumb, List<string> emittedArrows, bool fastRun, CancellationToken ct)
     {
         string[] order = BuildReflexOrder(emittedArrows);
         var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1415,7 +1441,7 @@ internal static class AgentLoop
         }
         var sw = Stopwatch.StartNew();
         int moves = 0, presses = 0, primaryToggle = 0;
-        while (moves < 16 && presses < 20 && sw.ElapsedMilliseconds < 2200 && PendingHints.IsEmpty && !ct.IsCancellationRequested)
+        while (moves < (fastRun ? 28 : 16) && presses < (fastRun ? 34 : 20) && sw.ElapsedMilliseconds < (fastRun ? 2500 : 2200) && PendingHints.IsEmpty && !ct.IsCancellationRequested)
         {
             if (Actions.ForegroundWindowOverride == null)
             {
@@ -1431,7 +1457,7 @@ internal static class AgentLoop
 
             if (!Actions.PressKey(key, ct)) break;
             presses++;
-            await Task.Delay(18, ct).ConfigureAwait(false);
+            await Task.Delay(fastRun ? 10 : 18, ct).ConfigureAwait(false);
             using Bitmap after = fgRect.Width >= 100 ? Actions.CaptureRegion(fgRect) : Actions.CaptureScreen();
             byte[] nextThumb = DownsampleGray(after);
             double delta = FrameDelta(currentThumb, nextThumb);
@@ -1647,10 +1673,10 @@ internal static class AgentLoop
 
     static async Task<int> RunSmartTileBurstAsync(IntPtr expectedFg, bool fastRun, bool hasStopCondition, CancellationToken ct)
     {
-        // When a conditional goal (e.g. "stop at 1000") is active, yield every ~2.2 s so the planner checks the visible indicator.
-        int maxMoves = hasStopCondition ? 8 : (fastRun ? 60 : 25);
-        int maxMs = hasStopCondition ? 2200 : (fastRun ? 15_000 : 8_000);
-        int[] waits = fastRun ? [28, 42, 60] : [55, 75, 95];
+        // When a conditional goal (e.g. "stop at 500/1000") is active, yield sooner so the planner checks the visible indicator.
+        int maxMoves = hasStopCondition ? (fastRun ? 16 : 6) : (fastRun ? 90 : 20);
+        int maxMs = hasStopCondition ? (fastRun ? 1800 : 2200) : (fastRun ? 20_000 : 8_000);
+        int[] waits = fastRun ? [10, 18, 28] : [48, 72, 96];
         var sw = Stopwatch.StartNew();
         int moves = 0, maxTile = 0, failedReads = 0;
         VisualTileReader.GridLayout activeLayout = null;
@@ -1699,14 +1725,14 @@ internal static class AgentLoop
                 failedReads++;
                 if (failedReads >= 2) break;
                 // Wait once past any ~100ms CSS tile-slide animation before concluding no board is present.
-                await Task.Delay(moves == 0 ? 110 : 60, ct).ConfigureAwait(false);
+                await Task.Delay(moves == 0 ? (fastRun ? 75 : 110) : (fastRun ? 40 : 60), ct).ConfigureAwait(false);
                 continue;
             }
             failedReads = 0;
             maxTile = Math.Max(maxTile, TilePlayer.MaxTile(board));
             int empty = 0;
             foreach (int v in board) if (v == 0) empty++;
-            int dir = TilePlayer.ChooseMove(board, fast: fastRun && empty > 6, out _);
+            int dir = TilePlayer.ChooseMove(board, fast: fastRun && empty > 3, out _);
             if (dir < 0) break;
 
             string key = dir switch
@@ -1735,7 +1761,7 @@ internal static class AgentLoop
                 {
                     if (alt == dir || (legal & (1 << alt)) == 0) continue;
                     string altKey = alt switch { TilePlayer.Up => "up", TilePlayer.Right => "right", TilePlayer.Down => "down", _ => "left" };
-                    if (Actions.PressKey(altKey, ct)) { await Task.Delay(45, ct).ConfigureAwait(false); retried = true; break; }
+                    if (Actions.PressKey(altKey, ct)) { await Task.Delay(fastRun ? 20 : 45, ct).ConfigureAwait(false); retried = true; break; }
                 }
                 if (!retried) break;
             }
@@ -1743,7 +1769,7 @@ internal static class AgentLoop
         if (moves > 0)
         {
             double mps = moves / Math.Max(0.05, sw.Elapsed.TotalSeconds);
-            Program.Log($"agent smart-grid burst moves={moves} maxTile={maxTile} ms={sw.ElapsedMilliseconds} ({mps:0.0} moves/s)");
+            Program.Log($"agent smart-grid burst fast={fastRun} moves={moves} maxTile={maxTile} ms={sw.ElapsedMilliseconds} ({mps:0.0} moves/s)");
         }
         else if (VisualTileReader.LastFailure.Length > 0)
             Program.Log($"agent smart-grid miss reason={VisualTileReader.LastFailure}");

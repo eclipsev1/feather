@@ -34,7 +34,7 @@ internal sealed class FeatherWidget : Form
         -14.2f, 26.2f, -25.1f, 17.7f, -25.7f, 4.4f
     };
 
-    readonly WebView2 web = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Transparent };
+    readonly WebView2 web = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(48, 49, 54) };
     readonly object gate = new();
     internal event Action StopRequested, ResumeRequested, MenuRequested, Crashed;
     internal event Action<string> CommandRequested;
@@ -67,9 +67,9 @@ internal sealed class FeatherWidget : Form
         savePositionTimer.Tick += (_, _) => { savePositionTimer.Stop(); SavePosition(); };
         dragTimer.Tick += (_, _) => DragTick();
         AutoScaleMode = AutoScaleMode.None;
-        // Black never appears in the shipped artwork; semi-transparent edges are clipped by the region anyway.
-        BackColor = Color.Black;
-        TransparencyKey = Color.Black;
+        // Match the charcoal pill fill so the rounded Region edge has zero white or black fringe.
+        BackColor = Color.FromArgb(48, 49, 54);
+        TransparencyKey = Color.Empty;
         Controls.Add(web);
         ApplyDpiSize();
     }
@@ -246,6 +246,12 @@ internal sealed class FeatherWidget : Form
                 }
                 try
                 {
+                    if (speed != null)
+                    {
+                        var edge = speed.Value ? Color.FromArgb(98, 70, 18) : Color.FromArgb(48, 49, 54);
+                        BackColor = edge;
+                        web.DefaultBackgroundColor = edge;
+                    }
                     await web.CoreWebView2.ExecuteScriptAsync(script);
                     lock (gate)
                     {
@@ -442,8 +448,9 @@ internal sealed class FeatherWidget : Form
         if (!IsHandleCreated && !IsDisposed) CreateHandle();
         float scale = scaleFactor;
         float cx = Width / 2f, cy = Height / 2f;
-        float pw = Math.Clamp(pillWidth, 162, 396) * scale + 2f;
-        float ph = PillHeight * scale + 2f;
+        // Inset by ~1 px inside #pill so the rounded Region stays strictly on opaque charcoal (no white/blank seam).
+        float pw = Math.Clamp(pillWidth, 162, 396) * scale - 2f;
+        float ph = PillHeight * scale - 2f;
         var pill = new RectangleF(cx - pw / 2f, cy - ph / 2f, pw, ph);
         using var pillPath = new GraphicsPath();
         pillPath.AddRoundedRectangle(pill, new SizeF(ph / 2f, ph / 2f));

@@ -433,15 +433,18 @@ public static class Actions
     }
 
     static long dynamicTermsTick;
+    static int dynamicTermsStartAppCount = -1;
     static string dynamicTermsCache = "";
     static HashSet<string> knownAppTokens = new(StringComparer.OrdinalIgnoreCase);
 
     static void RefreshDynamicAppTerms()
     {
         long now = Environment.TickCount64;
+        int startCount;
         lock (AppsCacheGate)
         {
-            if (dynamicTermsCache.Length > 0 && now - dynamicTermsTick < 60_000) return;
+            startCount = CachedStartApps?.Count ?? -1;
+            if (dynamicTermsCache.Length > 0 && now - dynamicTermsTick < 60_000 && startCount == dynamicTermsStartAppCount) return;
         }
         var terms = new List<string>();
         var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -449,10 +452,10 @@ public static class Actions
         void AddTerm(string raw)
         {
             string clean = (raw ?? "").Trim();
-            if (clean.Length < 4 || clean.Length > 18) return;
+            if (clean.Length < 4 || clean.Length > 24) return;
             if (!System.Text.RegularExpressions.Regex.IsMatch(clean, @"^[A-Za-z][A-Za-z0-9\-]*$")) return;
             if (ProtectedProcesses.Contains(clean)) return;
-            if (seen.Add(clean) && terms.Count < 20) terms.Add(clean);
+            if (seen.Add(clean) && terms.Count < 28) terms.Add(clean);
             tokens.Add(clean);
         }
         if (ForegroundWindowOverride == null)
@@ -477,9 +480,16 @@ public static class Actions
         {
             foreach (var (name, _) in apps)
             {
-                string first = name.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-                if (first.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)) AddTerm(first);
-                else if (first.Length >= 5) tokens.Add(first);
+                string trimmed = name.Trim();
+                if (trimmed.Length == 0) continue;
+                string first = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                if (first.Equals(trimmed, StringComparison.OrdinalIgnoreCase)) AddTerm(first);
+                else
+                {
+                    if (first.Length >= 5) tokens.Add(first);
+                    string compact = CompactAlnum(trimmed);
+                    if (compact.Length >= 4 && compact.Length <= 24) tokens.Add(trimmed);
+                }
             }
         }
         lock (AppsCacheGate)
@@ -487,7 +497,50 @@ public static class Actions
             dynamicTermsCache = string.Join(", ", terms);
             knownAppTokens = tokens;
             dynamicTermsTick = now;
+            dynamicTermsStartAppCount = apps?.Count ?? -1;
         }
+    }
+
+    static string CompactAlnum(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        var sb = new StringBuilder(s.Length);
+        foreach (char c in s)
+            if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+        return sb.ToString();
+    }
+
+    static string ConsonantSkeleton(string compact)
+    {
+        if (string.IsNullOrEmpty(compact)) return "";
+        string s = compact
+            .Replace("ph", "f").Replace("ck", "k").Replace("dg", "j")
+            .Replace("qu", "kw").Replace("c", "k").Replace("q", "k").Replace("z", "s");
+        var sb = new StringBuilder(s.Length);
+        char prev = '\0';
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (i > 0 && ch is 'a' or 'e' or 'i' or 'o' or 'u' or 'y' or 'h' or 'w') continue;
+            if (ch == prev) continue;
+            sb.Append(ch);
+            prev = ch;
+        }
+        return sb.ToString();
+    }
+
+    static int SharedPrefixLen(string a, string b)
+    {
+        int n = Math.Min(a.Length, b.Length), i = 0;
+        while (i < n && a[i] == b[i]) i++;
+        return i;
+    }
+
+    static int SharedSuffixLen(string a, string b)
+    {
+        int n = Math.Min(a.Length, b.Length), i = 0;
+        while (i < n && a[a.Length - 1 - i] == b[b.Length - 1 - i]) i++;
+        return i;
     }
 
     internal static string GetDynamicAsrTerms()
@@ -503,14 +556,25 @@ public static class Actions
         lock (AppsCacheGate) return knownAppTokens.Contains(token.Trim());
     }
 
-    internal static string ResolveDynamicAppFuzzy(string token, IEnumerable<string> candidatesOverride = null)
+    static readonly HashSet<string> FuzzyStopWords = new(StringComparer.OrdinalIgnoreCase)
     {
-        string want = (token ?? "").Trim().ToLowerInvariant();
-        if (want.Length < 4 || want.Contains(' ')) return null;
-        if (want is "this" or "that" or "here" or "there" or "what" or "with" or "from" or "open" or "click" or
-            "play" or "stop" or "close" or "mute" or "skip" or "seek" or "send" or "type" or "find" or "help" or
-            "page" or "window" or "browser" or "video" or "screen" or "sound" or "audio" or "music" or "setting" or "settings")
+        "this", "that", "here", "there", "what", "with", "from", "open", "click",
+        "play", "stop", "close", "mute", "skip", "seek", "send", "type", "find", "help",
+        "page", "window", "browser", "video", "screen", "sound", "audio", "music",
+        "setting", "settings", "newtab", "closetab", "nexttab", "search", "google", "website"
+    };
+
+    internal static string ResolveDynamicAppFuzzy(string phrase, IEnumerable<string> candidatesOverride = null)
+    {
+        string raw = (phrase ?? "").Trim().ToLowerInvariant();
+        if (raw.Length < 4 || raw.Length > 36) return null;
+        if (raw.Contains('.')) return null;
+        if (System.Text.RegularExpressions.Regex.IsMatch(raw, @"\b(?:video|launch|latest|stream|email|inbox|post|page|channel|tab|website|site|url|search|music|movie|song|tutorial|article|how|what|why|when|where)\b"))
             return null;
+        string want = CompactAlnum(raw);
+        if (want.Length < 4 || want.Length > 30 || FuzzyStopWords.Contains(want)) return null;
+        string wantSkel = ConsonantSkeleton(want);
+        bool multiWord = raw.Contains(' ') || raw.Contains('-');
         IEnumerable<string> pool = candidatesOverride;
         if (pool == null)
         {
@@ -518,20 +582,39 @@ public static class Actions
             lock (AppsCacheGate) pool = knownAppTokens.ToList();
         }
         string best = null;
-        int bestDist = int.MaxValue;
+        int bestScore = 0;
         bool tie = false;
         foreach (string rawCand in pool)
         {
-            string c = (rawCand ?? "").Trim().ToLowerInvariant();
-            if (c.Length < 4 || Math.Abs(c.Length - want.Length) > 2) continue;
+            string c = CompactAlnum(rawCand);
+            if (c.Length < 4 || c.Length > 30) continue;
             if (c == want) return rawCand;
-            int limit = Math.Max(c.Length, want.Length) <= 5 ? 1 : 2;
+            int lenDiff = Math.Abs(c.Length - want.Length);
+            int maxLen = Math.Max(c.Length, want.Length);
+            if (lenDiff > (multiWord && maxLen >= 9 ? 4 : 2)) continue;
             int d = FuzzyCommands.Distance(want, c);
-            bool sharedStart = want.Length >= 3 && c.Length >= 3 && want[0] == c[0] && want[1] == c[1];
-            bool phoneticClose = sharedStart && Math.Abs(c.Length - want.Length) <= 2 && d <= limit;
-            if (!phoneticClose && d > Math.Min(1, limit)) continue;
-            if (d < bestDist) { bestDist = d; best = rawCand; tie = false; }
-            else if (d == bestDist && !string.Equals(best, rawCand, StringComparison.OrdinalIgnoreCase)) tie = true;
+            int limit = maxLen <= 5 ? 1 : maxLen <= 9 ? 2 : 3;
+            int pre = SharedPrefixLen(want, c);
+            int suf = SharedSuffixLen(want, c);
+            double sim = 1.0 - d / (double)maxLen;
+            int score = 0;
+            if (d <= Math.Min(1, limit)) score = 95 - d * 10;
+            else if (pre >= 2 && lenDiff <= 2 && d <= limit) score = 84 - d * 8;
+            else if (maxLen >= 8 && pre >= 1 && suf >= 5 && suf * 2 >= c.Length && sim >= 0.54)
+            {
+                // Compound-word ASR split match (e.g. "answer gravity" / "antside gravity" / "and high gravity" -> "antigravity").
+                score = 62 + (int)Math.Round(sim * 20) + Math.Min(8, suf);
+            }
+            else if (c.Length >= 5 && maxLen >= 6 && pre >= 2 && lenDiff <= 4)
+            {
+                string cSkel = ConsonantSkeleton(c);
+                int sd = FuzzyCommands.Distance(wantSkel, cSkel);
+                if (sd <= 2 && sim >= 0.55 && Math.Abs(wantSkel.Length - cSkel.Length) <= 2)
+                    score = 64 + (2 - sd) * 8;
+            }
+            if (score <= 0) continue;
+            if (score > bestScore) { bestScore = score; best = rawCand; tie = false; }
+            else if (score == bestScore && !string.Equals(best, rawCand, StringComparison.OrdinalIgnoreCase)) tie = true;
         }
         return tie ? null : best;
     }
@@ -587,6 +670,9 @@ public static class Actions
         lock (AppsCacheGate)
         {
             CachedStartApps ??= loaded;
+            dynamicTermsTick = 0;
+            dynamicTermsStartAppCount = -1;
+            Program.Log($"StartApps loaded: {CachedStartApps.Count}");
             return CachedStartApps;
         }
     }
@@ -623,17 +709,34 @@ public static class Actions
         var apps = EnsureStartAppsLoaded();
         (string Name, string AppId)? best = null;
         int bestScore = 0;
+        string wantCompact = CompactAlnum(want);
         foreach (var app in apps)
         {
             string norm = CleanName(app.Name);
             if (norm.Length == 0) continue;
+            string normCompact = CompactAlnum(norm);
             int score = 0;
             if (norm == want) score = 100;
+            else if (wantCompact.Length >= 4 && normCompact == wantCompact) score = 96;
             else if (norm.StartsWith(want + " ", StringComparison.Ordinal) || norm.EndsWith(" " + want, StringComparison.Ordinal)) score = 88;
             else if (want.Length >= 4 && norm.Contains(want, StringComparison.Ordinal)) score = 76;
             else if (norm.Length >= 4 && want.Contains(norm, StringComparison.Ordinal)) score = 70;
             else if (want.Length >= 4 && Math.Abs(norm.Length - want.Length) <= 2 && FuzzyCommands.Distance(want, norm) <= (want.Length <= 5 ? 1 : 2)) score = 62;
             if (score > bestScore) { bestScore = score; best = app; }
+        }
+        if (best == null || bestScore < 62)
+        {
+            string fuzzyName = ResolveDynamicAppFuzzy(want, apps.Select(a => a.Name));
+            if (fuzzyName != null)
+            {
+                var found = apps.FirstOrDefault(a => string.Equals(a.Name, fuzzyName, StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(found.Name))
+                {
+                    Program.Log($"OpenAppDynamic fuzzy '{want}' -> '{found.Name}'");
+                    best = found;
+                    bestScore = 62;
+                }
+            }
         }
         if (best != null && bestScore >= 62)
         {

@@ -391,10 +391,10 @@ internal sealed class AnnotationBoard : IDisposable
                         if (bg)
                         {
                             using var back = new LinearGradientBrush(rect,
-                                Color.FromArgb(240, 48, 49, 53),
-                                Color.FromArgb(242, 36, 37, 40),
+                                fast ? Color.FromArgb(244, 62, 43, 13) : Color.FromArgb(240, 48, 49, 53),
+                                fast ? Color.FromArgb(246, 38, 26, 8) : Color.FromArgb(242, 36, 37, 40),
                                 LinearGradientMode.Vertical);
-                            using var border = new Pen(Color.FromArgb(46, 255, 255, 255), 1f);
+                            using var border = new Pen(fast ? Color.FromArgb(165, 255, 214, 110) : Color.FromArgb(20, 255, 255, 255), fast ? 1.4f : 1f);
                             using var path = RoundedRect(rect, Math.Min(16, Math.Max(10, rect.Height / 3)));
                             g.FillPath(back, path);
                             g.DrawPath(border, path);

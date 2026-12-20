@@ -39,14 +39,19 @@ function play(target,frames,ms){
   target.getAnimations().filter(a=>!(a instanceof CSSTransition)).forEach(a=>a.cancel());
   if(!reduced()&&frames.length)target.animate(frames,{duration:ms,easing:'cubic-bezier(.23,.68,.24,1)'});
 }
+function currentLabel(){
+  return model.action||(model.lightning&&model.state==='listening'?'Lightning':profiles[model.state][0]);
+}
 function setSpeedMode(enabled){
   const fast=Boolean(enabled);
   if(model.lightning===fast)return;
   model.lightning=fast;
   body.classList.toggle('gold',fast);
-  play($('pulse'),fast?[{opacity:0,scale:.5},{opacity:.65,scale:1.05,offset:.36},{opacity:0,scale:1.6}]:[],780);
+  statusLabel.textContent=currentLabel();
+  layout();
+  play($('pulse'),fast?[{opacity:0,scale:.5},{opacity:.85,scale:1.1,offset:.34},{opacity:0,scale:1.65}]:[],780);
   play($('sun'),fast?[{opacity:0},{opacity:.98,offset:.46},{opacity:.67}]:[],1180);
-  play(orb,fast?[{scale:1},{scale:.97,offset:.16},{scale:1.075,offset:.44},{scale:1}]:[],600);
+  play(orb,fast?[{scale:1},{scale:.95,offset:.14},{scale:1.1,offset:.44},{scale:1}]:[],560);
   emit('speed',{enabled:fast});
 }
 // Receive one utterance at a time. Only finalized text is actionable.
@@ -70,7 +75,7 @@ ruler.font='600 12.25px "Segoe UI Semibold","Segoe UI",system-ui,sans-serif';
 let position={x:.5,y:.5},width=172;
 function layout(){
   const room=Math.max(120,innerWidth-16);
-  const label=model.action||profiles[model.state][0];
+  const label=currentLabel();
   const measured=Math.ceil(ruler.measureText(label).width)+104;
   width=Math.min(room,field.hidden?clamp(measured,162,396):clamp(112+ruler.measureText(field.value).width,220,396));
   pill.style.width=width+'px';
@@ -90,7 +95,7 @@ function setState(value){
   const resting=['paused','interrupted','idle','error'].includes(state);
   stopButton.classList.toggle('resume',resting);
   stopButton.setAttribute('aria-label',resting?'Resume listening':'Stop');
-  statusLabel.textContent=model.action||profiles[state][0];
+  statusLabel.textContent=currentLabel();
   if(resting){setAudioLevel(0);closeEntry()}
   layout();
   if(changed){
@@ -128,7 +133,7 @@ field.onkeydown=e=>{
   if(e.key==='Enter'&&!e.isComposing){
     const text=field.value.trim();
     closeEntry();
-    if(text){setTranscript(text,true);emit('command',{text})}
+    if(text){if(!native)setTranscript(text,true);emit('command',{text})}
   }
 };
 stopButton.onpointerdown=e=>e.preventDefault();

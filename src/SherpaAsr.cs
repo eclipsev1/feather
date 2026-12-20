@@ -1246,6 +1246,7 @@ public sealed class SherpaAsr : IDisposable
         if (cliche && !TranscriptsAgree(w, p) && p.Length <= 12) return "";
         if (HasRepeatedPhrase(w) && !HasRepeatedPhrase(p)) return IsBackchannelOrFiller(p) ? "" : p;
         if (wBare == "you" && StripPunctLower(p) != "you") return "";
+        if (p.Length == 0 && (w.Contains('\n') || w.Contains('\r'))) return "";
         if (p.Length == 0)
             return wBare is "im" or "i" or "ive" or "id" or "ill" or "youre" or "thats" or "its" or "and" or "but" or "so" or "the" ? "" : w;
 
@@ -1278,6 +1279,14 @@ public sealed class SherpaAsr : IDisposable
                         continue;
                     if (matchesKnownApp(word) && !w.Contains(word, StringComparison.OrdinalIgnoreCase))
                         return pHasAction ? p : $"{wVerb.Value} {word}";
+                }
+                // Check joined adjacent pairs (e.g. "anti gravity" -> "antigravity").
+                var pWords = System.Text.RegularExpressions.Regex.Matches(p, @"[A-Za-z][A-Za-z0-9\-]*").Select(m => m.Value).ToArray();
+                for (int i = 0; i + 1 < pWords.Length; i++)
+                {
+                    string joined = (pWords[i] + pWords[i + 1]).Replace("-", "");
+                    if (joined.Length >= 6 && matchesKnownApp(joined) && !w.Replace(" ", "").Replace("-", "").Contains(joined, StringComparison.OrdinalIgnoreCase))
+                        return pHasAction ? p : $"{wVerb.Value} {joined}";
                 }
             }
         }
@@ -1317,7 +1326,8 @@ public sealed class SherpaAsr : IDisposable
         "new tab", "close tab", "next tab", "previous tab", "reopen tab", "address bar", "search bar",
         "go back", "go forward", "full screen", "scroll down", "scroll up", "scroll to top", "scroll to bottom",
         "lightning mode", "normal speed", "stop working", "stop listening", "turn on", "turn off",
-        "volume up", "volume down", "mute this app", "unmute", "skip halfway", "click on", "can you open", "could you open"
+        "volume up", "volume down", "mute this app", "unmute", "skip halfway", "click on", "can you open", "could you open",
+        "turn on lightning", "turn off lightning", "go faster", "speed up"
     };
 
     static int ScoreCommandClarity(string text, Func<string, bool> matchesKnownApp)
@@ -1406,6 +1416,9 @@ public sealed class SherpaAsr : IDisposable
             "full screen" or "fullscreen" or "undo" or "undo that" or "copy" or "paste" or "select all" or
             "enter" or "press enter" or "escape" or "esc" or
             "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode" or
+            "turn on lightning mode" or "turn on lightning" or "turn lightning mode on" or "turn lightning on" or
+            "turn off lightning mode" or "turn off lightning" or "turn lightning mode off" or "turn lightning off" or
+            "normal speed" or "go faster" or "go fastest" or "speed up" or
             "stop" or "stop it" or "stop that" or "stop playing" or "cancel" or "cancel that" or
             "stop working" or "stop listening" or "pause listening" or "go to sleep")
             return true;

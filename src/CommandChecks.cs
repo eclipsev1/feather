@@ -314,7 +314,7 @@ static class CommandChecks
         Check(!PrivacyRedactor.RedactText("token " + fakeKey).Contains(fakeKey), test, "PrivacyRedactor missed sk- secret");
         Check(PrivacyRedactor.RedactText("ssn 123-45-6789") == "ssn [REDACTED]", test, "PrivacyRedactor missed SSN");
         Check(PrivacyRedactor.RedactText("card 4111-1111-1111-1111") == "card [REDACTED]", test, "PrivacyRedactor missed Luhn test card");
-        Check(PrivacyRedactor.RedactText("id 4111-1111-1111-1112") == "id 4111-1111-1112", test, "PrivacyRedactor redacted non-Luhn digits");
+        Check(PrivacyRedactor.RedactText("id 4111-1111-1111-1112") == "id 4111-1111-1111-1112", test, "PrivacyRedactor redacted non-Luhn digits");
 
         var clPlan = AgentLoop.ParsePlan("{\"action\":\"click_label\",\"target\":\"Save\",\"role\":\"button\",\"near\":\"Shipping\"}");
         Check(clPlan != null && clPlan.Steps.Count == 1 && clPlan.Steps[0].Action == "click_label" &&
@@ -358,6 +358,38 @@ static class CommandChecks
         }
         Check(Brain.ShouldSteerActiveAgent("skip halfway in the video", false, false), test, "ShouldSteerActiveAgent missed skip halfway");
 
+        // Follow-up conversation window, greetings, and missed action verbs (11:25:30 - 11:28:11 log fixes).
+        var followAsked = new List<string>();
+        int followAgent = 0;
+        var prevFollowChat = Model.ChatOverride;
+        Model.ChatOverride = (_, _, _, _) => { followAgent++; return Task.FromResult(("{\"action\":\"done\",\"summary\":\"ok\"}", 5.0)); };
+        brain.Question += (q, fin) => { if (fin && !string.IsNullOrEmpty(q)) followAsked.Add(q); };
+        try
+        {
+            AgentLoop.ClearTurns();
+            brain.Submit("Hello Father.");
+            WaitIdle(brain, test);
+            Check(AgentLoop.HasRecentTurn(16_000), test, "Hello Father did not trigger greeting + follow-up window");
+
+            brain.InjectHeard("No, just a new job in general.", true);
+            WaitIdle(brain, test);
+            Check(followAsked.Count == 1, test, "16 s follow-up reply to Feather was silently dropped");
+
+            followAgent = 0;
+            brain.InjectHeard("Yep, browse for new videos.", true);
+            WaitIdle(brain, test);
+            brain.InjectHeard("Okay. Let's play the puzzle game.", true);
+            WaitIdle(brain, test);
+            brain.InjectHeard("Just look for roles on my browser.", true);
+            WaitIdle(brain, test);
+            Check(followAgent >= 3, test, $"missed browse / let's / look for action routing: got {followAgent}");
+        }
+        finally
+        {
+            Model.ChatOverride = prevFollowChat;
+            AgentLoop.ClearTurns();
+        }
+
         // "turn on lightning mode" / "turn off lightning mode" must toggle SpeedMode only (never route "Turn on." to AgentLoop).
         int speedAgentCalls = 0;
         var prevSpeedChat = Model.ChatOverride;
@@ -376,6 +408,45 @@ static class CommandChecks
             brain.Submit("turn lightning mode off");
             WaitIdle(brain, test);
             Check(!brain.SpeedMode && speedAgentCalls == 0, test, $"turn lightning mode off failed speed={brain.SpeedMode} agent={speedAgentCalls}");
+            brain.Submit("turn on lightning mode please");
+            WaitIdle(brain, test);
+            Check(brain.SpeedMode && speedAgentCalls == 0, test, $"turn on lightning mode please failed speed={brain.SpeedMode} agent={speedAgentCalls}");
+            brain.Submit("turn off lightning mode");
+            WaitIdle(brain, test);
+
+            // Mid-run lightning toggle must flip SpeedMode without canceling the active AgentLoop, and task-only "stop" keeps SpeedMode.
+            var midDone = new ManualResetEventSlim(false);
+            Model.ChatOverride = (_, _, _, ct) =>
+            {
+                if (!midDone.Wait(2000, ct)) return Task.FromResult(("{\"action\":\"done\",\"summary\":\"timeout\"}", 5.0));
+                return Task.FromResult(("{\"action\":\"done\",\"summary\":\"ok\",\"verified\":true}", 5.0));
+            };
+            brain.Submit("play puzzle until I stop");
+            for (int i = 0; i < 40 && !AgentLoop.IsRunning; i++) Thread.Sleep(25);
+            Check(AgentLoop.IsRunning, test, "mid-run lightning test did not start AgentLoop");
+            brain.Submit("turn on lightning mode");
+            Check(brain.SpeedMode && AgentLoop.IsRunning, test, "mid-run lightning toggle dropped SpeedMode or killed run");
+            brain.InjectHeard("Stop.", true);
+            for (int i = 0; i < 40 && AgentLoop.IsRunning; i++) Thread.Sleep(25);
+            Check(!AgentLoop.IsRunning && brain.SpeedMode, test, "task-only Stop should keep SpeedMode active");
+            midDone.Set();
+            WaitIdle(brain, test);
+            brain.Submit("normal speed");
+            WaitIdle(brain, test);
+            Check(!brain.SpeedMode, test, "normal speed did not clear SpeedMode");
+
+            // Deictic typing and video seeking must route to AgentLoop (never literal typing or Q&A refusal).
+            int routeChecks = 0;
+            string qAsked = "";
+            brain.Question += (q, _) => qAsked = q;
+            Model.ChatOverride = (_, _, _, _) => { routeChecks++; return Task.FromResult(("{\"action\":\"done\",\"summary\":\"ok\",\"verified\":true}", 5.0)); };
+            brain.Submit("type in youtube");
+            WaitIdle(brain, test);
+            brain.Submit("type it in right there");
+            WaitIdle(brain, test);
+            brain.Submit("skip halfway in the video");
+            WaitIdle(brain, test);
+            Check(routeChecks >= 3 && qAsked.Length == 0, test, $"deictic/seek routing failed: routes={routeChecks} q='{qAsked}'");
         }
         finally { Model.ChatOverride = prevSpeedChat; }
 
@@ -466,12 +537,24 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Thank you.\n Thank you.", "Yeah.") == "", test, "newline repeated cliche leak (10:14:55)");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Okay, I don't know.") == "", test, "Thank you + unrelated phrase leak (10:15:03)");
         Check(SherpaAsr.FuseTranscripts("I'm", "") == "", test, "dangling 'I'm' leak (10:49:18)");
+        Check(SherpaAsr.FuseTranscripts("so\n so\n Tell me thank you for... Hey, brother.", "") == "", test, "uncorroborated multiline Whisper leak (11:43:25)");
         Check(SherpaAsr.FuseTranscripts("I think I should go to the browser and open the site.", "Can you actually go to the browser and open the site?") == "Can you actually go to the browser and open the site?", test, "Parakeet request lost to Whisper drift (10:49:09)");
         Check(SherpaAsr.FuseTranscripts("Okay, can you open the Nintab?", "Okay, can you open the new tab?") == "Okay, can you open the new tab?", test, "Parakeet 'new tab' lost to Whisper 'Nintab' (11:12:27)");
         Check(FuzzyCommands.CleanDisfluencies("I'll conceal him. Can you click on helium?") == "Can you click on helium?", test, "Whisper garbage lead-in not dropped (11:12:14)");
         Check(FuzzyCommands.CleanDisfluencies("open a new thing. Open example.") == "Open example.", test, "repeated-verb restart not collapsed (11:12:37)");
         Check(FuzzyCommands.CleanDisfluencies("uh open open the the browser") == "open the browser", test, "stutter duplicate cleanup failed");
         Check(Actions.ResolveDynamicAppFuzzy("healing", new[] { "helium", "notepad", "explorer" }) == "helium", test, "dynamic fuzzy app match failed for healing->helium");
+        var appPool = new[] { "antigravity", "notepad", "helium", "discord" };
+        Check(Actions.ResolveDynamicAppFuzzy("answer gravity", appPool) == "antigravity", test, "multi-word fuzzy failed for answer gravity");
+        Check(Actions.ResolveDynamicAppFuzzy("antside gravity", appPool) == "antigravity", test, "multi-word fuzzy failed for antside gravity");
+        Check(Actions.ResolveDynamicAppFuzzy("and high gravity", appPool) == "antigravity", test, "multi-word fuzzy failed for and high gravity");
+        Check(Actions.ResolveDynamicAppFuzzy("anti-gravity", appPool) == "antigravity", test, "hyphen compact fuzzy failed for anti-gravity");
+        Check(Actions.ResolveDynamicAppFuzzy("funny video", appPool) == null, test, "negative fuzzy guard failed for funny video");
+        Check(Actions.ResolveDynamicAppFuzzy("new tab", appPool) == null, test, "negative fuzzy guard failed for new tab");
+        Check(FuzzyCommands.CleanDisfluencies("anti-gravity no open") == "open anti-gravity", test, "trailing-verb self-correction failed");
+        Check(FuzzyCommands.CleanDisfluencies("don't no open") != "open don't", test, "don't must not flip into open");
+        Check(SherpaAsr.FuseTranscripts("Open answer gravity.", "Open anti gravity.", w => w.Equals("antigravity", StringComparison.OrdinalIgnoreCase)) == "Open anti gravity.", test, "2-word compound app fusion failed");
+        Check(SherpaAsr.IsInstantExactCommand("turn on lightning mode") && SherpaAsr.IsInstantExactCommand("turn off lightning"), test, "Parakeet fast-path missed lightning toggle");
         Check(SherpaAsr.HasRepeatedPhrase("I'm not sure how to do this. I'm not sure how to do this. I'm not sure how to do this."), test, "7-word repetition loop leak (10:51:39)");
         Check(SherpaAsr.IsShortCliche("I'm sorry."), test, "I'm sorry cliche missed (10:51:19)");
         Check(SherpaAsr.IsInstantExactCommand("Open helium", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)), test, "Parakeet fast-path missed Open helium");
@@ -527,6 +610,9 @@ static class CommandChecks
         Check(AgentLoop.InferMode("click Send") == AgentLoop.RunMode.Command, test, "click Send should be Command");
         Check(AgentLoop.InferMode("Open Braven play 2048.") == AgentLoop.RunMode.Goal, test, "merged brave+play should be Goal");
         Check(AgentLoop.InferMode("start playing the game.") == AgentLoop.RunMode.Continuous, test, "start playing should be Continuous");
+        Check(AgentLoop.InferMode("Make the score. Okay. Make it so that it goes to 500 and then as soon as it goes to 500, stop playing.") == AgentLoop.RunMode.Continuous, test, "conditional score goal should be Continuous");
+        Check(AgentLoop.HasStopCondition("Make it so that it goes to 500 and then as soon as it goes to 500, stop playing."), test, "HasStopCondition missed 'as soon as it goes to 500'");
+        Check(AgentLoop.InferMode("What is the score right now?") != AgentLoop.RunMode.Continuous, test, "score query must not be Continuous");
         Check(AgentLoop.InferMode("write an email to Sam") == AgentLoop.RunMode.Goal, test, "write email should be Goal");
         Check(AgentLoop.IsUnrequestedPopupOrReset("Restore", "search game 2048"), test, "unrequested Restore should be blocked");
         Check(AgentLoop.IsUnrequestedPopupOrReset("N or R New Game", "start playing the game"), test, "unrequested New Game should be blocked");

@@ -24,7 +24,7 @@ internal static class WhisperServer
             string extra = Actions.GetDynamicAsrTerms();
             if (string.IsNullOrEmpty(extra)) return basePrompt;
             string combined = basePrompt.TrimEnd('.') + ", " + extra + ".";
-            return combined.Length <= 340 ? combined : combined[..340];
+            return combined.Length <= 420 ? combined : combined[..420];
         }
     }
 

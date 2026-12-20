@@ -180,7 +180,7 @@ internal sealed class LiveContext : IDisposable
             // Don't let tiny filler words ("ok", "um", "h", "oh") cancel an in-flight answer.
             if (!direct && IsFillerNoise(text)) return;
             Cancel();
-            if (text.Length == 0 || (!final && text.Length < 12)) return;
+            if (text.Length == 0 || (!final && (text.Length < 12 || CodexClient.IsEnabled))) return;
             next = new Request(text, final, direct);
             request = next;
         }
@@ -275,7 +275,7 @@ internal sealed class LiveContext : IDisposable
             if (request != current) return;
             ct.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(result.text))
-                throw new InvalidOperationException("No local model reply. Check Ollama.");
+                throw new InvalidOperationException(CodexClient.IsEnabled ? "Couldn't get a reply right now — try again." : "No local model reply. Check Ollama.");
             if (current.Draft.Length == 0) FirstTokenMs = current.Clock.Elapsed.TotalMilliseconds;
             current.Draft.Clear().Append(result.text);
         }

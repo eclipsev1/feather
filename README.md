@@ -20,9 +20,9 @@
 </p>
 
 <p align="center">
-  <img src="reference/screens/badge_listening.png" width="320" alt="Feather listening orb" />
+  <img src="reference/screens/badge_listening.png" width="380" alt="Feather listening bar" />
   &nbsp;
-  <img src="reference/screens/badge_lightning.png" width="320" alt="Feather lightning mode orb" />
+  <img src="reference/screens/badge_lightning.png" width="380" alt="Feather golden Lightning mode bar" />
 </p>
 
 ## What Feather is
@@ -32,7 +32,7 @@ Feather is an open-source Windows desktop agent controlled by voice or text. It 
 - **Local-first and private by default.** Speech recognition, memory, and screen inference run locally on your machine with zero telemetry. Cloud providers are strictly opt-in.
 - **No robot voice.** Replies show cleanly on a compact card right beneath the orb.
 - **General desktop control.** Works across browsers, chat apps, editors, settings, and games using live UI elements, vision, and fast local reflexes.
-- **Instant takeover.** Press `Esc` twice to stop immediately, or just move your mouse / hit a key to take back control.
+- **Instant takeover.** Press `Esc` twice to pause immediately, say **"stop"** to cancel just the active task while staying listening, or move your mouse / hit a key to take back control.
 
 ## Things to try
 
@@ -44,7 +44,7 @@ Speak normally or click the orb to type a command:
 4. **"What's on my screen right now?"** — reads live UI labels plus a crisp screenshot and answers briefly under the orb.
 5. **"Play this game until score reaches 1000, then stop"** — runs fast local bursts and stops cleanly when the visible goal is met.
 
-Add **"lightning mode"** or **"as fast as you can"** to switch the orb amber and speed up loops.
+Add **"lightning mode"**, **"turn on lightning mode"**, or **"as fast as you can"** to turn the entire bar golden and speed up local bursts, action delays, and loop pacing — even mid-task without canceling your current goal.
 
 ## Install
 
@@ -86,7 +86,8 @@ On first launch, Feather displays a dark permission dialog: **"Allow Feather to 
 
 | Action | How |
 | --- | --- |
-| Stop immediately | Press **`Esc` twice** (only double-`Esc` stops Feather — spoken `"stop"`/`"bye"` are ignored so conditional goals work) |
+| Stop current task | Say **"stop"** / **"stop playing"** / **"cancel"** (cancels only the active task and keeps listening; conditional goals like `"stop when score reaches 500"` pass through) |
+| Pause listening / kill switch | Say **"stop working"** / **"stop listening"** / **"bye"**, or press **`Esc` twice** anywhere |
 | Take back control mid-task | Move your mouse or press a key |
 | Type a command quietly | Click the orb |
 | Open menu / settings | Right-click the orb |

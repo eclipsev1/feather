@@ -76,7 +76,7 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
             }
         }
 
-        byte alpha = (byte)(fast ? 47 + 9 * wave + 30 * pulse : active ? 18 : 14 * pulse);
+        byte alpha = (byte)Math.Clamp((int)Math.Round(fast ? 72 + 16 * wave + 42 * pulse : active ? 18 : 14 * pulse), 0, 255);
         if (alpha == lastAlpha) return;
         lastAlpha = alpha;
         if (alpha == 0) ClearCorners();
@@ -102,8 +102,8 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
                 path.AddEllipse(x - side, y - side, side * 2, side * 2);
                 using var gradient = new PathGradientBrush(path)
                 {
-                    CenterColor = Color.FromArgb(255, 209, 116),
-                    SurroundColors = new[] { Color.FromArgb(0, 255, 184, 62) },
+                    CenterColor = Color.FromArgb(255, 204, 82),
+                    SurroundColors = new[] { Color.FromArgb(0, 255, 176, 42) },
                     Blend = new Blend { Positions = new[] { 0f, 0.45f, 0.8f, 1f },
                         Factors = new[] { 0f, 0.12f, 0.5f, 1f } }
                 };
