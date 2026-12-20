@@ -80,6 +80,7 @@ internal static class AgentLoop
         "Rules:\n" +
         "- Never jump blindly for unknown websites, videos, or recent events: use discover first OR open/focus a browser and search visibly via ctrl+l or the search box.\n" +
         "- If a site or app is ALREADY open on screen (e.g. YouTube, Spotify, Gmail, GitHub) and the user says to search, click ITS search box — do NOT press ctrl+l unless navigating to a different site.\n" +
+        "- Always stay inside the currently active app/browser for actions and searches unless the user names a different app; never click Windows Search or the taskbar to search inside an app.\n" +
         "- If a game board is already open and the user says play/start playing, do NOT click New Game/Restart/Reset/Restore popups; make moves immediately (batch 2-4 arrow keys left/right/up/down or space).\n" +
         "- Use click_id ONLY when the user asked for that exact listed element.\n" +
         "- Honor USER STEERING / UPDATED REQUEST immediately (it replaces the earlier plan/text).\n" +
@@ -806,15 +807,7 @@ internal static class AgentLoop
 
         if (mode is "click" or "point")
         {
-            var shellHit = UiaBridge.FindShellTarget(target);
-            if (shellHit != null && !shellHit.Value.IsDesktop)
-            {
-                FeatherCursor.Pulse((pointOnly ? "Here: " : "Clicking ") + Clip(target, 16), 1100, fast);
-                Actions.GlideTo(shellHit.Value.X, shellHit.Value.Y, fast ? 55 : 120, ct);
-                if (!pointOnly) Actions.ClickAt(shellHit.Value.X, shellHit.Value.Y, false, 1, ct);
-                Overlay.I?.Annotate(shellHit.Value.X, shellHit.Value.Y);
-                return (true, $"taskbar ({shellHit.Value.X},{shellHit.Value.Y})");
-            }
+            // Check foreground window UI elements FIRST so in-app controls (e.g. "Address and search bar") never hit Windows Search on the taskbar.
             if (UiaBridge.TryFindElementInList(uiElements, target, out var uiHit) &&
                 !UiaBridge.IsHighRisk(uiHit.Name))
             {
@@ -827,6 +820,21 @@ internal static class AgentLoop
                     Overlay.I?.Annotate(cx, cy);
                     Program.Log($"pointer {mode} '{Clip(target, 32)}' -> uia-fast '{Clip(uiHit.Name, 24)}' ({cx},{cy})");
                     return (true, $"uia ({cx},{cy})");
+                }
+            }
+            bool looksInAppControl = Regex.IsMatch(target ?? "", @"\b(?:address|url|search|bar|box|field|input|link|result|tab|button|menu|chat|message|send|play|reply|post)\b", RegexOptions.IgnoreCase) &&
+                                     !Regex.IsMatch(target ?? "", @"\b(?:taskbar|desktop|start\s+menu)\b", RegexOptions.IgnoreCase);
+            if (!looksInAppControl)
+            {
+                var shellHit = UiaBridge.FindShellTarget(target);
+                if (shellHit != null && !shellHit.Value.IsDesktop)
+                {
+                    FeatherCursor.Pulse((pointOnly ? "Here: " : "Clicking ") + Clip(target, 16), 1100, fast);
+                    Actions.GlideTo(shellHit.Value.X, shellHit.Value.Y, fast ? 55 : 120, ct);
+                    if (!pointOnly) Actions.ClickAt(shellHit.Value.X, shellHit.Value.Y, false, 1, ct);
+                    Overlay.I?.Annotate(shellHit.Value.X, shellHit.Value.Y);
+                    Program.Log($"pointer {mode} '{Clip(target, 32)}' -> taskbar '{Clip(shellHit.Value.Name, 24)}' ({shellHit.Value.X},{shellHit.Value.Y})");
+                    return (true, $"taskbar ({shellHit.Value.X},{shellHit.Value.Y})");
                 }
             }
         }

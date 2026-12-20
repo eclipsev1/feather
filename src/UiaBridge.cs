@@ -261,7 +261,7 @@ internal static class UiaBridge
     {
         if (label.Length == 0 || normalized.Length == 0) return 0;
         if (label == normalized) return 100;
-        if (label.Contains(normalized) || (label.Length >= 4 && normalized.Contains(label))) return 65;
+        if (label.Contains(normalized) || (label.Length >= 4 && normalized.Contains(label) && label.Length * 2 >= normalized.Length)) return 65;
         string[] wantTokens = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string[] labelTokens = label.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (wantTokens.Length == 0 || labelTokens.Length == 0) return 0;
