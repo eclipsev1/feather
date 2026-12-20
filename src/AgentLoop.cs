@@ -199,6 +199,7 @@ internal static class AgentLoop
         int invalidReplies = 0;
         int consecutiveFailures = 0;
         int executedCount = 0;
+        int steerResets = 0;
 
         string modeLabel = mode == RunMode.Continuous ? "Running until you stop" : "Working on";
         if (Actions.ForegroundWindowOverride == null)
@@ -225,14 +226,18 @@ internal static class AgentLoop
                     idleSw.Restart();
                     steeringLog.Add(hint);
                     if (steeringLog.Count > 4) steeringLog.RemoveAt(0);
-                    activeGoal = $"{goal} [UPDATED BY USER: {hint}]";
+                    activeGoal = IsStandaloneSteer(hint) ? hint : $"{goal} [UPDATED BY USER: {hint}]";
                     var steeredMode = InferMode(hint);
+                    if (steeredMode == RunMode.Command && IsStandaloneSteer(hint) &&
+                        Regex.IsMatch(hint, @"\b(?:open|search|find|go\s+to|navigate|type|write|send)\b", RegexOptions.IgnoreCase))
+                        steeredMode = RunMode.Goal;
                     if (steeredMode > mode)
                     {
                         mode = steeredMode;
                         maxTurns = mode == RunMode.Continuous ? int.MaxValue : GoalMaxTurns;
                         idleLimit = mode == RunMode.Continuous ? TimeSpan.MaxValue : TimeSpan.FromMinutes(5);
                     }
+                    if (steerResets < 12) { steerResets++; turn = 0; }
                     AddHistory(recentHistory, $"STEER '{Clip(hint, 48)}'");
                 }
                 if (justSteered && Actions.ForegroundWindowOverride == null)
@@ -306,7 +311,9 @@ internal static class AgentLoop
                 bool stopBatchForFreshFrame = false;
                 bool typedInBatch = false;
                 bool focusedAddressBar = false;
-                string effectiveGoal = steeringLog.Count > 0 ? goal + " " + string.Join(" ", steeringLog) : goal;
+                string effectiveGoal = steeringLog.Count > 0
+                    ? (IsStandaloneSteer(steeringLog[^1]) ? steeringLog[^1] : goal + " " + string.Join(" ", steeringLog))
+                    : goal;
                 bool userAskedType = AllowsTyping(effectiveGoal);
                 bool userAskedEnter = AllowsEnterAfterType(effectiveGoal);
                 bool pivotedMidBatch = false;
@@ -987,6 +994,9 @@ internal static class AgentLoop
             key, ReadStr(el, "direction"), ReadStr(el, "summary"), ReadStr(el, "query"),
             ReadInt(el, "ms"), id, ReadBool(el, "verified"));
     }
+
+    internal static bool IsStandaloneSteer(string hint) =>
+        Regex.IsMatch((hint ?? "").Trim(), @"^(?:(?:no|nope|actually|instead|now)[,.\s]+)*(?:open|search|find|go\s+to|navigate|play|start\s+playing|switch\s+to|focus|click|type|write|send|close|kill|full\s*screen|fullscreen)\b", RegexOptions.IgnoreCase);
 
     internal static bool AllowsTyping(string goal) =>
         Regex.IsMatch(goal ?? "", @"\b(?:type|write|paste|fill|put|input|message|reply|search|google|look\s+up|rename|draft|compose|send)\b", RegexOptions.IgnoreCase);

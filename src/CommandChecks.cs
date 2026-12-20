@@ -346,6 +346,9 @@ static class CommandChecks
         Check(AgentLoop.IsUnrequestedPopupOrReset("Restore", "search game 2048"), test, "unrequested Restore should be blocked");
         Check(AgentLoop.IsUnrequestedPopupOrReset("N or R New Game", "start playing the game"), test, "unrequested New Game should be blocked");
         Check(!AgentLoop.IsUnrequestedPopupOrReset("New Game", "start a new game"), test, "requested New Game must be allowed");
+        Check(AgentLoop.IsStandaloneSteer("Open helium."), test, "Open helium should replace stale goal");
+        Check(AgentLoop.IsStandaloneSteer("No, search for 2048 game."), test, "No, search should replace stale goal");
+        Check(!AgentLoop.IsStandaloneSteer("use chrome instead"), test, "modifier hint should stay additive");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
 
