@@ -184,7 +184,7 @@ public sealed class SherpaAsr : IDisposable
     public bool IsAvailable { get; private set; }
     public string LoadError { get; private set; } = "";
 
-    public float SpeechActivityRmsThreshold = 0.0042F;
+    public float SpeechActivityRmsThreshold = 0.0018F;
 
     public SherpaAsr(string modelDirectory = null, int numThreads = 4)
     {
@@ -800,12 +800,12 @@ public sealed class SherpaAsr : IDisposable
                 bool cliche = IsShortCliche(localWhisper);
                 bool nonAscii = HasNonAsciiLetter(localWhisper);
                 float rawAvg = Rms(rawSamples);
-                bool ultraQuiet = rawAvg < 0.0030F;
+                bool ultraQuiet = rawAvg < 0.0018F;
                 if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii || ultraQuiet) && offlineRecognizer != null)
                     pText = DecodeOfflineParakeet(prepared);
                 lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText);
                 // Any ultra-quiet room noise where Parakeet hears nothing is a Whisper hallucination.
-                string fused = ultraQuiet && string.IsNullOrWhiteSpace(pText) ? "" : FuseTranscripts(localWhisper, pText);
+                string fused = ultraQuiet && string.IsNullOrWhiteSpace(pText) ? "" : FuseTranscripts(localWhisper, pText, Actions.MatchesKnownAppName);
                 Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' rms={rawAvg:0.0000} -> '{fused}'");
                 return fused;
             }
@@ -894,8 +894,8 @@ public sealed class SherpaAsr : IDisposable
         }
         if (peak < 1e-5F) return null;
         float rms = (float)Math.Sqrt(sumSq / working.Length);
-        float maxGain = rms >= 0.002F ? 20.0F : 8.0F;
-        float gain = MathF.Min(0.75F / peak, 0.10F / MathF.Max(rms, 1e-5F));
+        float maxGain = rms >= 0.0010F ? 28.0F : 8.0F;
+        float gain = MathF.Min(0.80F / peak, 0.12F / MathF.Max(rms, 1e-5F));
         gain = Math.Clamp(gain, 1.0F, maxGain);
         var normalized = new float[working.Length];
         for (int i = 0; i < working.Length; i++)
@@ -1006,9 +1006,9 @@ public sealed class SherpaAsr : IDisposable
 
     void ProcessEnergyOffline(float[] samples, float rms, long chunkStart, long chunkEnd, List<Result> partials, List<Result> finals)
     {
-        float minimum = Math.Clamp(SpeechActivityRmsThreshold, 0.0015F, 0.05F);
-        float enter = Math.Max(minimum, noiseFloorRms * 2.6F);
-        float exit = Math.Max(minimum * 0.72F, noiseFloorRms * 1.75F);
+        float minimum = Math.Clamp(SpeechActivityRmsThreshold, 0.0012F, 0.05F);
+        float enter = Math.Max(minimum, noiseFloorRms * 2.4F);
+        float exit = Math.Max(minimum * 0.65F, noiseFloorRms * 1.6F);
 
         if (!inUtterance)
         {
@@ -1213,7 +1213,7 @@ public sealed class SherpaAsr : IDisposable
         return false;
     }
 
-    internal static string FuseTranscripts(string whisperText, string parakeetText)
+    internal static string FuseTranscripts(string whisperText, string parakeetText, Func<string, bool> matchesKnownApp = null)
     {
         string w = (whisperText ?? "").Trim();
         string p = (parakeetText ?? "").Trim();
@@ -1223,6 +1223,27 @@ public sealed class SherpaAsr : IDisposable
         if (nonAscii && p.Length > 0 && !HasNonAsciiLetter(p)) return p;
         if ((cliche || nonAscii) && p.Length == 0) return "";
         if (p.Length == 0) return w;
+
+        // If Parakeet clearly heard an app name installed/open on this PC inside an action command while Whisper dropped it
+        // (e.g. "Can you open helium?" vs Whisper "You can kill him."), trust Parakeet.
+        if (matchesKnownApp != null &&
+            System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:open|close|kill|focus|switch\s+to|launch|click(?:\s+on)?)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            foreach (System.Text.RegularExpressions.Match tok in System.Text.RegularExpressions.Regex.Matches(p, @"\b[A-Za-z][A-Za-z0-9\-]{3,}\b"))
+            {
+                string word = tok.Value;
+                if (word.Equals("open", StringComparison.OrdinalIgnoreCase) || word.Equals("close", StringComparison.OrdinalIgnoreCase) ||
+                    word.Equals("kill", StringComparison.OrdinalIgnoreCase) || word.Equals("click", StringComparison.OrdinalIgnoreCase) ||
+                    word.Equals("focus", StringComparison.OrdinalIgnoreCase) || word.Equals("launch", StringComparison.OrdinalIgnoreCase) ||
+                    word.Equals("play", StringComparison.OrdinalIgnoreCase) || word.Equals("with", StringComparison.OrdinalIgnoreCase) ||
+                    word.Equals("from", StringComparison.OrdinalIgnoreCase) || word.Equals("that", StringComparison.OrdinalIgnoreCase) ||
+                    word.Equals("this", StringComparison.OrdinalIgnoreCase) || word.Equals("browser", StringComparison.OrdinalIgnoreCase) ||
+                    word.Equals("window", StringComparison.OrdinalIgnoreCase) || word.Equals("switch", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (matchesKnownApp(word) && !w.Contains(word, StringComparison.OrdinalIgnoreCase))
+                    return p;
+            }
+        }
 
         // Repair Whisper "Hope and <app>" when Parakeet clearly heard "Open <app>".
         if (System.Text.RegularExpressions.Regex.IsMatch(p, @"^open\s+\S", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&

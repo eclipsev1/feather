@@ -98,10 +98,13 @@ internal static class AgentLoop
     internal static bool IsRunning => runningCount > 0;
     internal static bool WaitingForApproval => pendingApproval != null;
 
+    static volatile bool pendingFastBoost;
+
     internal static bool Steer(string hint)
     {
         hint = SanitizeLine(hint, 180);
         if (hint.Length == 0 || runningCount <= 0) return false;
+        if (Brain.HasSpeedPhrase(hint)) pendingFastBoost = true;
         PendingHints.Enqueue(hint);
         AnnotationBoard.I?.ShowResponse("Steered: " + Clip(hint, 64));
         if (Actions.ForegroundWindowOverride == null)
@@ -179,6 +182,8 @@ internal static class AgentLoop
 
         // Drain stale steering hints from any previous run.
         while (PendingHints.TryDequeue(out _)) { }
+        pendingFastBoost = false;
+        bool fastRun = fast;
 
         RunMode mode = InferMode(goal);
         int maxTurns = mode == RunMode.Continuous ? int.MaxValue : mode == RunMode.Goal ? GoalMaxTurns : CommandMaxTurns;
@@ -243,6 +248,7 @@ internal static class AgentLoop
                         idleLimit = mode == RunMode.Continuous ? TimeSpan.MaxValue : TimeSpan.FromMinutes(5);
                     }
                     if (steerResets < 12) { steerResets++; turn = 0; }
+                    if (pendingFastBoost || Brain.HasSpeedPhrase(hint)) { fastRun = true; pendingFastBoost = false; }
                     AddHistory(recentHistory, $"STEER '{Clip(hint, 48)}'");
                 }
                 if (justSteered && Actions.ForegroundWindowOverride == null)
@@ -384,8 +390,17 @@ internal static class AgentLoop
                                 var el = uiElements[act.Id - 1];
                                 bool pointOnly = Regex.IsMatch(effectiveGoal, @"^(?:please\s+|can you\s+)?(?:point(?:\s+to|\s+at)?|show me where)\b", RegexOptions.IgnoreCase);
                                 bool userAskedClose = Regex.IsMatch(effectiveGoal, @"\b(?:close|exit|quit|shut\s*down|dismiss|cancel|abort|never\s*mind|back)\b", RegexOptions.IgnoreCase);
+                                bool hasOtherWork = plan.Steps.Count > 1 ||
+                                    Regex.IsMatch(effectiveGoal, @"\b(?:open|search|find|play|type|write|go\s+to|navigate)\b", RegexOptions.IgnoreCase);
                                 if (!pointOnly && IsCloseButton(el.Name) && !userAskedClose)
                                 {
+                                    if (hasOtherWork)
+                                    {
+                                        Program.Log($"agent skipped unrequested Close click_id [{act.Id}] '{Clip(el.Name, 32)}'");
+                                        AddHistory(recentHistory, $"{executedCount}) skipped unrequested '{Clip(el.Name, 20)}' — continue task");
+                                        stopBatchForFreshFrame = true;
+                                        break;
+                                    }
                                     const string clarify = "What should I close or delete?";
                                     RecordTurn(goal, clarify);
                                     AnnotationBoard.I?.ShowResponse(clarify);
@@ -447,8 +462,17 @@ internal static class AgentLoop
                                 bool pointOnly = act.Action == "point" ||
                                     Regex.IsMatch(effectiveGoal, @"^(?:please\s+|can you\s+)?(?:point(?:\s+to|\s+at)?|show me where)\b", RegexOptions.IgnoreCase);
                                 bool userAskedClose = Regex.IsMatch(effectiveGoal, @"\b(?:close|exit|quit|shut\s*down|dismiss|cancel|abort|never\s*mind|back)\b", RegexOptions.IgnoreCase);
+                                bool hasOtherWork = plan.Steps.Count > 1 ||
+                                    Regex.IsMatch(effectiveGoal, @"\b(?:open|search|find|play|type|write|go\s+to|navigate)\b", RegexOptions.IgnoreCase);
                                 if (!pointOnly && act.Action != "hover" && IsCloseButton(target) && !userAskedClose)
                                 {
+                                    if (hasOtherWork)
+                                    {
+                                        Program.Log($"agent skipped unrequested Close click '{Clip(target, 32)}'");
+                                        AddHistory(recentHistory, $"{executedCount}) skipped unrequested '{Clip(target, 20)}' — continue task");
+                                        stopBatchForFreshFrame = true;
+                                        break;
+                                    }
                                     const string clarify = "What should I close or delete?";
                                     RecordTurn(goal, clarify);
                                     AnnotationBoard.I?.ShowResponse(clarify);
@@ -546,7 +570,7 @@ internal static class AgentLoop
                                 anyAction |= ok;
                                 batchMutated |= ok;
                                 if (!ok) consecutiveFailures++; else { consecutiveFailures = 0; idleSw.Restart(); }
-                                AddHistory(recentHistory, $"{executedCount}) {(ok ? "focused " + act.Target : "not open: " + act.Target)}");
+                                AddHistory(recentHistory, $"{executedCount}) {(ok ? "focused " + act.Target : $"not open: {act.Target} — open apps: {Actions.ListOpenApps()}")}");
                                 stopBatchForFreshFrame = true;
                                 break;
                             }
@@ -634,7 +658,7 @@ internal static class AgentLoop
                                 }
                                 else
                                 {
-                                    await Task.Delay(isArrow ? (fast ? 12 : 22) : (fast ? 45 : 85), sct).ConfigureAwait(false);
+                                    await Task.Delay(isArrow ? (fastRun ? 12 : 22) : (fastRun ? 45 : 85), sct).ConfigureAwait(false);
                                 }
                                 break;
                             }
@@ -741,15 +765,17 @@ internal static class AgentLoop
                 // Frame-delta verification with short adaptive settle poll so browser page loads aren't double-clicked.
                 lastBatchWasArrows = batchHadArrows && !batchHadOther;
                 bool screenChanged = true;
+                byte[] latestThumb = null;
                 if (batchMutated && Actions.CaptureScreenOverride == null)
                 {
                     double delta = 0;
-                    int[] waits = lastBatchWasArrows ? [35, 80] : (fast ? [55, 130, 180] : [95, 160, 200]);
+                    int[] waits = lastBatchWasArrows ? (fastRun ? [24, 55] : [35, 80]) : (fastRun ? [55, 130, 180] : [95, 160, 200]);
                     foreach (int waitMs in waits)
                     {
                         await Task.Delay(waitMs, ct).ConfigureAwait(false);
                         using Bitmap afterShot = Actions.CaptureScreen();
-                        delta = FrameDelta(beforeThumb, DownsampleGray(afterShot));
+                        latestThumb = DownsampleGray(afterShot);
+                        delta = FrameDelta(beforeThumb, latestThumb);
                         if (delta >= 0.004) break;
                     }
                     screenChanged = delta >= 0.004;
@@ -761,6 +787,19 @@ internal static class AgentLoop
                     }
                     AddHistory(recentHistory, screenChanged ? "(screen changed)" : "(no visible change — switch key or click input)");
                     Program.Log($"agent screen delta={delta:0.0000} changed={screenChanged} unchangedStreak={unchangedStreak}");
+                }
+
+                // Generic fast continuous arrow reflex loop: once the VLM confirms arrow controls work on the active window,
+                // keep pressing orthogonal-first moves verified by tiny frame deltas (~12-20 moves/sec) instead of stalling 2 s per move on the VLM.
+                if (mode == RunMode.Continuous && fastRun && lastBatchWasArrows && screenChanged && PendingHints.IsEmpty && Actions.CaptureScreenOverride == null)
+                {
+                    int burstMoves = await RunFastArrowBurstAsync(foreground, latestThumb ?? beforeThumb, lastArrowKeys, ct).ConfigureAwait(false);
+                    if (burstMoves > 0)
+                    {
+                        executedCount += burstMoves;
+                        idleSw.Restart();
+                        AddHistory(recentHistory, $"reflex({burstMoves} arrow moves)");
+                    }
                 }
 
                 if (!PendingHints.IsEmpty) continue;
@@ -994,6 +1033,76 @@ internal static class AgentLoop
         }
         catch { }
         return data;
+    }
+
+    internal static string[] BuildReflexOrder(IEnumerable<string> emittedArrows)
+    {
+        var all = new[] { "down", "left", "right", "up" };
+        static bool IsHorizontal(string k) => k is "left" or "right";
+        var picked = new List<string>(4);
+        if (emittedArrows != null)
+        {
+            foreach (string raw in emittedArrows)
+            {
+                string k = (raw ?? "").Trim().ToLowerInvariant();
+                if (k is "left" or "right" or "up" or "down" && !picked.Contains(k)) picked.Add(k);
+            }
+        }
+        foreach (string k in all) if (!picked.Contains(k)) picked.Add(k);
+        // Ensure first two moves are orthogonal (e.g. down+left or left+up) so sliding puzzles build structure instead of undoing each move.
+        string first = picked[0];
+        int orthIdx = picked.FindIndex(1, k => IsHorizontal(k) != IsHorizontal(first));
+        if (orthIdx > 1)
+        {
+            string second = picked[orthIdx];
+            picked.RemoveAt(orthIdx);
+            picked.Insert(1, second);
+        }
+        return picked.ToArray();
+    }
+
+    static async Task<int> RunFastArrowBurstAsync(IntPtr expectedFg, byte[] startThumb, List<string> emittedArrows, CancellationToken ct)
+    {
+        string[] order = BuildReflexOrder(emittedArrows);
+        var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        byte[] currentThumb = startThumb;
+        var sw = Stopwatch.StartNew();
+        int moves = 0, presses = 0, primaryToggle = 0;
+        while (moves < 12 && presses < 16 && sw.ElapsedMilliseconds < 2200 && PendingHints.IsEmpty && !ct.IsCancellationRequested)
+        {
+            if (Actions.ForegroundWindowOverride == null)
+            {
+                IntPtr fg = Actions.ForegroundWindow();
+                if (fg != expectedFg || Actions.WindowMatches(fg, "feather", "feather")) break;
+            }
+            string key = null;
+            if (!blocked.Contains(order[primaryToggle])) key = order[primaryToggle];
+            else if (!blocked.Contains(order[1 - primaryToggle])) key = order[1 - primaryToggle];
+            else key = order.FirstOrDefault(k => !blocked.Contains(k));
+            if (key == null) break;
+            primaryToggle = 1 - primaryToggle;
+
+            if (!Actions.PressKey(key, ct)) break;
+            presses++;
+            await Task.Delay(28, ct).ConfigureAwait(false);
+            using Bitmap after = Actions.CaptureScreen();
+            byte[] nextThumb = DownsampleGray(after);
+            double delta = FrameDelta(currentThumb, nextThumb);
+            if (delta >= 0.0025)
+            {
+                moves++;
+                currentThumb = nextThumb;
+                blocked.Clear();
+            }
+            else
+            {
+                blocked.Add(key);
+                if (blocked.Count >= 4) break;
+            }
+        }
+        if (presses > 0)
+            Program.Log($"agent reflex burst moves={moves} presses={presses} ms={sw.ElapsedMilliseconds} order={string.Join(",", order)}");
+        return moves;
     }
 
     internal static double FrameDelta(byte[] a, byte[] b)

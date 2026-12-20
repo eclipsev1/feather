@@ -321,6 +321,10 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Note 2048.", "No, twenty forty eight.") == "No, 2048.", test, "leading Note->No fusion failed");
         Check(SherpaAsr.FuseTranscripts("Search 24-8.", "Surge twenty forty eight.") == "Search 2048.", test, "split-digit fusion failed");
         Check(SherpaAsr.FuseTranscripts("Hope and brave.", "Open brave.") == "Open brave.", test, "Hope and->Open fusion failed");
+        Check(SherpaAsr.FuseTranscripts("You can kill him.", "Can you open helium?", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)) == "Can you open helium?", test, "dynamic app-name fusion failed");
+        Check(Brain.HasSpeedPhrase("Go lightning mode, play it as fast as you can."), test, "HasSpeedPhrase failed");
+        var rOrder = AgentLoop.BuildReflexOrder(new[] { "left", "right", "up", "down" });
+        Check(rOrder.Length == 4 && rOrder[0] == "left" && (rOrder[1] is "up" or "down"), test, "BuildReflexOrder must prioritize orthogonal pair first");
         Check(UiaBridge.MatchLabelScore("zink", "zinc") >= 60, test, "UIA 1-char homophone zinc/zink failed");
         Check(UiaBridge.MatchLabelScore("search", "address and search bar") == 0, test, "taskbar Search must not match browser address bar");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "") == "", test, "uncorroborated cliche was not dropped");

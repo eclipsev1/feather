@@ -14,9 +14,19 @@ internal static class WhisperServer
     const int Port = 8178;
     const string BaseUrl = "http://127.0.0.1:8178";
     const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, say, hello, undo, delete that, point, drag, hover, scroll, search, play, start playing, full screen, new tab, refresh, back, forward, yes, no, confirm, cancel, stop, keep going, lightning mode.";
-    static string Prompt => string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
-        ? DefaultPrompt
-        : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
+    static string Prompt
+    {
+        get
+        {
+            string basePrompt = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
+                ? DefaultPrompt
+                : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
+            string extra = Actions.GetDynamicAsrTerms();
+            if (string.IsNullOrEmpty(extra)) return basePrompt;
+            string combined = basePrompt.TrimEnd('.') + ", " + extra + ".";
+            return combined.Length <= 340 ? combined : combined[..340];
+        }
+    }
 
     static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {

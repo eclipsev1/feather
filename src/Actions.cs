@@ -334,7 +334,80 @@ public static class Actions
         if (best == IntPtr.Zero) return false;
         if (IsIconic(best)) ShowWindow(best, 9); // SW_RESTORE
         SetForegroundWindow(best);
-        return true;
+        for (int i = 0; i < 2 && GetForegroundWindow() != best; i++)
+            Thread.Sleep(25);
+        return GetForegroundWindow() == best;
+    }
+
+    static long dynamicTermsTick;
+    static string dynamicTermsCache = "";
+    static HashSet<string> knownAppTokens = new(StringComparer.OrdinalIgnoreCase);
+
+    static void RefreshDynamicAppTerms()
+    {
+        long now = Environment.TickCount64;
+        lock (AppsCacheGate)
+        {
+            if (dynamicTermsCache.Length > 0 && now - dynamicTermsTick < 60_000) return;
+        }
+        var terms = new List<string>();
+        var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddTerm(string raw)
+        {
+            string clean = (raw ?? "").Trim();
+            if (clean.Length < 4 || clean.Length > 18) return;
+            if (!System.Text.RegularExpressions.Regex.IsMatch(clean, @"^[A-Za-z][A-Za-z0-9\-]*$")) return;
+            if (ProtectedProcesses.Contains(clean)) return;
+            if (seen.Add(clean) && terms.Count < 20) terms.Add(clean);
+            tokens.Add(clean);
+        }
+        if (ForegroundWindowOverride == null)
+        {
+            int selfPid = Environment.ProcessId;
+            try
+            {
+                EnumWindows((h, _) =>
+                {
+                    if (!IsWindowVisible(h)) return true;
+                    GetWindowThreadProcessId(h, out uint pid);
+                    if (pid == 0 || pid == selfPid || WindowTitle(h).Trim().Length == 0) return true;
+                    try { AddTerm(Process.GetProcessById((int)pid).ProcessName); } catch { }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+        }
+        List<(string Name, string AppId)> apps;
+        lock (AppsCacheGate) { apps = CachedStartApps; }
+        if (apps != null)
+        {
+            foreach (var (name, _) in apps)
+            {
+                string first = name.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                if (first.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)) AddTerm(first);
+                else if (first.Length >= 5) tokens.Add(first);
+            }
+        }
+        lock (AppsCacheGate)
+        {
+            dynamicTermsCache = string.Join(", ", terms);
+            knownAppTokens = tokens;
+            dynamicTermsTick = now;
+        }
+    }
+
+    internal static string GetDynamicAsrTerms()
+    {
+        RefreshDynamicAppTerms();
+        lock (AppsCacheGate) return dynamicTermsCache;
+    }
+
+    internal static bool MatchesKnownAppName(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token) || token.Length < 4) return false;
+        RefreshDynamicAppTerms();
+        lock (AppsCacheGate) return knownAppTokens.Contains(token.Trim());
     }
 
     static readonly HashSet<string> ProtectedProcesses = new(StringComparer.OrdinalIgnoreCase)

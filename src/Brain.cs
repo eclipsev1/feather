@@ -1154,9 +1154,13 @@ public sealed class Brain
         if (SpeedMode) Speak("done", true, ct);
     }
 
+    static readonly Regex SpeedPhraseRx = new(@"\b(?:(?:go|in)\s+)?(?:lightning\s+mode|turbo\s+mode|max(?:imum)?\s+speed|full\s+speed|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|fast\s+as\s+you\s+can)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    internal static bool HasSpeedPhrase(string text) => !string.IsNullOrWhiteSpace(text) && SpeedPhraseRx.IsMatch(text);
+
     internal static string StripSpeedPhrases(string goal)
     {
-        string s = Regex.Replace(goal ?? "", @"\b(?:in\s+)?(?:lightning\s+mode|turbo\s+mode|max(?:imum)?\s+speed|full\s+speed|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|fast\s+as\s+you\s+can)\b", " ", RegexOptions.IgnoreCase);
+        string s = SpeedPhraseRx.Replace(goal ?? "", " ");
         s = Regex.Replace(s, @"\s+([.!?,])", "$1");
         s = Regex.Replace(s, @"\s+", " ").Trim().Trim(',', ' ');
         return s.Length > 0 ? s : (goal ?? "").Trim();
@@ -1165,8 +1169,9 @@ public sealed class Brain
     async Task DoAgentTask(string goal, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
+        bool fastNow = SpeedMode || HasSpeedPhrase(goal);
         goal = StripSpeedPhrases(goal);
-        string outcome = await AgentLoop.RunAsync(goal, SpeedMode, ct).ConfigureAwait(false);
+        string outcome = await AgentLoop.RunAsync(goal, fastNow, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         Overlay.I?.Log(outcome, sw.Elapsed.TotalMilliseconds, true);
         Overlay.I?.Heard(outcome, true);
