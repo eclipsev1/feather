@@ -480,6 +480,33 @@ internal static class SwoopletClient
             if (local == null) return null;
             int rx = vs.Left + (int)Math.Round(local.Value.x * vs.Width / (double)shot.Width);
             int ry = vs.Top + (int)Math.Round(local.Value.y * vs.Height / (double)shot.Height);
+            double shift1 = Math.Sqrt((rx - gx) * (double)(rx - gx) + (ry - gy) * (double)(ry - gy));
+            // ZoomClick (arXiv:2512.05941) stage-2 confirmation: when stage 1 shifts >42 px from coarse guess
+            // on small icons/buttons (skip wide text/compose fields), confirm with a tight 224x128 (28-patch) crop.
+            bool isWideField = System.Text.RegularExpressions.Regex.IsMatch(target, @"\b(?:field|input|box|bar|editor|compose|textarea|recipients)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (shift1 > 42 && !isWideField && shot.Width > 260 && shot.Height > 160)
+            {
+                int cw2 = Math.Min(shot.Width, 224), ch2 = Math.Min(shot.Height, 128);
+                int sx2 = Math.Clamp((int)Math.Round(local.Value.x - cw2 / 2.0), 0, shot.Width - cw2);
+                int sy2 = Math.Clamp((int)Math.Round(local.Value.y - ch2 / 2.0), 0, shot.Height - ch2);
+                byte[] cropPng2;
+                using (var crop2 = shot.Clone(new Rectangle(sx2, sy2, cw2, ch2), shot.PixelFormat))
+                    cropPng2 = EncodeResizedPng(crop2, 200, 1.0);
+                var (ans2, _, _, ms2) = await CompleteAsync(prompt, cropPng2, 20, ct).ConfigureAwait(false);
+                var local2 = ParseNormalizedPoint(ans2, sx2, sy2, cw2, ch2);
+                if (local2 != null)
+                {
+                    int rx2 = vs.Left + (int)Math.Round(local2.Value.x * vs.Width / (double)shot.Width);
+                    int ry2 = vs.Top + (int)Math.Round(local2.Value.y * vs.Height / (double)shot.Height);
+                    double shift2 = Math.Sqrt((rx2 - rx) * (double)(rx2 - rx) + (ry2 - ry) * (double)(ry2 - ry));
+                    if (shift2 <= 64)
+                    {
+                        Program.Log($"SwoopletClient zoom2 '{target}' ({gx},{gy})->({rx},{ry})->({rx2},{ry2}) ({ms + ms2:0}ms)");
+                        return (rx2, ry2);
+                    }
+                    Program.Log($"SwoopletClient zoom2-reject '{target}' jump={shift2:0}px -> keeping ({rx},{ry})");
+                }
+            }
             Program.Log($"SwoopletClient closeup '{target}' ({gx},{gy}) -> ({rx},{ry}) ({ms:0}ms)");
             return (rx, ry);
         }

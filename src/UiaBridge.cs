@@ -191,6 +191,16 @@ internal static class UiaBridge
         return upper.Contains("SIGN IN") || upper.Contains("LOG IN") || upper.Contains("LOGIN");
     }
 
+    /// <summary>
+    /// Switching to a browser tab whose page title happens to say "Sign In", "Send", or "Save"
+    /// never submits a form or deletes anything (tab Close X buttons are ControlType.Button, not TabItem).
+    /// </summary>
+    internal static bool IsHighRiskControl(string name, string controlType)
+    {
+        if (controlType is "TabItem" or "Tab") return false;
+        return IsHighRisk(name);
+    }
+
     internal static async Task<List<ElementInfo>> ListAsync(IntPtr foreground, int max = 40, string goalHint = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

@@ -605,14 +605,8 @@ internal sealed class AnnotationBoard : IDisposable
                         g.FillPath(pb, pp);
                         if (fast)
                         {
-                            using var grad = new LinearGradientBrush(pr, Color.FromArgb(Math.Min(220, a), 94, 234, 212), Color.FromArgb(Math.Min(220, a), 251, 191, 36), 18f);
-                            grad.InterpolationColors = new ColorBlend
-                            {
-                                Colors = [Color.FromArgb(Math.Min(220, a), 94, 234, 212), Color.FromArgb(Math.Min(220, a), 192, 132, 252), Color.FromArgb(Math.Min(220, a), 251, 191, 36)],
-                                Positions = [0f, 0.52f, 1f],
-                            };
-                            using var ufRim = new Pen(grad, 1.35f);
-                            g.DrawPath(ufRim, pp);
+                            using var goldRim = new Pen(Color.FromArgb(Math.Min(220, a), 255, 226, 133), 1.35f);
+                            g.DrawPath(goldRim, pp);
                         }
                         using var tb = new SolidBrush(Color.FromArgb(Math.Min(255, a + 5), 255, 255, 255));
                         format.Alignment = StringAlignment.Center;
@@ -632,14 +626,8 @@ internal sealed class AnnotationBoard : IDisposable
                             if (fast)
                             {
                                 int ra = (int)Math.Round(210 * (cardAlphaScale / 255f));
-                                using var grad = new LinearGradientBrush(rect, Color.FromArgb(ra, 94, 234, 212), Color.FromArgb(ra, 251, 191, 36), 18f);
-                                grad.InterpolationColors = new ColorBlend
-                                {
-                                    Colors = [Color.FromArgb(ra, 94, 234, 212), Color.FromArgb(ra, 192, 132, 252), Color.FromArgb(ra, 251, 191, 36)],
-                                    Positions = [0f, 0.52f, 1f],
-                                };
-                                using var ufRim = new Pen(grad, 1.5f);
-                                g.DrawPath(ufRim, path);
+                                using var goldRim = new Pen(Color.FromArgb(ra, 255, 226, 133), 1.5f);
+                                g.DrawPath(goldRim, path);
                             }
                         }
                         if (visibleText.Length > 0)

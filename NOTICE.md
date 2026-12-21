@@ -27,3 +27,5 @@ Third-party open-source adaptations (code only):
 - `deegolol/echo` (MIT) — cursor physics, loop breaker, pre-warm diff helpers, orb motion, generic UI word guard, in-page tie-break
 - `kenveroworks/benson` (MIT) — privacy policy, power policy, browser URL/CDP helpers, streaming scanners, timing/wait policies, Earlybird C# inference port, MCP server skeleton, untrusted payload nonce sanitizer
 - `byte271/BlinkDive` (Apache-2.0) — `NativeObservationLane` bounded UIA COM worker lane, `ActionReview` FormKC/CamelCase high-risk label normalization, exterior SoM badge placement for small controls
+- `lymvista/DeskDive` (MIT OR Apache-2.0) — `ScoreFocusWindow` tiered ranking & `DWMWA_CLOAKED` filtering, Win11 Notepad 15 ms `VK_PACKET` character gap
+- `Rikinshah787/open-skydive` (MIT OR Apache-2.0) — `LessonsStore` per-app repeated-mistake memory, 15 s instant-command repeat window, stuck-turn label-only advisor guidance

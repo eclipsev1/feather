@@ -90,7 +90,7 @@ internal static class WhisperServer
 
     static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
-        Timeout = TimeSpan.FromMilliseconds(3500),
+        Timeout = TimeSpan.FromMilliseconds(2800),
     };
     static readonly object ProcLock = new();
     static Process proc;
@@ -308,6 +308,10 @@ internal static class WhisperServer
             return (pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p) ? p : "", $"runaway({w.WordCount}w/{w.DurationSec:0.1}s vs p={pWords}w)");
         if (w.AvgLogProb < -0.75 && pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p))
             return (p, $"low-alp({w.AvgLogProb:0.00})");
+        // Drop weak uncorroborated Whisper room-noise guesses when Parakeet heard nothing or filler.
+        if ((pWords == 0 || SherpaAsr.IsBackchannelOrFiller(p)) &&
+            ((w.MinWordProb >= 0 && w.MinWordProb < 0.25 && w.AvgLogProb < -0.45) || w.AvgLogProb < -0.65))
+            return ("", $"weak-uncorr(alp={w.AvgLogProb:0.00},wp={w.MinWordProb:0.00})");
         return (w.Text ?? "", "whisper");
     }
 

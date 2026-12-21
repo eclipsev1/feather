@@ -252,7 +252,7 @@ internal sealed class FeatherWidget : Form
                 {
                     if (speed != null)
                     {
-                        var edge = speed.Value ? Color.FromArgb(30, 38, 86) : Color.FromArgb(48, 49, 54);
+                        var edge = speed.Value ? Color.FromArgb(98, 70, 18) : Color.FromArgb(48, 49, 54);
                         BackColor = edge;
                         web.DefaultBackgroundColor = edge;
                     }

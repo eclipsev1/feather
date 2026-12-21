@@ -466,7 +466,7 @@ internal sealed class Controller : IDisposable
         var target = targetWindow;
         if (!IsTargetWindow(target)) return false;
         if (IsIconic(target)) ShowWindow(target, RestoreWindow);
-        if (GetForegroundWindow() != target) SetForegroundWindow(target);
+        if (GetForegroundWindow() != target) Actions.ForceForegroundWindow(target);
         for (int i = 0; i < 8; i++)
         {
             if (GetForegroundWindow() == target) return true;

@@ -1704,9 +1704,14 @@ public sealed class SherpaAsr : IDisposable
             w = System.Text.RegularExpressions.Regex.Replace(w, @"^(?:note|know|not)\b", "No,", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
-        // Repair Whisper split/dropped-zero digits (e.g. "24-8", "248gamelink", "24A") using Parakeet's spoken pair number ("twenty forty eight" -> "2048").
+        // Repair Whisper split/dropped-zero digits (e.g. "24-8", "248gamelink", "24A") using Parakeet's spoken pair OR literal 4-digit number ("2048").
         {
             string digits = TryExtractFourDigitSpoken(p);
+            if (digits == null)
+            {
+                var p4 = System.Text.RegularExpressions.Regex.Match(p, @"\b(\d{4})\b");
+                if (p4.Success) digits = p4.Groups[1].Value;
+            }
             if (digits != null && digits.Length == 4)
             {
                 string collapsed = digits[1] == '0' ? $"{digits[0]}{digits[2]}{digits[3]}" : digits;
@@ -1963,7 +1968,9 @@ public sealed class SherpaAsr : IDisposable
                bare.Contains("thank you for watching") || bare.Contains("please subscribe") ||
                bare.Contains("dont forget to subscribe") || bare.Contains("like and subscribe") ||
                bare.Contains("ill see you next time") || bare.Contains("see you next time") ||
-               bare.Contains("see you in the next video") || bare.Contains("see you soon");
+               bare.Contains("see you in the next video") || bare.Contains("see you soon") ||
+               bare.Contains("well be right back") || bare.Contains("thanks for listening") ||
+               bare.Contains("thank you for listening");
     }
 
     internal static bool IsBackchannelOrFiller(string text)

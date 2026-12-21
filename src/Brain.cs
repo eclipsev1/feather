@@ -357,7 +357,7 @@ public sealed class Brain
         if (final && AgentLoop.WaitingForApproval)
         {
             string bare = initial.TrimEnd('.', '!', '?').Trim();
-            if (bare is "confirm" or "yes confirm" or "yes i confirm" or "i confirm" or "yep confirm" or "approve" or "go ahead" or "yes go ahead" or "do it" or "yes do it")
+            if (bare is "confirm" or "confirmed" or "yes confirm" or "yes confirmed" or "yes i confirm" or "i confirm" or "yep confirm" or "approve" or "approved" or "allow" or "go ahead" or "yes go ahead" or "do it" or "yes do it")
             {
                 AgentLoop.TryAnswerApproval(true);
                 MarkLocalAction();
@@ -1084,8 +1084,20 @@ public sealed class Brain
         if (inBrowser && Regex.IsMatch(t, @"^(?:go\s+forward|navigate\s+forward|forward\s+a\s+page)$")) { FireQuick("key:fwd", "go forward", _ => Actions.PressKey("alt+right"), direct); return; }
         if (inBrowser && Regex.IsMatch(t, @"^(?:refresh|reload)(?:\s+(?:the\s+|this\s+)?(?:page|tab))?$")) { FireQuick("key:refresh", "refresh", _ => Actions.PressKey("ctrl+r"), direct); return; }
         if (inBrowser && Regex.IsMatch(t, @"^(?:find(?:\s+(?:on|in)\s+(?:this\s+|the\s+)?page)?|(?:open|show)\s+(?:the\s+)?find(?:\s+bar)?)$")) { FireQuick("key:find", "find", _ => Actions.PressKey("ctrl+f"), direct); return; }
-        if (inBrowser && Regex.IsMatch(t, @"^zoom\s+in$")) { FireQuick("key:zoomin", "zoom in", _ => Actions.PressKey("ctrl+="), direct); return; }
-        if (inBrowser && Regex.IsMatch(t, @"^zoom\s+out$")) { FireQuick("key:zoomout", "zoom out", _ => Actions.PressKey("ctrl+-"), direct); return; }
+        if (final && Regex.IsMatch(t.TrimEnd('.', '!', '?'), @"^(?:again|do (?:it|that) again|once more|one more time|same again|a (?:little|bit) more|keep scrolling)$") &&
+            lastInstantAction != null && Environment.TickCount64 - lastInstantTick <= 15_000)
+        {
+            bool half = Regex.IsMatch(t, @"little|bit");
+            string repKey = lastInstantKey;
+            string repLabel = lastInstantLabel;
+            Action<CancellationToken> repAct = half && lastInstantScrollDelta != 0
+                ? _ => Actions.Scroll(lastInstantScrollDelta / 2)
+                : lastInstantAction;
+            FireQuick(repKey, half ? repLabel + " (a bit)" : repLabel, repAct, direct);
+            return;
+        }
+        if (inBrowser && Regex.IsMatch(t, @"^zoom\s+in$")) { RememberInstant("key:zoomin", "zoom in", _ => Actions.PressKey("ctrl+=")); FireQuick("key:zoomin", "zoom in", _ => Actions.PressKey("ctrl+="), direct); return; }
+        if (inBrowser && Regex.IsMatch(t, @"^zoom\s+out$")) { RememberInstant("key:zoomout", "zoom out", _ => Actions.PressKey("ctrl+-")); FireQuick("key:zoomout", "zoom out", _ => Actions.PressKey("ctrl+-"), direct); return; }
         if (inBrowser && Regex.IsMatch(t, @"^(?:reset\s+zoom|zoom\s+reset)$")) { FireQuick("key:zoomreset", "reset zoom", _ => Actions.PressKey("ctrl+0"), direct); return; }
         if (Regex.IsMatch(t, @"^(?:(?:go|make\s+it|put\s+it|exit)\s+)?full\s*screen(?:\s+(?:it|this|that|the\s+(?:game|page|video|window)))?$")) { FireQuick("key:fullscreen", "fullscreen", _ => Actions.PressKey("f11"), direct); return; }
         if (TryExtractSeekSpec(t, out double? seekRatio, out TimeSpan? seekAbs, out TimeSpan? seekDelta))
@@ -1127,8 +1139,8 @@ public sealed class Brain
             FireQuick("key:seek:" + key, $"seek {((fallbackDigit - '0') * 10)}%", _ => Actions.PressKey(key), direct);
             return;
         }
-        if (Regex.IsMatch(t, @"^scroll\s+(?:down|a\s+bit\s+down)$")) { FireQuick("scroll:down", "scroll down", _ => Actions.Scroll(-480), direct); return; }
-        if (Regex.IsMatch(t, @"^scroll\s+(?:up|a\s+bit\s+up)$")) { FireQuick("scroll:up", "scroll up", _ => Actions.Scroll(480), direct); return; }
+        if (Regex.IsMatch(t, @"^scroll\s+(?:down|a\s+bit\s+down)$")) { RememberInstant("scroll:down", "scroll down", _ => Actions.Scroll(-480), -480); FireQuick("scroll:down", "scroll down", _ => Actions.Scroll(-480), direct); return; }
+        if (Regex.IsMatch(t, @"^scroll\s+(?:up|a\s+bit\s+up)$")) { RememberInstant("scroll:up", "scroll up", _ => Actions.Scroll(480), 480); FireQuick("scroll:up", "scroll up", _ => Actions.Scroll(480), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+to\s+(?:the\s+)?top$")) { FireQuick("key:top", "top", _ => Actions.Tap(0x24), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+to\s+(?:the\s+)?bottom$")) { FireQuick("key:bottom", "bottom", _ => Actions.Tap(0x23), direct); return; }
         if (inBrowser && Regex.IsMatch(t, @"^(?:show|switch\s+to|focus)\s+(?:the\s+)?address\s+bar$")) { FireQuick("key:addr", "address bar", _ => Actions.PressKey("ctrl+l"), direct); return; }
@@ -1491,6 +1503,21 @@ public sealed class Brain
             correctionAnchor = prefixedSegment;
             return true;
         }
+    }
+
+    // open-skydive instant.rs: 15 s repeat window for scroll/zoom commands ("again", "a little more").
+    string lastInstantKey = "", lastInstantLabel = "";
+    Action<CancellationToken> lastInstantAction;
+    int lastInstantScrollDelta;
+    long lastInstantTick;
+
+    void RememberInstant(string key, string label, Action<CancellationToken> action, int scrollDelta = 0)
+    {
+        lastInstantKey = key;
+        lastInstantLabel = label;
+        lastInstantAction = action;
+        lastInstantScrollDelta = scrollDelta;
+        lastInstantTick = Environment.TickCount64;
     }
 
     void FireQuick(string key, string label, Action<CancellationToken> action, bool direct)

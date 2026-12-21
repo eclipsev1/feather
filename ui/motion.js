@@ -13,7 +13,7 @@ const profiles = {
 };
 const blues = ['#d8f6ff', '#7ee0fc', '#49affd', '#4788f7', '#8fa2ff', '#0f233a'];
 const quiet = ['#dce7f0', '#b1c8da', '#8ca9c4', '#7591b8', '#98afc9', '#222d3a'];
-const golds = ['#dcf8ff', '#6ee7ff', '#818cf8', '#c084fc', '#ffcf6e', '#1a1236'];
+const golds = ['#fff7d9', '#ffe49e', '#ffc766', '#e89b44', '#ffd08a', '#39230e'];
 const clamp = (n, a = 0, b = 1) => Math.min(b, Math.max(a, n));
 
 // 7-puff cloud geometry (angle deg, distance from center, radius) — MIT Echo bar.rs

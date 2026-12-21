@@ -25,7 +25,7 @@ function cornerLight(){
       const pool=Math.exp(-3.6*(u*u+v*v));
       const alpha=(47*edge+12*pool)*(1-u**4)*(1-v**4);
       const dust=(rand()+rand()-1)*3.7*Math.min(1,alpha*.3);
-      pixels[i]=Math.round(92+163*u); pixels[i+1]=Math.round(212-72*u+26*edge); pixels[i+2]=Math.round(255-125*u+18*v);
+      pixels[i]=255; pixels[i+1]=191+22*edge; pixels[i+2]=101+31*edge;
       pixels[i+3]=Math.floor(alpha+dust+rand());
     }
   }

@@ -695,8 +695,11 @@ internal static class AgentLoop
         string appTip = GetCompactAppTip(world?.ProcessName ?? "", title);
         if (!string.IsNullOrEmpty(appTip))
             userSb.Append("App shortcuts: ").Append(appTip).Append('\n');
-        userSb.Append("Open apps: ").Append(PrivacyRedactor.RedactText(Actions.ListOpenApps())).Append('\n');
-        userSb.Append("Recent chat:\n").Append(FormatRecentTurns()).Append('\n');
+        if (!privacyBlocked)
+        {
+            string appLessons = LessonsStore.FormatForApp(world?.ProcessName ?? "");
+            if (appLessons.Length > 0) userSb.Append(appLessons).Append('\n');
+        }
         if (!privacyBlocked && !SkipTurnPersistence)
         {
             try
@@ -706,6 +709,8 @@ internal static class AgentLoop
             }
             catch { }
         }
+        userSb.Append("Recent chat:\n").Append(FormatRecentTurns()).Append('\n');
+        userSb.Append("Open apps: ").Append(PrivacyRedactor.RedactText(Actions.ListOpenApps())).Append('\n');
         string screenNonce = Guid.NewGuid().ToString("N")[..8];
         if (!privacyBlocked && CdpBrowserClient.Enabled && (world?.ProcessName ?? "").ToLowerInvariant() is "chrome" or "msedge" or "brave")
         {
@@ -727,7 +732,7 @@ internal static class AgentLoop
         if (lastMissedClick is { } mc)
             userSb.Append($"SELF-CORRECTION: Previous click on '{Clip(mc.label, 28)}' at ({mc.x},{mc.y}) [marked with RED crosshair] had NO effect. Inspect the red marker on the screenshot, see why it missed, and pick a DIFFERENT target, @(x%,y%), right-click, scroll, or shortcut.\n");
         if (unchangedStreak >= 2 || repeatStreak >= 2)
-            userSb.Append("STUCK: Last actions did not change the screen. Switch strategy now (click the input box, press ctrl+l, try click_id, scroll, esc, alt+tab, or briefly ask with say).\n");
+            userSb.Append("STUCK (ADVISOR): Last actions had no effect. Stop repeating coordinates — name the exact visible UI label in quotes, click an input box, or prefer a keyboard shortcut (ctrl+l, ctrl+f, tab, esc, alt+tab, scroll, or inspect).\n");
                 if (world != null)
                 {
                     string wh = WorldState.FormatCompactHeader(world);
@@ -817,7 +822,7 @@ internal static class AgentLoop
                                     {
                                         var eel = uiElements[st.Id - 1];
                                         if (!IsCloseButton(eel.Name) && !IsUnrequestedPopupOrReset(eel.Name, activeGoal) &&
-                                            !UiaBridge.IsHighRisk(eel.Name) && !IsToggleAlreadySatisfied(activeGoal, eel.Name) &&
+                                            !UiaBridge.IsHighRiskControl(eel.Name, eel.Type) && !IsToggleAlreadySatisfied(activeGoal, eel.Name) &&
                                             !(eel.Selected == true && eel.Type is "RadioButton" or "TabItem" &&
                                               !Regex.IsMatch(activeGoal, @"\b(?:toggle|uncheck|deselect|turn\s+off|disable|double|twice|again)\b", RegexOptions.IgnoreCase)) &&
                                             !(eel.Y < 45 && eel.H <= 56 && Regex.IsMatch((eel.Name ?? "").Trim(), @"^(?:restore(?:\s+down)?|minimize)$", RegexOptions.IgnoreCase)))
@@ -1137,7 +1142,6 @@ internal static class AgentLoop
                 if (!string.IsNullOrWhiteSpace(plan.Note))
                     scratchpad = SanitizeLine(plan.Note, 240);
                 // Keep rolling multi-turn memory so Haiku retains reasoning across turns AND gets 90%+ prompt cache hits.
-                if (echoFastJson == null)
                 {
                     string compactTurnUser = $"Window: {title} | Goal: {Clip(activeGoal, 120)} | Steps: {(recentHistory.Count == 0 ? "none" : Clip(string.Join("; ", recentHistory), 220))}";
                     turnHistory.Add(new Model.ChatTurn(compactTurnUser, Clip(result.text.ReplaceLineEndings(" "), 380)));
@@ -1298,7 +1302,7 @@ internal static class AgentLoop
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
-                                if (!pointOnly && UiaBridge.IsHighRisk(el.Name) && !(deleteApprovedForRun && IsInAppDeleteLabel(el.Name)))
+                                if (!pointOnly && UiaBridge.IsHighRiskControl(el.Name, el.Type) && !(deleteApprovedForRun && IsInAppDeleteLabel(el.Name)))
                                 {
                                     bool okApprove = await RequestApprovalAsync($"click \"{Clip(el.Name, 36)}\"", foreground, sct).ConfigureAwait(false);
                                     if (!okApprove)
@@ -1521,7 +1525,7 @@ internal static class AgentLoop
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
-                                if (UiaBridge.IsHighRisk(el.Name) && !(deleteApprovedForRun && IsInAppDeleteLabel(el.Name)))
+                                if (UiaBridge.IsHighRiskControl(el.Name, el.Type) && !(deleteApprovedForRun && IsInAppDeleteLabel(el.Name)))
                                 {
                                     bool okApprove = await RequestApprovalAsync($"click \"{Clip(el.Name, 36)}\"", foreground, sct).ConfigureAwait(false);
                                     if (!okApprove) { string denied = $"Skipped high-risk click on \"{Clip(el.Name, 36)}\"."; RecordTurn(goal, denied); return denied; }
@@ -1604,7 +1608,10 @@ internal static class AgentLoop
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
-                                if (!pointOnly && act.Action != "hover" && UiaBridge.IsHighRisk(target) && !(deleteApprovedForRun && IsInAppDeleteLabel(target)))
+                                bool looksBrowserTabClick = Actions.IsBrowserWindow(foreground) && act.NormY is >= 0 and <= 55 &&
+                                    Regex.IsMatch(target.Trim(), @"\btab$", RegexOptions.IgnoreCase) &&
+                                    !Regex.IsMatch(target, @"\b(?:close|x)\b", RegexOptions.IgnoreCase);
+                                if (!pointOnly && act.Action != "hover" && UiaBridge.IsHighRiskControl(target, looksBrowserTabClick ? "TabItem" : "") && !(deleteApprovedForRun && IsInAppDeleteLabel(target)))
                                 {
                                     bool okApprove = await RequestApprovalAsync($"click \"{Clip(target, 36)}\"", foreground, sct).ConfigureAwait(false);
                                     if (!okApprove)
@@ -1654,7 +1661,7 @@ internal static class AgentLoop
                                         lastClickAttempt = (act.Action, cx, cy, target);
                                         if (act.Action is "click" or "double_click" && Actions.CaptureScreenOverride == null && !(fastRun && plan.Steps.Count > 1))
                                         {
-                                            await Task.Delay(fastRun ? 6 : 45, sct).ConfigureAwait(false);
+                                            await Task.Delay(mode == RunMode.Continuous ? 6 : (fastRun ? 35 : 45), sct).ConfigureAwait(false);
                                             using var postClick = Actions.CaptureScreen();
                                             clickNoop = ClickAccuracy.LeftPixelsUnchanged(shot, postClick, cx, cy);
                                             prevClickUnchanged = clickNoop;
@@ -2240,7 +2247,11 @@ internal static class AgentLoop
                         unchangedStreak++;
                         if (lastBatchWasArrows) foreach (var ak in lastArrowKeys) deadArrowKeys.Add(ak);
                         if (lastClickAttempt is { } mcMiss)
+                        {
                             lastMissedClick = (mcMiss.x, mcMiss.y, mcMiss.label);
+                            if (!privacyBlocked && !SkipTurnPersistence && unchangedStreak >= 2)
+                                LessonsStore.RecordDeadClick(world?.ProcessName ?? "", mcMiss.label);
+                        }
                     }
                     string pivot = lastClickAttempt is { } lc
                         ? clickBreaker.Record(lc.verb, lc.x, lc.y, beforeThumb, clipboardChanged ? 5.0 : (tightChanged && deltaPct < 0.4 ? 1.0 : deltaPct))

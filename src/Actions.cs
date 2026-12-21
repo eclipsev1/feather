@@ -23,6 +23,12 @@ public static class Actions
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int dwProcessId);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int pvAttribute, int cbAttribute);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] static extern bool LockWorkStation();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
@@ -82,13 +88,23 @@ public static class Actions
         for (int i = keys.Length - 1; i >= 0; i--) KeyUp(keys[i]);
     }
 
-    /// <summary>Types arbitrary Unicode text in one SendInput batch per chunk.</summary>
+    /// <summary>Types arbitrary Unicode text in one SendInput batch per chunk (uses 15 ms per-char gap on Win11 Notepad to prevent VK_PACKET drops, per MIT/Apache-2.0 DeskDive).</summary>
     public static void TypeText(string text, int delayMs = 0, CancellationToken ct = default)
     {
         var handler = TypeTextOverride;
         if (handler != null) { handler(text, delayMs, ct); return; }
         if (string.IsNullOrEmpty(text)) return;
-        const int chunk = 64;
+        int effDelay = delayMs;
+        int chunk = 64;
+        if (effDelay == 0 && ForegroundWindowOverride == null)
+        {
+            string fgProc = ForegroundProcessName(ForegroundWindow());
+            if (fgProc.Equals("notepad", StringComparison.OrdinalIgnoreCase))
+            {
+                chunk = 1;
+                effDelay = 15;
+            }
+        }
         for (int off = 0; off < text.Length; off += chunk)
         {
             ct.ThrowIfCancellationRequested();
@@ -102,10 +118,10 @@ public static class Actions
             }
             ct.ThrowIfCancellationRequested();
             SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
-            if (delayMs > 0 && off + n < text.Length)
+            if (effDelay > 0 && off + n < text.Length)
             {
-                if (!ct.CanBeCanceled) Thread.Sleep(delayMs);
-                else if (ct.WaitHandle.WaitOne(delayMs)) throw new OperationCanceledException(ct);
+                if (!ct.CanBeCanceled) Thread.Sleep(effDelay);
+                else if (ct.WaitHandle.WaitOne(effDelay)) throw new OperationCanceledException(ct);
             }
         }
     }
@@ -429,10 +445,68 @@ public static class Actions
         return target;
     }
 
+    /// <summary>
+    /// Reliably transfers foreground focus from a background voice agent without triggering Windows'
+    /// orange/red taskbar flash (AllowSetForegroundWindow + AttachThreadInput + temporary topmost raise + Alt-lock fallback).
+    /// </summary>
+    internal static bool ForceForegroundWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+        const int ASFW_ANY = -1;
+        const uint SWP_NOMOVE = 0x0002, SWP_NOSIZE = 0x0001, SWP_SHOWWINDOW = 0x0040;
+        try { AllowSetForegroundWindow(ASFW_ANY); } catch { }
+        if (IsIconic(hwnd)) ShowWindow(hwnd, 9); // SW_RESTORE
+        if (GetForegroundWindow() == hwnd) return true;
+
+        SetForegroundWindow(hwnd);
+        if (GetForegroundWindow() == hwnd) return true;
+
+        uint curTid = GetCurrentThreadId();
+        IntPtr fg = GetForegroundWindow();
+        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
+        uint targetTid = GetWindowThreadProcessId(hwnd, out _);
+        bool attachedFg = false, attachedTarget = false;
+        try
+        {
+            if (fgTid != 0 && fgTid != curTid) attachedFg = AttachThreadInput(curTid, fgTid, true);
+            if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) attachedTarget = AttachThreadInput(curTid, targetTid, true);
+            if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
+            else ShowWindow(hwnd, 5); // SW_SHOW
+            BringWindowToTop(hwnd);
+            SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(hwnd);
+        }
+        catch { }
+        finally
+        {
+            if (attachedTarget) try { AttachThreadInput(curTid, targetTid, false); } catch { }
+            if (attachedFg) try { AttachThreadInput(curTid, fgTid, false); } catch { }
+        }
+        if (GetForegroundWindow() == hwnd) return true;
+
+        // Final Windows foreground-lock release: brief synthetic Alt tap around SetForegroundWindow.
+        try
+        {
+            SendInput(1, KeyInput(0x12, false), Marshal.SizeOf<INPUT>()); // VK_MENU down
+            SetForegroundWindow(hwnd);
+            BringWindowToTop(hwnd);
+        }
+        catch { }
+        finally
+        {
+            try { SendInput(1, KeyInput(0x12, true), Marshal.SizeOf<INPUT>()); } catch { } // VK_MENU up
+        }
+        for (int i = 0; i < 4 && GetForegroundWindow() != hwnd; i++)
+            Thread.Sleep(20);
+        return GetForegroundWindow() == hwnd;
+    }
+
     public static bool OpenTarget(string target)
     {
         var handler = OpenTargetOverride;
         if (handler != null) return handler(target);
+        try { AllowSetForegroundWindow(-1); } catch { }
         try
         {
             if (target.StartsWith("ms-settings", StringComparison.OrdinalIgnoreCase) ||
@@ -453,46 +527,64 @@ public static class Actions
         }
     }
 
+    static bool IsWindowCloaked(IntPtr hwnd)
+    {
+        try { return DwmGetWindowAttribute(hwnd, 14 /*DWMWA_CLOAKED*/, out int cloaked, sizeof(int)) == 0 && cloaked != 0; }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Tiered window-focus scorer (adapted from MIT/Apache-2.0 DeskDive src/desktop/focus.rs).
+    /// Exact title > exact process stem > title suffix (" - Brave") > substring > token hits.
+    /// </summary>
+    internal static int ScoreFocusWindow(string titleRaw, string procRaw, string queryRaw)
+    {
+        string want = (queryRaw ?? "").Trim().ToLowerInvariant();
+        if (want.Length == 0) return 0;
+        string title = (titleRaw ?? "").Trim().ToLowerInvariant();
+        string proc = (procRaw ?? "").Trim().ToLowerInvariant();
+        if (proc.EndsWith(".exe", StringComparison.Ordinal)) proc = proc[..^4];
+        if (title.Length == 0 && proc.Length == 0) return 0;
+        if (title == want) return 120;
+        if (proc == want) return 100;
+        foreach (string sep in new[] { " - ", " — ", " – ", " | " })
+        {
+            int idx = title.LastIndexOf(sep, StringComparison.Ordinal);
+            if (idx >= 0 && title[(idx + sep.Length)..].Trim() == want) return 85;
+        }
+        if (title.Contains(want, StringComparison.Ordinal) || (proc.Length >= 3 && want.Contains(proc, StringComparison.Ordinal)))
+            return 65;
+        string[] tokens = want.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        int hits = 0;
+        foreach (string tok in tokens)
+        {
+            if (tok.Length < 3 || tok is "app" or "window" or "browser" or "the") continue;
+            if (title.Contains(tok, StringComparison.Ordinal) || proc.Contains(tok, StringComparison.Ordinal)) hits++;
+        }
+        return hits > 0 ? 45 + hits * 5 : 0;
+    }
+
     public static bool FocusWindowByName(string query)
     {
         if (ForegroundWindowOverride != null || string.IsNullOrWhiteSpace(query)) return false;
-        string want = query.Trim().ToLowerInvariant();
-        string[] tokens = want.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (tokens.Length == 0) return false;
         IntPtr best = IntPtr.Zero;
         int bestScore = 0;
         int selfPid = Environment.ProcessId;
         EnumWindows((h, _) =>
         {
-            if (!IsWindowVisible(h)) return true;
+            if (!IsWindowVisible(h) || IsWindowCloaked(h)) return true;
             GetWindowThreadProcessId(h, out uint pid);
             if (pid == 0 || pid == selfPid) return true;
-            string title = WindowTitle(h).ToLowerInvariant();
-            if (title.Length == 0) return true;
+            string title = WindowTitle(h);
+            if (title.Trim().Length == 0) return true;
             string proc = "";
-            try { proc = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); } catch { }
-            int score = 0;
-            if (proc == want || title == want) score = 100;
-            else if (title.Contains(want) || (proc.Length >= 3 && want.Contains(proc))) score = 80;
-            else
-            {
-                int hits = 0;
-                foreach (string tok in tokens)
-                {
-                    if (tok.Length < 3 || tok is "app" or "window" or "browser" or "the") continue;
-                    if (title.Contains(tok) || proc.Contains(tok)) hits++;
-                }
-                if (hits > 0) score = 50 + hits * 10;
-            }
+            try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+            int score = ScoreFocusWindow(title, proc, query);
             if (score > bestScore) { bestScore = score; best = h; }
             return true;
         }, IntPtr.Zero);
         if (best == IntPtr.Zero) return false;
-        if (IsIconic(best)) ShowWindow(best, 9); // SW_RESTORE
-        SetForegroundWindow(best);
-        for (int i = 0; i < 2 && GetForegroundWindow() != best; i++)
-            Thread.Sleep(25);
-        return GetForegroundWindow() == best;
+        return ForceForegroundWindow(best);
     }
 
     static long dynamicTermsTick;
@@ -721,6 +813,11 @@ public static class Actions
                 // Compound-word ASR split match (e.g. "answer gravity" / "antside gravity" / "and high gravity" -> "antigravity").
                 score = 62 + (int)Math.Round(sim * 20) + Math.Min(8, suf);
             }
+            else if (maxLen >= 8 && pre >= 4 && lenDiff <= 3 && sim >= 0.50)
+            {
+                // Strong prefix ASR slip on long app names (e.g. "anti-rodi" -> "antigravity").
+                score = 62 + (int)Math.Round(sim * 18) + Math.Min(6, pre);
+            }
             else if (c.Length >= 5 && maxLen >= 6 && pre >= 2 && lenDiff <= 4)
             {
                 string cSkel = ConsonantSkeleton(c);
@@ -925,6 +1022,7 @@ public static class Actions
         {
             try
             {
+                try { AllowSetForegroundWindow(-1); } catch { }
                 Process.Start(new ProcessStartInfo("explorer.exe", $"shell:AppsFolder\\{best.Value.AppId}") { UseShellExecute = true });
                 matchedName = best.Value.Name;
                 Program.Log($"OpenAppDynamic StartApp '{best.Value.Name}' -> {best.Value.AppId}");

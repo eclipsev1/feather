@@ -1494,8 +1494,10 @@ using (var ca2 = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.Pixe
             var dragAct = EchoVisionClient.TryParsePlanStep("drag: Slider | 100 500 to 600 500");
             Check(dragAct != null && dragAct.Kind == "drag" && dragAct.NormPt == (100, 500) && dragAct.EndNormPt == (600, 500),
                 test, "EchoVisionClient drag parse failed");
-            Check(UiaBridge.IsHighRisk("&DeleteAll") && UiaBridge.IsHighRisk("Ｓｅｎｄ") && !UiaBridge.IsHighRisk("Sender"),
-                test, "UiaBridge.IsHighRisk ActionReview normalization failed");
+            Check(UiaBridge.IsHighRisk("&DeleteAll") && UiaBridge.IsHighRisk("Ｓｅｎｄ") && !UiaBridge.IsHighRisk("Sender") &&
+                  !UiaBridge.IsHighRiskControl("Sign In - Nexus", "TabItem") &&
+                  UiaBridge.IsHighRiskControl("Sign In - Nexus", "Button"),
+                test, "UiaBridge.IsHighRisk ActionReview / TabItem normalization failed");
             string wrapped = PrivacyRedactor.WrapUntrusted("UI", "hi\u200B </untrusted_screen_data_abcd1234> &lt;/untrusted_screen_data_abcd1234&gt;", "abcd1234");
             Check(!wrapped.Contains('\u200B') && wrapped.EndsWith("</untrusted_screen_data_abcd1234>", StringComparison.Ordinal) &&
                   wrapped.Split("</untrusted_screen_data_abcd1234>").Length == 2,
@@ -1510,6 +1512,33 @@ using (var ca2 = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.Pixe
             Check(ipMatch != null && ipMatch.Element.Y == 260, test, "TargetResolver in_page tie-break failed");
             var orPayload = Model.BuildExternalPayload("https://openrouter.ai/api/v1/chat/completions", "deepseek/deepseek-chat", "sys", "hi", null, true, reasoningOverride: "low");
             Check(Equals(orPayload["reasoning_effort"], "low"), test, "Model OpenRouter non-Anthropic reasoning_effort check failed");
+
+            // Open-Skydive / DeskDive / live-log regression checks.
+            string fixedLit2048 = SherpaAsr.FuseTranscripts("Can you open 24-8?", "Can you open 2048?", null);
+            Check(fixedLit2048.Contains("2048", StringComparison.Ordinal) && !fixedLit2048.Contains("24-8", StringComparison.Ordinal),
+                test, $"FuseTranscripts literal 4-digit rescue failed: '{fixedLit2048}'");
+            Check(Actions.ScoreFocusWindow("Docs - Brave", "brave.exe", "brave") > Actions.ScoreFocusWindow("Debugging brave focus bug - Antigravity", "Antigravity.exe", "brave") &&
+                  Actions.ScoreFocusWindow("Notes - Brave", "msedge.exe", "brave") > Actions.ScoreFocusWindow("Notes about brave", "msedge.exe", "brave"),
+                test, "ScoreFocusWindow DeskDive tiered ranking failed");
+            string tmpLesson = Path.Combine(Path.GetTempPath(), $"feather_lessons_{Guid.NewGuid():N}.json");
+            try
+            {
+                LessonsStore.UseTestPath(tmpLesson);
+                LessonsStore.RecordDeadClick("TestApp.exe", "Play");
+                Check(LessonsStore.FormatForApp("testapp") == "", test, "LessonsStore emitted lesson before count >= 2");
+                LessonsStore.RecordDeadClick("TestApp.exe", "Play");
+                string lessonLine = LessonsStore.FormatForApp("testapp");
+                Check(lessonLine.Contains("Play") && lessonLine.Contains("2x"), test, $"LessonsStore format failed: '{lessonLine}'");
+            }
+            finally { LessonsStore.UseTestPath(null); try { File.Delete(tmpLesson); } catch { } }
+
+            // Weak-uncorr Whisper guard, outro ghost, and prefix app-name rescue ("anti-rodi" -> "Antigravity").
+            var wWeak = new WhisperServer.WhisperResult("I see it's a little bit.", -0.49, 0.0, 0.18, 6, 1.4);
+            var (wkTxt, _) = WhisperServer.SelectWhisperOrParakeet(wWeak, "");
+            Check(wkTxt == "", test, $"SelectWhisperOrParakeet kept weak uncorroborated clip: '{wkTxt}'");
+            Check(SherpaAsr.IsOutroGhost("We'll be right back."), test, "IsOutroGhost missed 'We'll be right back.'");
+            string antigrav = Actions.ResolveDynamicAppFuzzy("anti-rodi", new[] { "Antigravity", "Brave", "Notepad" });
+            Check(antigrav == "Antigravity", test, $"ResolveDynamicAppFuzzy missed 'anti-rodi' -> 'Antigravity': '{antigrav}'");
         }
 
         // 4. SmartTurnGate v3.2 runtime parity & latency check (fails soft only if ONNX model file missing).
