@@ -114,6 +114,7 @@ internal static class DexterClient
             psi.Environment["PYTHONUNBUFFERED"] = "1";
             var p = Process.Start(psi);
             if (p == null) { MarkStartFail("Process.Start returned null"); return false; }
+            JobObject.Assign(p);
             p.ErrorDataReceived += (_, e) =>
             {
                 if (!string.IsNullOrWhiteSpace(e.Data))

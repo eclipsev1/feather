@@ -28,21 +28,37 @@ static class Program
     {
         if (args.Contains("--self-test"))
         {
+            int exitCode = 1;
             try
             {
+                FeatherConfig.ApplyEnvDefaults();
                 ScreenConsent.BypassForTests = true;
                 CommandChecks.Run();
                 SelfChecks.Run();
                 Log("SELF TEST PASS");
-                return 0;
+                exitCode = 0;
             }
             catch (Exception ex)
             {
                 Log("SELF TEST FAIL " + ex);
-                return 1;
+                exitCode = 1;
             }
+            finally
+            {
+                try { EchoVisionClient.Shutdown(); } catch { }
+                try { SwoopletClient.Shutdown(); } catch { }
+                try { WhisperServer.Shutdown(); } catch { }
+                try { DexterClient.Shutdown(); } catch { }
+                try { CodexClient.Shutdown(); } catch { }
+                try { ClaudeClient.Shutdown(); } catch { }
+                try { AgyClient.Shutdown(); } catch { }
+                try { DxgiCapture.Shutdown(); } catch { }
+                try { FeatherCursor.RestoreSystemCursor(); } catch { }
+            }
+            return exitCode;
         }
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Log("UNHANDLED " + e.ExceptionObject);
+        FeatherConfig.ApplyEnvDefaults();
         ApplicationConfiguration.Initialize();
         if (args.Contains("--reset-screen-consent")) ScreenConsent.Reset();
         if (args.Contains("--verify-ui"))
@@ -51,6 +67,7 @@ static class Program
             return RunUiVerify(args);
         }
         if (args.Contains("--smoke")) { ScreenConsent.BypassForTests = true; return Smoke.Run(args.Contains("--devices")); }
+        if (args.Contains("--bench")) { ScreenConsent.BypassForTests = true; return BenchRunner.Run(); }
         using var mutex = new Mutex(true, "Feather_SingleInstance", out bool first);
         if (!first) return 0;
         Log("start");

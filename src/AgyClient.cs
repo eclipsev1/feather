@@ -302,6 +302,7 @@ internal static class AgyClient
             foreach (var kv in BuildChildEnv()) psi.Environment[kv.Key] = kv.Value;
 
             var p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start agy.exe");
+            JobObject.Assign(p);
             p.ErrorDataReceived += (_, e) =>
             {
                 if (!string.IsNullOrWhiteSpace(e.Data))

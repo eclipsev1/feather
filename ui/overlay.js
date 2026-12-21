@@ -49,6 +49,7 @@ function setSpeedMode(enabled){
   body.classList.toggle('gold',fast);
   statusLabel.textContent=currentLabel();
   layout();
+  wakeMotion();
   play($('pulse'),fast?[{opacity:0,scale:.5},{opacity:.85,scale:1.1,offset:.34},{opacity:0,scale:1.65}]:[],780);
   play($('sun'),fast?[{opacity:0},{opacity:.98,offset:.46},{opacity:.67}]:[],1180);
   play(orb,fast?[{scale:1},{scale:.95,offset:.14},{scale:1.1,offset:.44},{scale:1}]:[],560);
@@ -69,7 +70,7 @@ function setTranscript(text,isFinal=true){
   if(choice!==undefined)setSpeedMode(choice);
   return choice;
 }
-function setAudioLevel(level){model.level=clamp(Number(level)||0)}
+function setAudioLevel(level){model.level=clamp(Number(level)||0);if(model.level>0.01)wakeMotion();}
 const ruler=document.createElement('canvas').getContext('2d');
 ruler.font='600 12.25px "Segoe UI Semibold","Segoe UI",system-ui,sans-serif';
 let position={x:.5,y:.5},width=172;
@@ -98,6 +99,7 @@ function setState(value){
   statusLabel.textContent=currentLabel();
   if(resting){setAudioLevel(0);closeEntry()}
   layout();
+  wakeMotion();
   if(changed){
     play(statusLabel,[{opacity:.28,transform:'translateY(2px)'},{opacity:1,transform:'translateY(0)'}],180);
     if(state==='interrupted')play(orb,[{scale:.92},{scale:1}],155);

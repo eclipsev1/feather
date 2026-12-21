@@ -25,6 +25,7 @@ internal sealed class FeatherWidget : Form
     const int WS_EX_TOPMOST = 0x00000008;
     const int WS_EX_TOOLWINDOW = 0x00000080;
     const int GWL_EXSTYLE = -20;
+    const int WS_EX_TRANSPARENT = 0x00000020;
 
     // Static drop contour from ui/motion.js, five cubic segments in the orb's -27..27 viewBox.
     static readonly float[] Contour =
@@ -44,6 +45,8 @@ internal sealed class FeatherWidget : Form
     bool ready, failed, entryOpen, placed;
     readonly System.Windows.Forms.Timer savePositionTimer = new() { Interval = 350 };
     readonly System.Windows.Forms.Timer dragTimer = new() { Interval = 15 };
+    readonly System.Windows.Forms.Timer stepAsideTimer = new() { Interval = 1200 };
+    bool steppedAside;
     Point dragStartCursor, dragStartWindow;
     bool dragging;
     static readonly string PositionFile = Path.Combine(
@@ -66,6 +69,7 @@ internal sealed class FeatherWidget : Form
         StartPosition = FormStartPosition.Manual;
         savePositionTimer.Tick += (_, _) => { savePositionTimer.Stop(); SavePosition(); };
         dragTimer.Tick += (_, _) => DragTick();
+        stepAsideTimer.Tick += (_, _) => ClearStepAside();
         AutoScaleMode = AutoScaleMode.None;
         // Match the charcoal pill fill so the rounded Region edge has zero white or black fringe.
         BackColor = Color.FromArgb(48, 49, 54);
@@ -764,11 +768,43 @@ try {
         return string.Join(Environment.NewLine, lines);
     }
 
+    /// <summary>Echo-style STEP_ASIDE: temporarily turns the pill click-through so a click underneath lands cleanly.</summary>
+    internal void StepAside(int durationMs = 1200)
+    {
+        if (IsDisposed) return;
+        int ms = Math.Clamp(durationMs, 250, 5000);
+        void Apply()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            if (!steppedAside)
+            {
+                steppedAside = true;
+                int ex = GetWindowLong(Handle, GWL_EXSTYLE);
+                SetWindowLong(Handle, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+            }
+            stepAsideTimer.Stop();
+            stepAsideTimer.Interval = ms;
+            stepAsideTimer.Start();
+        }
+        try { if (InvokeRequired) BeginInvoke(Apply); else Apply(); } catch { }
+    }
+
+    void ClearStepAside()
+    {
+        stepAsideTimer.Stop();
+        if (!steppedAside || IsDisposed || !IsHandleCreated) return;
+        steppedAside = false;
+        int ex = GetWindowLong(Handle, GWL_EXSTYLE);
+        SetWindowLong(Handle, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
             ready = false;
+            ClearStepAside();
+            stepAsideTimer.Dispose();
             savePositionTimer.Dispose();
             dragTimer.Dispose();
             web.Dispose();

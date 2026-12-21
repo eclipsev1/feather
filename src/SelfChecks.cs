@@ -11,18 +11,28 @@ static class SelfChecks
 {
     internal static void Run()
     {
-        MonoConversionProduces16kPcm();
-        JpegEncodedForVision();
-        PlaybackTranscriptIsContextOnly();
-        PcmPipeKeepsReadingAndDropsStaleChunks();
-        MemoryChecks.Run();
-        MemoryCommandsThroughBrain();
-        FastStatusChecks();
-        ShellTargetLookupCheck();
-        DexterHostCheck();
-        PlannerModelChecks();
-        RecognizeGeneratedAudio();
-        WhisperServer.Shutdown();
+        try
+        {
+            MonoConversionProduces16kPcm();
+            JpegEncodedForVision();
+            PlaybackTranscriptIsContextOnly();
+            PcmPipeKeepsReadingAndDropsStaleChunks();
+            MemoryChecks.Run();
+            MemoryCommandsThroughBrain();
+            FastStatusChecks();
+            OcrSnapperCheck();
+            ShellTargetLookupCheck();
+            DexterHostCheck();
+            PlannerModelChecks();
+            RecognizeGeneratedAudio();
+        }
+        finally
+        {
+            WhisperServer.Shutdown();
+            EchoVisionClient.Shutdown();
+            SwoopletClient.Shutdown();
+            DexterClient.Shutdown();
+        }
     }
 
     static void MemoryCommandsThroughBrain()
@@ -90,9 +100,9 @@ static class SelfChecks
     static void DexterHostCheck()
     {
         const string name = nameof(DexterHostCheck);
-        if (!DexterClient.IsAvailable)
+        if (Environment.GetEnvironmentVariable("FEATHER_PREWARM_DEXTER") != "1" || !DexterClient.IsAvailable)
         {
-            Program.Log("DexterHost check skipped: unavailable");
+            Program.Log("DexterHost check skipped: disabled or unavailable");
             return;
         }
         try
@@ -164,6 +174,13 @@ static class SelfChecks
     {
         try
         {
+            // Keep --self-test deterministic and zero-VRAM when API planner or local EchoVision is configured.
+            if (string.Equals(Environment.GetEnvironmentVariable("FEATHER_BACKEND"), "api", StringComparison.OrdinalIgnoreCase) ||
+                Environment.GetEnvironmentVariable("FEATHER_ECHO") == "1")
+            {
+                Program.Log("Planner check skipped: external API / EchoVision mode active");
+                return;
+            }
             Model.ProbeAsync().GetAwaiter().GetResult();
             Program.Log($"Planner probe: online={Model.Online} vision={Model.VisionModel} planner={Model.PlannerModel}");
             if (!Model.Online) return;
@@ -270,6 +287,27 @@ static class SelfChecks
         using var ms = new MemoryStream(jpeg);
         using var decoded = Image.FromStream(ms);
         Check(decoded.Width == 896 && decoded.Height == 504, name, $"wrong size {decoded.Width}x{decoded.Height}");
+    }
+
+    static void OcrSnapperCheck()
+    {
+        const string name = nameof(OcrSnapperCheck);
+        using var bmp = new Bitmap(640, 360, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.FromArgb(24, 24, 28));
+            g.FillRectangle(Brushes.White, 220, 120, 150, 52);
+            using var font = new Font("Segoe UI", 26, FontStyle.Bold, GraphicsUnit.Pixel);
+            g.DrawString("Skip Ad", font, Brushes.Black, 245, 129);
+        }
+        var vs = Actions.VirtualScreen;
+        var hit = OcrSnapper.FindTextInRegionAsync(bmp, "the Skip Ad button").GetAwaiter().GetResult();
+        Check(hit != null, name, "OcrSnapper missed rendered 'Skip Ad' button");
+        int lx = hit.X - vs.Left, ly = hit.Y - vs.Top;
+        Check(lx >= 220 && lx <= 370 && ly >= 120 && ly <= 172, name, $"OcrSnapper bad center ({lx},{ly}) text='{hit.Text}'");
+        var snapped = OcrSnapper.SnapToTextAsync(bmp, "Skip Ad", vs.Left + 180, vs.Top + 115, 220, 120).GetAwaiter().GetResult();
+        Check(snapped != null && (snapped.X - vs.Left) >= 220 && (snapped.X - vs.Left) <= 370, name, "OcrSnapper.SnapToTextAsync missed zoom crop");
+        Program.Log($"OcrSnapper check: ({lx},{ly}) score={hit.Score} text='{hit.Text}'");
     }
 
     static void PlaybackTranscriptIsContextOnly()

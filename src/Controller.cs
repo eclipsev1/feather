@@ -63,6 +63,7 @@ internal sealed class Controller : IDisposable
         FeatherCursor.Initialize();
         voice.AutoSpeak = speak;
         brain = new Brain(voice);
+        brain.PlaybackTextProvider = () => voice.PlaybackText;
         live = new LiveContext(brain, voice);
         interrupt = new EscHook(() => PostUi(() => Stop()));
         overlay.Working = () => Busy;
@@ -76,9 +77,15 @@ internal sealed class Controller : IDisposable
         overlay.UserInput += () =>
         {
             inputEpoch++;
+            // Hide Feather's companion cursor AND restore the OS cursor in the same moment so two cursors never appear together.
+            FeatherCursor.Restore();
             if (!disposed && (Busy || voice.Speaking))
             {
-                if (Busy) Program.Log("physical user input interrupted active work");
+                if (Busy)
+                {
+                    if (!string.IsNullOrWhiteSpace(brain.CurrentTask)) PausePolicy.Save(brain.CurrentTask);
+                    Program.Log("physical user input interrupted active work");
+                }
                 brain.Interrupt();
             }
         };
@@ -177,19 +184,36 @@ internal sealed class Controller : IDisposable
     {
         try
         {
-            if (!disposed && DexterClient.IsAvailable)
-                _ = Task.Run(() => DexterClient.PrewarmAsync(lifetime.Token));
-            if (!disposed && ClaudeClient.IsEnabled)
-                _ = Task.Run(() => ClaudeClient.PrewarmAsync(lifetime.Token));
-            if (!disposed && AgyClient.IsEnabled)
-                _ = Task.Run(() => AgyClient.PrewarmAsync(lifetime.Token));
-            if (!disposed && CodexClient.IsEnabled)
-                _ = Task.Run(() => CodexClient.PrewarmAsync(lifetime.Token));
-            if (!disposed && WhisperServer.IsAvailable)
+            bool apiPrimary = string.Equals(Environment.GetEnvironmentVariable("FEATHER_BACKEND"), "api", StringComparison.OrdinalIgnoreCase)
+                && Model.HasExternalApiKey;
+            if (!apiPrimary)
+            {
+                if (!disposed && DexterClient.IsAvailable && Environment.GetEnvironmentVariable("FEATHER_PREWARM_DEXTER") == "1")
+                    _ = Task.Run(() => DexterClient.PrewarmAsync(lifetime.Token));
+                if (!disposed && ClaudeClient.IsEnabled && !EchoVisionClient.EchoOnly && !SwoopletClient.SwoopletOnly)
+                    _ = Task.Run(() => ClaudeClient.PrewarmAsync(lifetime.Token));
+                if (!disposed && AgyClient.IsEnabled && !EchoVisionClient.EchoOnly && !SwoopletClient.SwoopletOnly)
+                    _ = Task.Run(() => AgyClient.PrewarmAsync(lifetime.Token));
+                if (!disposed && CodexClient.IsEnabled && !SwoopletClient.SwoopletOnly && !EchoVisionClient.EchoOnly)
+                    _ = Task.Run(() => CodexClient.PrewarmAsync(lifetime.Token));
+            }
+            if (!disposed && WhisperServer.IsAvailable && !EchoVisionClient.EchoOnly)
                 WhisperServer.PrewarmAsync();
             await Model.ProbeAsync(lifetime.Token);
             if (!disposed) Refresh();
-            if (Model.Online) await Model.PrewarmAsync(lifetime.Token);
+            // Skip pinning 3.3 GB Ollama VLM when an external API/CLI planner or EchoVision is active; free any stale VRAM load.
+            if (Model.Online)
+            {
+                if ((apiPrimary || Model.HasExternalCli || EchoVisionClient.Enabled) &&
+                    Environment.GetEnvironmentVariable("FEATHER_PREWARM_OLLAMA") != "1")
+                    await Model.UnloadVisionAsync(lifetime.Token);
+                else
+                    await Model.PrewarmAsync(lifetime.Token);
+            }
+            if (!disposed && SwoopletClient.IsAvailable && SwoopletClient.EagerPrewarmEnabled)
+                SwoopletClient.PreloadAsync();
+            else if (!disposed && EchoVisionClient.IsAvailable && EchoVisionClient.EagerPrewarmEnabled)
+                EchoVisionClient.PreloadAsync();
         }
         catch (OperationCanceledException) when (disposed) { }
     }
@@ -637,8 +661,11 @@ internal sealed class Controller : IDisposable
         ClaudeClient.Shutdown();
         AgyClient.Shutdown();
         CodexClient.Shutdown();
+        SwoopletClient.Shutdown();
+        EchoVisionClient.Shutdown();
         WhisperServer.Shutdown();
         voice.Dispose();
+        DxgiCapture.Shutdown();
         FeatherCursor.Dispose();
         AnnotationBoard.I?.Dispose();
         overlay.Dispose();

@@ -175,6 +175,7 @@ static class CommandChecks
         const string test = nameof(ClickOnAppStripsPreposition);
         var opened = new List<string>();
         Actions.ForegroundWindowOverride = () => (IntPtr)42;
+        Actions.CaptureScreenOverride = () => new Bitmap(64, 36);
         Actions.OpenTargetOverride = target =>
         {
             opened.Add(target);
@@ -250,10 +251,12 @@ static class CommandChecks
         var prevChat = Model.ChatOverride;
         var prevClick = Actions.ClickAtOverride;
         var prevType = Actions.TypeTextOverride;
+        var prevCap = Actions.CaptureScreenOverride;
         int agentCalls = 0;
         typedUnexpected.Clear();
         Actions.TypeTextOverride = (txt, _, _) => typedUnexpected.Add(txt);
         Actions.ClickAtOverride = (_, _, _, _, _) => { };
+        Actions.CaptureScreenOverride = () => new Bitmap(64, 36);
         Model.ChatOverride = (_, _, _, _) => { agentCalls++; return Task.FromResult(("{\"action\":\"done\",\"summary\":\"ok\"}", 5.0)); };
         try
         {
@@ -280,6 +283,7 @@ static class CommandChecks
             Model.ChatOverride = prevChat;
             Actions.ClickAtOverride = prevClick;
             Actions.TypeTextOverride = prevType;
+            Actions.CaptureScreenOverride = prevCap;
         }
 
         // Agent safety guards: never allow unprompted typing or unprompted Enter after type.
@@ -551,15 +555,34 @@ static class CommandChecks
         }
         Check(SherpaAsr.FuseTranscripts("I think I should go to the browser and open the site.", "Can you actually go to the browser and open the site?") == "Can you actually go to the browser and open the site?", test, "Parakeet request lost to Whisper drift (10:49:09)");
         Check(SherpaAsr.FuseTranscripts("Okay, can you open the Nintab?", "Okay, can you open the new tab?") == "Okay, can you open the new tab?", test, "Parakeet 'new tab' lost to Whisper 'Nintab' (11:12:27)");
+        Check(SherpaAsr.FuseTranscripts("Okay, can you open the Nintab?", "").Contains("new tab", StringComparison.OrdinalIgnoreCase), test, "solo Whisper 'Nintab' not repaired");
+        Check(SherpaAsr.FuseTranscripts("Open a new top.", "").Contains("new tab", StringComparison.OrdinalIgnoreCase), test, "solo Whisper 'new top' not repaired");
+        Check(SherpaAsr.IsInstantExactCommand("Okay, can you open the new tab?"), test, "polite-prefix Parakeet 0ms fast path missed 'open the new tab'");
+        Check(SherpaAsr.IsInstantExactCommand("Hey Feather, please close the tab"), test, "polite-prefix Parakeet 0ms fast path missed 'close the tab'");
+        Check(!SherpaAsr.IsInstantExactCommand("Okay, don't open a new tab"), test, "polite-prefix must NOT strip negation");
+        Check(FuzzyCommands.Normalize("type a new tub").Equals("type a new tub", StringComparison.Ordinal), test, "literal type payload must not be rewritten");
         Check(FuzzyCommands.CleanDisfluencies("I'll conceal him. Can you click on helium?") == "Can you click on helium?", test, "Whisper garbage lead-in not dropped (11:12:14)");
         Check(FuzzyCommands.CleanDisfluencies("open a new thing. Open example.") == "Open example.", test, "repeated-verb restart not collapsed (11:12:37)");
         Check(FuzzyCommands.CleanDisfluencies("uh open open the the browser") == "open the browser", test, "stutter duplicate cleanup failed");
+        Check(FuzzyCommands.CleanDisfluencies("go to helium browser go to helium browser") == "go to helium browser", test, "repeated command phrase collapse failed");
         Check(Actions.ResolveDynamicAppFuzzy("healing", new[] { "helium", "notepad", "explorer" }) == "helium", test, "dynamic fuzzy app match failed for healing->helium");
         var appPool = new[] { "antigravity", "notepad", "helium", "discord" };
         Check(Actions.ResolveDynamicAppFuzzy("answer gravity", appPool) == "antigravity", test, "multi-word fuzzy failed for answer gravity");
         Check(Actions.ResolveDynamicAppFuzzy("antside gravity", appPool) == "antigravity", test, "multi-word fuzzy failed for antside gravity");
         Check(Actions.ResolveDynamicAppFuzzy("and high gravity", appPool) == "antigravity", test, "multi-word fuzzy failed for and high gravity");
         Check(Actions.ResolveDynamicAppFuzzy("anti-gravity", appPool) == "antigravity", test, "hyphen compact fuzzy failed for anti-gravity");
+        Check(Actions.ResolveDynamicAppFuzzy("integrity", appPool) == "antigravity", test, "vowel-folded fuzzy failed for integrity->antigravity");
+        Check(Actions.ResolveDynamicAppFuzzy("the integrity app", appPool) == "antigravity", test, "app-suffix strip failed for the integrity app");
+        Check(Actions.ResolveDynamicAppFuzzy("and take gravity", appPool) == "antigravity", test, "compound fuzzy failed for and take gravity");
+        Check(Actions.ResolveDynamicAppFuzzy("internet", appPool) == null && Actions.ResolveDynamicAppFuzzy("important", appPool) == null &&
+              Actions.ResolveDynamicAppFuzzy("entire", appPool) == null && Actions.ResolveDynamicAppFuzzy("interface", appPool) == null &&
+              Actions.ResolveDynamicAppFuzzy("integration", appPool) == null, test, "negative vowel-folded guard failed");
+        Check(AgentLoop.IsStandaloneSteer("Stop. Open and take gravity.") && AgentLoop.IsStandaloneSteer("No, the Integrity app."), test, "IsStandaloneSteer missed stop/app-correction prefix");
+        Check(Brain.TryExtractDirectOpenApp("Stop. Open and take gravity.", p => Actions.ResolveDynamicAppFuzzy(p, appPool), out string d1) && d1 == "antigravity", test, "TryExtractDirectOpenApp missed Stop. Open ...");
+        Check(Brain.TryExtractDirectOpenApp("No, the Integrity app.", p => Actions.ResolveDynamicAppFuzzy(p, appPool), out string d2) && d2 == "antigravity", test, "TryExtractDirectOpenApp missed No, the Integrity app.");
+        Check(!Brain.TryExtractDirectOpenApp("Stop. Open and take gravity and type hi", p => Actions.ResolveDynamicAppFuzzy(p, appPool), out _), test, "TryExtractDirectOpenApp must not grab multi-step goal");
+        Check(Brain.StripSpeedPhrases("Yes. Turn on lighting mode. Open YouTube.") == "Open YouTube.", test, "StripSpeedPhrases left dangling Turn on.");
+        Check(FuzzyCommands.Normalize("Open YouTube in a new tub.").Equals("Open YouTube in a new tab.", StringComparison.OrdinalIgnoreCase), test, "new tub homophone normalization failed");
         Check(Actions.ResolveDynamicAppFuzzy("funny video", appPool) == null, test, "negative fuzzy guard failed for funny video");
         Check(Actions.ResolveDynamicAppFuzzy("new tab", appPool) == null, test, "negative fuzzy guard failed for new tab");
         Check(FuzzyCommands.CleanDisfluencies("anti-gravity no open") == "open anti-gravity", test, "trailing-verb self-correction failed");
@@ -620,7 +643,11 @@ static class CommandChecks
         Check(!Overlay.IsPhysicalRawInput(0, IntPtr.Zero, 1, 0, 0), test, "synthetic mouse SendInput must not interrupt work");
         Check(!Overlay.IsPhysicalRawInput(1, IntPtr.Zero, 0, 0, 0), test, "synthetic keyboard SendInput must not interrupt work");
         Check(!Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0, 2, 1), test, "tiny desk bump must not interrupt work");
-        Check(Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0, 10, 0), test, "real mouse move should interrupt");
+        Check(!Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0, 12, 8), test, "small accidental bump must not interrupt work");
+        Check(!Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0, 45, 0), test, "mouse movement alone must NOT pause/interrupt Feather");
+        Check(!Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0, 180, 90), test, "fast mouse movement alone must NOT pause/interrupt Feather");
+        Check(Overlay.IsPhysicalRawInput(0, (IntPtr)1, 1, 0, 0), test, "physical left mouse click should interrupt");
+        Check(Overlay.IsPhysicalRawInput(0, (IntPtr)1, 4, 0, 0), test, "physical right mouse click should interrupt");
         Check(Overlay.IsPhysicalRawInput(1, (IntPtr)1, 0, 0, 0), test, "real keyboard press should interrupt");
     }
 
@@ -675,6 +702,120 @@ static class CommandChecks
         Check(byeStopped, test, "'Bye, Father.' did not pause Feather");
         Check(AgentLoop.InferMode("open OpenAI launch video") == AgentLoop.RunMode.Goal, test, "launch video should be Goal");
         Check(AgentLoop.InferMode("play geoguessr until I stop") == AgentLoop.RunMode.Continuous, test, "play until stop should be Continuous");
+        Check(AgentLoop.InferMode("Delete, keep manually deleting all these images until I say stop.") == AgentLoop.RunMode.Continuous, test, "keep manually deleting should be Continuous");
+        Check(AgentLoop.IsInAppDeleteLabel("Delete") && AgentLoop.IsInAppDeleteLabel("Delete message") && !AgentLoop.IsInAppDeleteLabel("Delete account"), test, "IsInAppDeleteLabel guard failed");
+        Check(Brain.TryExtractArrowSequence("Okay, follow my instructions. Left.", out var ak1) && string.Join(",", ak1) == "left", test, "arrow sequence missed follow my instructions + Left");
+        Check(Brain.TryExtractArrowSequence("Left Left right", out var ak2) && string.Join(",", ak2) == "left,left,right", test, "arrow sequence missed Left Left right");
+        Check(Brain.TryExtractArrowSequence("Okay. Down. Down. Left.", out var ak3) && string.Join(",", ak3) == "down,down,left", test, "arrow sequence missed Okay. Down. Down. Left.");
+        Check(UiaBridge.MatchShellLabelScore("Antigravity Quota Watcher - 1 running window", "antigravity") == 0, test, "shell matcher must not confuse Antigravity with Antigravity Quota Watcher");
+        Check(UiaBridge.MatchShellLabelScore("Antigravity - 1 running window", "antigravity") == 100 && UiaBridge.MatchShellLabelScore("Helium - 1 running window pinned", "helium") == 100, test, "shell matcher missed exact app button");
+        Check(AgentLoop.IsUrlOrDomain("https://youtube.com") && AgentLoop.IsUrlOrDomain("example.com/test") && !AgentLoop.IsUrlOrDomain("hello world"), test, "IsUrlOrDomain check failed");
+        Check(AgentLoop.AllowsSearchOrNavigate("Can you play 2048?") && AgentLoop.AllowsSearchOrNavigate("pick any YouTube video") && !AgentLoop.AllowsSearchOrNavigate("click close"), test, "AllowsSearchOrNavigate failed");
+        var streamed = new List<string>();
+        var sc = new StreamingActionScanner();
+        sc.Feed("{\"steps\":[{\"action\":\"press\",\"key\":\"ctrl+t\"},", s => streamed.Add(s));
+        Check(streamed.Count == 1 && streamed[0].Contains("ctrl+t"), test, "StreamingActionScanner failed mid-stream emit");
+        sc.Feed("{\"action\":\"scroll\",\"direction\":\"down\"}]}", s => streamed.Add(s));
+        Check(streamed.Count == 2 && streamed[1].Contains("scroll"), test, "StreamingActionScanner failed second emit");
+        Check(BatchExecutionPolicy.ShouldStopBeforeKeys(true, false, "type") && !BatchExecutionPolicy.ShouldStopBeforeKeys(true, true, "type"), test, "BatchExecutionPolicy failed");
+        PausePolicy.Save("play 2048");
+        Check(PausePolicy.HasPausedTask && PausePolicy.IsResumePhrase("okay please keep going") && PausePolicy.ConsumePausedGoal() == "play 2048", test, "PausePolicy failed");
+        var dblPlan = AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"press\",\"key\":\"left\"}]}{\"steps\":[{\"action\":\"press\",\"key\":\"right\"}]}");
+        Check(dblPlan != null && dblPlan.Steps.Count == 1 && dblPlan.Steps[0].Key == "left", test, "ParsePlan failed on concatenated JSON objects");
+        var sigA = new byte[64 * 36];
+        var sigB = new byte[64 * 36];
+        sigB[0] = 200; sigB[1] = 200; // 2/2304 noise cells (<0.5%)
+        Check(ClickPrewarm.IsVisuallySame(sigA, sigB), test, "IsVisuallySame failed sparse-noise tolerance");
+        for (int i = 0; i < 30; i++) sigB[i] = 200;
+        Check(!ClickPrewarm.IsVisuallySame(sigA, sigB), test, "IsVisuallySame missed real UI change");
+        var ep = EchoVisionClient.ParseNormalizedPoint("825 825", 0, 0, 1280, 720);
+        Check(ep != null && ep.Value.x == 1057 && ep.Value.y == 594, test, "EchoVisionClient.ParseNormalizedPoint failed");
+        var evSame = EchoVisionClient.VerifyActionAsync(null, sigA, null, sigA, "click button", CancellationToken.None).GetAwaiter().GetResult();
+        Check(evSame == false, test, "EchoVisionClient.VerifyActionAsync must return false on unchanged frames");
+        Check(EchoVisionClient.TryParseSafeClickAction("click: Skip Ad button") == "Skip Ad", test, "EchoVisionClient.TryParseSafeClickAction missed safe click");
+        Check(EchoVisionClient.TryParsePlanClick("click: search bar in the center of the browser to begin typing a search query | 305 057", out string ecL, out var ecPt) && ecPt == (305, 57) && ecL.Contains("search bar", StringComparison.OrdinalIgnoreCase), test, "EchoVisionClient.TryParsePlanClick failed pipe-coords");
+        Check(EchoVisionClient.TryParsePlanStep("type: 2048 game")?.Text == "2048 game" && EchoVisionClient.TryParsePlanStep("press: enter")?.Key == "enter", test, "EchoVisionClient.TryParsePlanStep type/press failed");
+        Check(EchoVisionClient.TryParsePlanStep("key: ctrl+l")?.Key == "ctrl+l" && EchoVisionClient.TryParsePlanStep("double click: File | 120 040")?.Kind == "double_click" && EchoVisionClient.TryParsePlanStep("right click: Tab | 200 020")?.Kind == "right_click", test, "EchoVisionClient GBNF key/double/right parse failed");
+        using (var lpDoc = System.Text.Json.JsonDocument.Parse("{\"message\":{\"content\":\"click: Ok | 123 456\"},\"logprobs\":{\"content\":[{\"token\":\"123\",\"logprob\":-0.05},{\"token\":\" \",\"logprob\":-0.01},{\"token\":\"456\",\"logprob\":-0.08}]}}"))
+            Check(EchoVisionClient.ComputeDigitConfidence(lpDoc.RootElement) is double dcOk && dcOk > 0.90 && dcOk < 0.95, test, "EchoVisionClient.ComputeDigitConfidence high-prob failed");
+        using (var lpLow = System.Text.Json.JsonDocument.Parse("{\"message\":{\"content\":\"click: Ok | 123 456\"},\"logprobs\":{\"content\":[{\"token\":\"123\",\"logprob\":-0.05},{\"token\":\" \",\"logprob\":-0.01},{\"token\":\"456\",\"logprob\":-0.60}]}}"))
+            Check(EchoVisionClient.ComputeDigitConfidence(lpLow.RootElement) is double dcLo && dcLo < 0.60, test, "EchoVisionClient.ComputeDigitConfidence low-prob failed");
+        Check(Actions.EaseInOutCubic(0.0) == 0.0 && Actions.EaseInOutCubic(1.0) == 1.0 && Math.Abs(Actions.EaseInOutCubic(0.499) - Actions.EaseInOutCubic(0.501)) < 0.02, test, "Actions.EaseInOutCubic continuity failed");
+        Check(FeatherCursor.ThinkingWords.Length >= 40 && FeatherCursor.ThinkingWordIndex(42UL, 0, 40) != FeatherCursor.ThinkingWordIndex(42UL, 1, 40), test, "FeatherCursor thinking words failed non-repeat check");
+        Check(FeatherCursor.SameWords("Opened Brave!", "opened brave") && !FeatherCursor.SameWords("Opened Brave", "Closed Spotify"), test, "FeatherCursor.SameWords failed");
+        var bubFlip = FeatherCursor.PlaceBubble(1900, 500, 220, 60, 14, 8, 14, new Rectangle(0, 0, 1920, 1040));
+        Check(bubFlip.flipped && bubFlip.x + 220 <= 1906, test, "FeatherCursor.PlaceBubble failed right-edge flip");
+        var flData = FeatherCursor.FlightData.Plan(new PointF(100, 100), new PointF(600, 400), 0.0, 0.3, 1.0);
+        Check(flData.Trail(0.25).Count > 5 && flData.Finished(0.31), test, "FeatherCursor.FlightData trail/finish failed");
+        Check(AgentLoop.RepeatsCycle(new[] { "1) clicked 'board'", "2) pressed left", "3) clicked 'board'", "4) pressed left" }) && !AgentLoop.RepeatsCycle(new[] { "1) clicked 'a'", "2) clicked 'b'", "3) clicked 'c'", "4) clicked 'd'" }), test, "AgentLoop.RepeatsCycle failed");
+        var cb = new AgentLoop.ClickLoopBreaker();
+        var cbThumb = new byte[64 * 36];
+        Check(cb.Record("click", 100, 100, cbThumb, 0.1) == null && cb.Record("click", 105, 98, cbThumb, 0.1) == "zoom_crop" && cb.Record("click", 102, 101, cbThumb, 0.1) == "ocr_snap" && cb.Record("click", 102, 101, cbThumb, 1.2) == null, test, "AgentLoop.ClickLoopBreaker pivot sequence failed");
+        Check(EchoVisionClient.FrameWidth == 1024 && EchoVisionClient.FrameQuality == 82 && AgentLoop.GetCompactAppTip("Discord.exe", "").Contains("ctrl+k") && AgentLoop.GetCompactAppTip("Figma", "").Contains("Quick Actions") && AgentLoop.GetCompactAppTip("SystemSettings.exe", "").Contains("ms-settings:") && AgentLoop.GetCompactAppTip("chrome", "ChatGPT - Google Chrome").Contains("AI chat UI") && AgentLoop.GetCompactAppTip("Slack.exe", "").Contains("ctrl+k"), test, "Echo 1024 config or expanded app tips failed");
+        var dupCopyEls = new List<UiaBridge.ElementInfo>
+        {
+            new() { Type = "Button", Name = "Copy", X = 400, Y = 220, W = 40, H = 28, Enabled = true },
+            new() { Type = "Button", Name = "Copy", X = 400, Y = 760, W = 40, H = 28, Enabled = true },
+            new() { Type = "Button", Name = "Send", X = 900, Y = 950, W = 60, H = 32, Enabled = true },
+        };
+        string fmtDup = AgentLoop.FormatElements(dupCopyEls);
+        Check(fmtDup.Contains("[1] Button \"Copy\" @(") && fmtDup.Contains("[2] Button \"Copy\" @(") && !fmtDup.Contains("\"Send\" @("), test, "FormatElements spatial disambiguation for duplicate Copy buttons failed: " + fmtDup);
+        var popEls = new List<UiaBridge.ElementInfo>
+        {
+            new() { Type = "Button", Name = "Accept all cookies", X = 500, Y = 600, W = 140, H = 36, Enabled = true },
+            new() { Type = "Button", Name = "Delete account", X = 500, Y = 700, W = 140, H = 36, Enabled = true },
+        };
+        Check(AgentLoop.DetectBlockingPopup(popEls, "play music", new HashSet<string>())?.Name == "Accept all cookies", test, "DetectBlockingPopup missed safe cookie modal");
+        Check(AgentLoop.DetectBlockingPopup(popEls, "accept all cookies", new HashSet<string>()) == null, test, "DetectBlockingPopup must skip button named in user goal");
+        Check(MacroStore.TryMatchBuiltIn("open bluetooth settings", "", false)?.Steps[0].Target == "ms-settings:bluetooth", test, "BuiltIn ms-settings workflow failed");
+        Check(MacroStore.TryMatchBuiltIn("close this tab", "chrome", true)?.Steps[0].Key == "ctrl+w", test, "BuiltIn browser close_tab workflow failed");
+        Check(MacroStore.TryMatchBuiltIn("like this song", "spotify", false)?.Steps[0].Key == "alt+shift+b", test, "BuiltIn Spotify like workflow failed");
+        var orBody = Model.BuildExternalPayload("https://openrouter.ai/api/v1/chat/completions", "anthropic/claude-haiku-5.5", "sys", "usr", null, true);
+        string orJson = System.Text.Json.JsonSerializer.Serialize(orBody);
+        Check(orJson.Contains("ephemeral") && !orBody.ContainsKey("reasoning_effort") && !orBody.ContainsKey("response_format"), test, "OpenRouter Haiku payload caching/reasoning check failed: " + orJson);
+        Check(EchoVisionClient.TryParseSafeClickAction("type: hello") == null && EchoVisionClient.TryParseSafeClickAction("click: delete account") == null, test, "EchoVisionClient.TryParseSafeClickAction must reject unsafe actions");
+        Check(UiaBridge.MatchShellLabelScore("Brave pinned", "brave browser") == 100, test, "MatchShellLabelScore missed 'Brave pinned' for 'brave browser'");
+        Check(UiaBridge.MatchShellLabelScore("Antigravity Quota Watcher", "antigravity") == 0, test, "MatchShellLabelScore false-matched extra-word taskbar button");
+        var swPt = SwoopletClient.ParseNormalizedPoint("click 841 826", 0, 0, 1280, 720);
+        Check(swPt != null && Math.Abs(swPt.Value.x - 1077) <= 1 && Math.Abs(swPt.Value.y - 595) <= 1, test, "SwoopletClient.ParseNormalizedPoint failed");
+        var swAct = SwoopletClient.ParseListAction("click 008", 10);
+        Check(swAct != null && swAct.Kind == "click" && swAct.Index == 7, test, "SwoopletClient.ParseListAction click failed");
+        Check(SwoopletClient.ParseListAction("window close", 10) == null && SwoopletClient.ParseListAction("click 099", 5) == null, test, "SwoopletClient.ParseListAction must reject unsafe/oob");
+        Check(SwoopletClient.ParseListAction("scroll down 5", 5)?.Count == 5 && SwoopletClient.ParseListAction("key save", 5)?.Arg == "ctrl+s", test, "SwoopletClient.ParseListAction scroll/key failed");
+        float[] envA = { 0.01f, 0.09f, 0.12f, 0.02f, 0.00f, 0.08f, 0.15f, 0.03f, 0.01f, 0.07f };
+        float[] envB = { 0.10f, 0.02f, 0.01f, 0.09f, 0.14f, 0.01f, 0.00f, 0.11f, 0.12f, 0.02f };
+        Check(EchoMonitor.ComputeCorrelation(envA, envA) > 0.99f && EchoMonitor.ComputeCorrelation(envA, envB) < 0.35f, test, "EchoMonitor.ComputeCorrelation failed");
+        Check(MacroStore.IsEligibleForSave("open new tab and mute browser", new[]
+        {
+            new AgentLoop.StepAction("press", "", "", "ctrl+t", "", "", "", 0, 0, false),
+            new AgentLoop.StepAction("mute_app", "browser", "", "", "mute", "", "", 0, 0, false),
+        }), test, "MacroStore safe eligibility failed");
+        Check(!MacroStore.IsEligibleForSave("delete this file and close", new[]
+        {
+            new AgentLoop.StepAction("press", "", "", "delete", "", "", "", 0, 0, false),
+            new AgentLoop.StepAction("press", "", "", "enter", "", "", "", 0, 0, false),
+        }), test, "MacroStore must reject destructive macros");
+        Check(Brain.TryExtractSeekSpec("skip halfway through", out double? sr1, out _, out _) && sr1 == 0.5, test, "TryExtractSeekSpec halfway failed");
+        Check(Brain.TryExtractSeekSpec("skip to 3:45", out _, out TimeSpan? sa1, out _) && sa1 == new TimeSpan(0, 3, 45), test, "TryExtractSeekSpec mm:ss failed");
+        Check(Brain.TryExtractSeekSpec("rewind 15 seconds", out _, out _, out TimeSpan? sdel1) && sdel1 == TimeSpan.FromSeconds(-15), test, "TryExtractSeekSpec rewind failed");
+        Check(Brain.TryExtractSeekDigit("skip exactly halfway through?", out char sd1) && sd1 == '5', test, "seek digit missed halfway");
+        Check(Brain.TryExtractSeekDigit("jump to 70%", out char sd2) && sd2 == '7', test, "seek digit missed 70%");
+        Check(AgentLoop.AllowsTyping("look for meme videos on YouTube") && AgentLoop.AllowsEnterAfterType("look for meme videos on YouTube"), test, "AllowsTyping/AllowsEnter missed 'look for'");
+        Check(Brain.IsLikelySpeakerEcho("this is one of the coolest things", "this is one of the coolest things open access ever"), test, "echo guard missed exact speaker bleed");
+        Check(!Brain.IsLikelySpeakerEcho("can you mute the youtube video", "this is one of the coolest things open access ever"), test, "echo guard must not block user muting video");
+        Check(!Brain.IsLikelySpeakerEcho("feather stop playing", "feather stop playing in the background now"), test, "echo guard must never block wake/stop command");
+        int newTabKeys = 0;
+        var origKeyHook = Actions.PressKeyOverride;
+        try
+        {
+            Actions.PressKeyOverride = k => { if (k == "ctrl+t") newTabKeys++; return true; };
+            var tb = new Brain(null);
+            tb.InjectHeard("Can you open a new tab?", true);
+            Thread.Sleep(80);
+            Check(newTabKeys >= 1, test, "open a new tab did not trigger ctrl+t");
+        }
+        finally { Actions.PressKeyOverride = origKeyHook; }
+        Check(!Brain.TryExtractArrowSequence("I left", out _) && !Brain.TryExtractArrowSequence("turn left", out _) && !Brain.TryExtractArrowSequence("less", out _), test, "arrow sequence negative guard failed");
 
         // Fullscreen / misheard "Full screen 8." must route to AgentLoop, never Live.cs.
         string fsAsked = "";
@@ -914,6 +1055,7 @@ static class CommandChecks
         int modelCalls = 0;
         var goals = new List<string>();
         Actions.ForegroundWindowOverride = () => (IntPtr)42;
+        Actions.CaptureScreenOverride = () => new Bitmap(64, 36);
         Model.ChatOverride = (_, user, _, _) =>
         {
             modelCalls++;
@@ -947,6 +1089,33 @@ static class CommandChecks
         b.Submit("Can you click halfway into this video?");
         WaitIdle(b, test);
         Check(modelCalls > beforeSeek, test, "click halfway into this video did not route to AgentLoop");
+
+        // Relational/AI-prompt click ("click the other copy button", "click the copy button on the AI's prompt") routes to AgentLoop.
+        int beforeRelClick = modelCalls;
+        b.Submit("click the other copy button");
+        WaitIdle(b, test);
+        Check(modelCalls > beforeRelClick, test, "click the other copy button did not route to AgentLoop");
+
+        // Multi-turn OpenRouter payload includes history + SSE stream + auto/high detail + ephemeral cache_control.
+        var hist = new[] { new Model.ChatTurn("turn1 user", "{\"steps\":[{\"action\":\"click_id\",\"id\":4}]}") };
+        var mtPayload = Model.BuildExternalPayload("https://openrouter.ai/api/v1/chat/completions", "anthropic/claude-haiku-5.5",
+            "sys", "turn2 user", new byte[] { 1, 2, 3 }, jsonFormat: true, history: hist, stream: true, highDetail: true);
+        string mtJson = System.Text.Json.JsonSerializer.Serialize(mtPayload);
+        Check(mtJson.Contains("\"stream\":true") && mtJson.Contains("\"detail\":\"high\"") && mtJson.Contains("turn1 user") && mtJson.Contains("cache_control"),
+            test, "multi-turn OpenRouter payload missing streaming/high-detail/history/cache_control");
+
+        // Optional xy:[x,y] fallback parsing + parameterized Echo workflows in MacroStore.
+        var xyPlan = AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"click\",\"target\":\"Copy\",\"xy\":[450,720]}]}");
+        Check(xyPlan != null && xyPlan.Steps.Count == 1 && xyPlan.Steps[0].NormX == 450 && xyPlan.Steps[0].NormY == 720,
+            test, "xy fallback parse failed");
+        var spotMacro = MacroStore.TryMatchBuiltIn("play MF DOOM on spotify", "chrome", true);
+        Check(spotMacro != null && spotMacro.Id == "builtin:spotify:play_query" && spotMacro.Steps.Any(s => s.Action == "type" && s.Text == "MF DOOM"),
+            test, "parameterized Spotify workflow failed");
+        var tabSearchMacro = MacroStore.TryMatchBuiltIn("open a new tab and search for weather", "chrome", true);
+        Check(tabSearchMacro != null && tabSearchMacro.Id == "builtin:browser:open_tab_search",
+            test, "parameterized browser tab search workflow failed");
+        Check(AgentLoop.WantsCopy("copy the prompt") && !AgentLoop.WantsCopy("copy this file to desktop"),
+            test, "WantsCopy classification failed");
 
         // 4. SmartTurnGate v3.2 runtime parity & latency check (fails soft only if ONNX model file missing).
         if (SmartTurnGate.IsAvailable)

@@ -235,10 +235,33 @@ public sealed class Brain
 
     // ---------- voice/typed entry points ----------
 
+    internal Func<string> PlaybackTextProvider;
+
+    internal static bool IsLikelySpeakerEcho(string heard, string playbackText)
+    {
+        if (string.IsNullOrWhiteSpace(heard) || string.IsNullOrWhiteSpace(playbackText)) return false;
+        string h = heard.Trim().ToLowerInvariant();
+        if (Regex.IsMatch(h, @"\b(?:feather|heather|father|further|finder|jarvis|lightning|stop|cancel|bye)\b")) return false;
+        var hWords = Regex.Matches(h, @"[a-z0-9']{2,}").Select(m => m.Value).ToList();
+        if (hWords.Count < 3) return false;
+        var pSet = new HashSet<string>(Regex.Matches(playbackText.ToLowerInvariant(), @"[a-z0-9']{2,}").Select(m => m.Value), StringComparer.Ordinal);
+        if (pSet.Count < 4) return false;
+        int matched = 0;
+        foreach (string w in hWords) if (pSet.Contains(w)) matched++;
+        return matched * 5 >= hWords.Count * 3; // >= 60% overlap with live speaker transcript
+    }
+
     void OnHeard(string raw, float conf, bool final)
     {
         raw ??= "";
-        Overlay.I?.Heard(raw.Trim(), final);
+        if (final && !string.IsNullOrWhiteSpace(raw) && PlaybackTextProvider != null &&
+            IsLikelySpeakerEcho(raw, PlaybackTextProvider()))
+        {
+            Program.Log("echo guard dropped speaker bleed: " + Clip(raw));
+            EndVoiceUtterance();
+            return;
+        }
+        // Do not echo the user's spoken words into a floating top caption (clean Skydive surface).
         lock (gate)
         {
             if (suppressVoiceUntilFinal)
@@ -272,7 +295,6 @@ public sealed class Brain
     public void Submit(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
-        Overlay.I?.Heard(text.Trim(), true);
         try { Route(text, true, 1f, true); }
         catch (Exception ex) { Overlay.I?.Log("error: " + ex.Message, 0, false); }
         try { MemorySkill.Observe(text, true, MemoryStore.I, "typed"); } catch { }
@@ -335,7 +357,7 @@ public sealed class Brain
         if (final && AgentLoop.WaitingForApproval)
         {
             string bare = initial.TrimEnd('.', '!', '?').Trim();
-            if (bare is "confirm" or "yes confirm" or "approve" or "go ahead" or "yes go ahead" or "do it")
+            if (bare is "confirm" or "yes confirm" or "yes i confirm" or "i confirm" or "yep confirm" or "approve" or "go ahead" or "yes go ahead" or "do it" or "yes do it")
             {
                 AgentLoop.TryAnswerApproval(true);
                 MarkLocalAction();
@@ -378,8 +400,8 @@ public sealed class Brain
         string bareSpeed = Regex.Replace(initial.TrimEnd('.', '!', '?', ',').Trim(), @"\s+(?:please|now|right\s+now)$", "").Trim();
         var dupSpeed = Regex.Match(bareSpeed, @"^(turn\s+on\s+(?:the\s+)?(?:lightning|lighting|light)(?:\s+mode)?)[.,!?\s]+(?:stop|wait|no)[.,!?\s]+\1$");
         if (dupSpeed.Success) bareSpeed = dupSpeed.Groups[1].Value;
-        // Handle "go super fast go fast as fast as possible lightning mode" cleanly without spawning an AgentLoop task.
-        bool multiSpeedOnly = Regex.IsMatch(bareSpeed, @"^(?:(?:go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?|fast\s+as\s+(?:you\s+)?(?:possibly\s+)?can|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|speed\s+up|turbo(?:\s+mode)?|(?:turn\s+on\s+)?(?:the\s+)?(?:lightning|lighting)(?:\s+mode)?)\s*[,.\s]*)+$");
+        // Handle "go super fast go fast as fast as possible lightning mode" and "turn on lightning mode? lightning" cleanly.
+        bool multiSpeedOnly = Regex.IsMatch(bareSpeed, @"^(?:(?:go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?|fast\s+as\s+(?:you\s+)?(?:possibly\s+)?can|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|speed\s+up|turbo(?:\s+mode)?|(?:turn\s+on\s+)?(?:the\s+)?(?:lightning|lighting)(?:\s+mode)?)\s*[,.\?!\s]*)+$");
         if (PureSpeedOffRx.IsMatch(bareSpeed))
         {
             if (direct || TryMarkUtterance("speed:off"))
@@ -402,6 +424,15 @@ public sealed class Brain
         if (final && AgentLoop.IsRunning && !Regex.IsMatch(initial.TrimEnd('.'), @"^(?:clear|clear log)$"))
         {
             string trimmed = raw.Trim();
+            if (Actions.ForegroundWindowOverride == null &&
+                TryExtractDirectOpenApp(trimmed, p => Actions.ResolveDynamicAppFuzzy(p), out string dynApp))
+            {
+                MarkLocalAction();
+                CancelWorkOnly();
+                StopSpeaking();
+                Fire("open-dyn:" + dynApp, ct => DoOpenDynamicAppAsync(dynApp, ct), direct);
+                return;
+            }
             if (ShouldSteerActiveAgent(trimmed, addressed, direct))
             {
                 MarkLocalAction();
@@ -523,6 +554,12 @@ public sealed class Brain
             speedWanted |= payloadSpeed;
             ApplySpeed(speedWanted, final, direct);
             if (!final) return;
+            if (isType && !isQuoted && Regex.IsMatch(payload.Trim().TrimEnd('.', '!', '?'), @"^(?:it|that|this|them|those)$", RegexOptions.IgnoreCase))
+            {
+                string goal = RawFrom(n, start);
+                Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
+                return;
+            }
             if (!isType && (payload.Equals("this", StringComparison.OrdinalIgnoreCase) || payload.Equals("that", StringComparison.OrdinalIgnoreCase))) return;
 
             if (isType)
@@ -616,6 +653,13 @@ public sealed class Brain
             return;
         }
 
+        // --- OPEN NEW TAB (must run before mOpen, because CleanAppArg strips "tab" -> "a new"!) ---
+        if (Regex.IsMatch(t.TrimEnd('.', '!', '?'), @"^(?:open|start|launch|make|add)\s+(?:a\s+|one\s+)?new\s+tab$"))
+        {
+            FireQuick("key:newtab", "new tab", _ => Actions.PressKey("ctrl+t"), direct);
+            return;
+        }
+
         // --- OPEN APP / URL (partial-safe for built-in OS apps; dynamic StartApps / AgentLoop otherwise) ---
         var mOpen = Regex.Match(t, @"^(?:open|launch|start|bring up|pull up|run|go to|take me to)\s+(.+)$");
         if (mOpen.Success)
@@ -686,8 +730,9 @@ public sealed class Brain
                     return;
                 }
             }
-            // Guard against "close chrome tab" stripping "tab" and killing the whole browser process!
-            if (Regex.IsMatch(t, @"^close\s+.*\btab\b"))
+            // Guard against "close chrome tab", "close the video", or "close <active site> in <browser>" killing the whole browser!
+            bool fgIsBrowser = Actions.ForegroundWindowOverride == null && Actions.IsBrowserWindow(Actions.ForegroundWindow());
+            if (Regex.IsMatch(t, @"^close\s+.*\b(?:tab|video|page|stream)\b"))
             {
                 FireQuick("key:closetab", "close tab", _ => Actions.PressKey("ctrl+w"), direct);
                 return;
@@ -695,7 +740,14 @@ public sealed class Brain
             var mCloseApp = Regex.Match(t, @"^close\s+(?:the\s+|my\s+)?(.+)$");
             if (mCloseApp.Success)
             {
-                string appTarget = CleanAppArg(mCloseApp.Groups[1].Value);
+                string rawTarget = Regex.Replace(mCloseApp.Groups[1].Value, @"\s+in\s+\S.*$", "").Trim();
+                string appTarget = CleanAppArg(rawTarget);
+                if (fgIsBrowser && appTarget.Length >= 3 &&
+                    Actions.WindowTitle(Actions.ForegroundWindow()).Contains(appTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    FireQuick("key:closetab", "close tab", _ => Actions.PressKey("ctrl+w"), direct);
+                    return;
+                }
                 if (appTarget.Length >= 2 && appTarget is not ("window" or "this" or "that" or "it" or "yourself" or "feather" or "lightning"))
                 {
                     FireSync("close:" + appTarget, ct => DoKillApp(appTarget, false, ct), direct);
@@ -832,15 +884,48 @@ public sealed class Brain
         // --- final-only actions ---
         if (!final) return;
 
+        if (TryExtractArrowSequence(raw, out string[] arrowKeys))
+        {
+            string label = string.Join(" ", arrowKeys);
+            Fire("keys:" + label, async ct =>
+            {
+                for (int i = 0; i < arrowKeys.Length; i++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Actions.PressKey(arrowKeys[i], ct);
+                    if (i + 1 < arrowKeys.Length) await Task.Delay(45, ct).ConfigureAwait(false);
+                }
+                Overlay.I?.Log("pressed " + label, 0, true);
+                AnnotationBoard.I?.ShowResponse("Pressed " + label);
+                AgentLoop.RecordTurn(raw.Trim(), "Pressed " + label);
+            }, direct);
+            return;
+        }
+        if (Regex.IsMatch(t.TrimEnd('.', '!', '?'), @"^(?:(?:now|ok|okay|alright|please|just)[,.\s]+)*(?:follow\s+my\s+instructions|listen\s+to\s+my\s+moves)$"))
+        {
+            const string readyMsg = "Ready — call out your moves (left, right, up, down).";
+            AnnotationBoard.I?.ShowResponse(readyMsg);
+            AgentLoop.RecordTurn(raw.Trim(), readyMsg);
+            Overlay.I?.Log("ready for key commands", 0, true);
+            return;
+        }
+
         var mClick = !Regex.IsMatch(t, @"\b(?:and|then)\b")
             ? Regex.Match(t, @"^(?:click|tap|press)\s+(?:on\s+)?(?:the\s+)?(.+)$")
             : Match.Empty;
         if (mClick.Success)
         {
-            string target = CleanClickTarget(mClick.Groups[1].Value).TrimEnd('.', '!', '?', ',').Trim();
+            string rawTarget = mClick.Groups[1].Value.Trim();
+            string target = CleanClickTarget(rawTarget).TrimEnd('.', '!', '?', ',').Trim();
             if (target.Length == 0) return;
-            // Positional/media seek requests ("click halfway into this video", "click at 50%") need AgentLoop context, not UIA label lookup.
-            if (Regex.IsMatch(target, @"\b(?:half\s*way|middle|beginning|start\s+of|end\s+of|progress\s*bar|timeline|seek\s*bar|\d{1,2}\s*(?:%|percent)|\d{1,2}:\d{2})\b"))
+            // Positional, media-seek, relational, or multi-instance disambiguation requests ("click the other copy button",
+            // "click the second one", "click the copy button on the AI's prompt", "click halfway into this video")
+            // MUST go to the visual AgentLoop so Haiku sees the screen + @(x%,y%) coordinates instead of blind UIA match #1.
+            // Keep bare known-app spatial clicks ("click notepad in the bottom left") on DoClick.
+            bool isKnownAppClick = ResolveApp(CleanAppArg(target)) != null;
+            if (Regex.IsMatch(rawTarget, @"\b(?:half\s*way|middle|beginning|start\s+of|end\s+of|progress\s*bar|timeline|seek\s*bar|\d{1,2}\s*(?:%|percent)|\d{1,2}:\d{2})\b", RegexOptions.IgnoreCase) ||
+                (!isKnownAppClick && (target.Equals("copy", StringComparison.OrdinalIgnoreCase) ||
+                 Regex.IsMatch(rawTarget, @"\b(?:second|third|fourth|first|other|another|lower|upper|next\s+to|under|below|above|beside|inside|prompt|ai'?s?|assistant|reply|response|code\s*block|that\s+one|this\s+one|wrong\s+one|right\s+one|playlist|for\s+the|of\s+the|bottom\s+(?:copy|button|one))\b", RegexOptions.IgnoreCase))))
             {
                 string goal = RawFrom(n, start);
                 Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct);
@@ -873,6 +958,45 @@ public sealed class Brain
         if (inBrowser && Regex.IsMatch(t, @"^zoom\s+out$")) { FireQuick("key:zoomout", "zoom out", _ => Actions.PressKey("ctrl+-"), direct); return; }
         if (inBrowser && Regex.IsMatch(t, @"^(?:reset\s+zoom|zoom\s+reset)$")) { FireQuick("key:zoomreset", "reset zoom", _ => Actions.PressKey("ctrl+0"), direct); return; }
         if (Regex.IsMatch(t, @"^(?:(?:go|make\s+it|put\s+it|exit)\s+)?full\s*screen(?:\s+(?:it|this|that|the\s+(?:game|page|video|window)))?$")) { FireQuick("key:fullscreen", "fullscreen", _ => Actions.PressKey("f11"), direct); return; }
+        if (TryExtractSeekSpec(t, out double? seekRatio, out TimeSpan? seekAbs, out TimeSpan? seekDelta))
+        {
+            Fire("media:seek", async ct =>
+            {
+                if (Actions.ForegroundWindowOverride == null)
+                {
+                    var (ok, msg) = seekRatio.HasValue
+                        ? await MediaBridge.TrySeekRatioAsync(seekRatio.Value, null, ct).ConfigureAwait(false)
+                        : seekAbs.HasValue
+                            ? await MediaBridge.TrySeekAbsoluteAsync(seekAbs.Value, null, ct).ConfigureAwait(false)
+                            : await MediaBridge.TrySeekDeltaAsync(seekDelta.Value, null, ct).ConfigureAwait(false);
+                    if (ok)
+                    {
+                        WorldState.RecordTransition(msg);
+                        AgentLoop.RecordTurn(raw.Trim(), msg);
+                        AnnotationBoard.I?.ShowResponse(msg);
+                        return;
+                    }
+                }
+                if (inBrowser && TryExtractSeekDigit(t, out char seekDigit))
+                {
+                    Actions.PressKey(seekDigit.ToString());
+                    string msg = $"Skipped to {(seekDigit - '0') * 10}%.";
+                    AgentLoop.RecordTurn(raw.Trim(), msg);
+                    AnnotationBoard.I?.ShowResponse(msg);
+                }
+                else
+                {
+                    await DoAgentTask(raw.Trim(), ct).ConfigureAwait(false);
+                }
+            }, direct);
+            return;
+        }
+        if (inBrowser && TryExtractSeekDigit(t, out char fallbackDigit))
+        {
+            string key = fallbackDigit.ToString();
+            FireQuick("key:seek:" + key, $"seek {((fallbackDigit - '0') * 10)}%", _ => Actions.PressKey(key), direct);
+            return;
+        }
         if (Regex.IsMatch(t, @"^scroll\s+(?:down|a\s+bit\s+down)$")) { FireQuick("scroll:down", "scroll down", _ => Actions.Scroll(-480), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+(?:up|a\s+bit\s+up)$")) { FireQuick("scroll:up", "scroll up", _ => Actions.Scroll(480), direct); return; }
         if (Regex.IsMatch(t, @"^scroll\s+to\s+(?:the\s+)?top$")) { FireQuick("key:top", "top", _ => Actions.Tap(0x24), direct); return; }
@@ -880,12 +1004,96 @@ public sealed class Brain
         if (inBrowser && Regex.IsMatch(t, @"^(?:show|switch\s+to|focus)\s+(?:the\s+)?address\s+bar$")) { FireQuick("key:addr", "address bar", _ => Actions.PressKey("ctrl+l"), direct); return; }
         if (Regex.IsMatch(t, @"^(?:undo|undo that|delete what you (?:just )?typed)$"))
         {
+            var (jOk, jMsg) = ActionJournal.TryUndoLast();
+            if (jOk)
+            {
+                MarkLocalAction();
+                AgentLoop.RecordTurn(raw.Trim(), jMsg);
+                AnnotationBoard.I?.ShowResponse(jMsg);
+                return;
+            }
             FireQuick("key:undo", "undo", _ => Actions.Chord(0x11, 0x5A), direct);
             AgentLoop.RecordTurn(raw.Trim(), "Undid the last action.");
             AnnotationBoard.I?.ShowResponse("Undid that.");
             return;
         }
+        if (final && PausePolicy.HasPausedTask && PausePolicy.IsResumePhrase(t))
+        {
+            string resumed = PausePolicy.ConsumePausedGoal();
+            if (!string.IsNullOrEmpty(resumed))
+            {
+                Fire("resume:" + resumed, ct => DoAgentTask($"{resumed} [{PausePolicy.ResumeNote}]", ct), direct);
+                AnnotationBoard.I?.ShowResponse("Resuming...");
+                return;
+            }
+        }
+        if (final && Regex.IsMatch(t, @"^(?:stop\s+watching|cancel\s+watcher(?:s)?)$"))
+        {
+            LocalWatcher.Stop();
+            MarkLocalAction();
+            AnnotationBoard.I?.ShowResponse("Stopped watching.");
+            return;
+        }
+        var watchMatch = final ? Regex.Match(t, @"^(?:tell\s+me\s+when|let\s+me\s+know\s+when|watch\s+for)\s+(.+?)(?:\s+appears?|\s+shows?\s+up|\s+pops?\s+up)?$") : Match.Empty;
+        if (watchMatch.Success && Actions.ForegroundWindowOverride == null)
+        {
+            string needle = watchMatch.Groups[1].Value.Trim().Trim('"');
+            if (needle.Length >= 2)
+            {
+                LocalWatcher.StartForText(needle, msg => AgentLoop.RecordTurn(raw.Trim(), msg));
+                MarkLocalAction();
+                AnnotationBoard.I?.ShowResponse($"Watching for \"{needle}\".");
+                return;
+            }
+        }
         if (t == "clear" || t == "clear log") { MarkLocalAction(); AgentLoop.ClearTurns(); Overlay.I?.ClearLog(); return; }
+        if (final && Regex.IsMatch(t, @"^(?:clear|forget|reset)\s+(?:all\s+)?(?:saved\s+)?macros$"))
+        {
+            MacroStore.ClearAll();
+            MarkLocalAction();
+            AnnotationBoard.I?.ShowResponse("Cleared saved macros.");
+            return;
+        }
+        // Optional snaprec companion integration (zero bundled bloat when absent).
+        if (final && Regex.IsMatch(t, @"^(?:start\s+)?record(?:\s+(?:my|the))?\s+(?:screen|region|area)$"))
+        {
+            string snaprec = FindSnaprecExe();
+            if (snaprec != null)
+            {
+                bool region = t.Contains("region") || t.Contains("area");
+                FireQuick("snaprec:start", "start recording", _ =>
+                {
+                    try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(snaprec, region ? "" : "--full") { UseShellExecute = false }); } catch { }
+                }, direct);
+                AnnotationBoard.I?.ShowResponse(region ? "Select a region to record." : "Recording started.");
+                return;
+            }
+        }
+        if (final && Actions.ForegroundWindowOverride == null && t.Length >= 4)
+        {
+            string appClass = "", procName = "";
+            bool fgBrowser = false;
+            try
+            {
+                IntPtr fg = Actions.ForegroundWindow();
+                fgBrowser = Actions.IsBrowserWindow(fg);
+                procName = Actions.ForegroundProcessName(fg);
+                appClass = fgBrowser ? "browser" : Actions.WindowTitle(fg).Split('-', '—')[^1].Trim().ToLowerInvariant();
+            }
+            catch { }
+            var macro = MacroStore.TryMatchBuiltIn(t, procName, fgBrowser)
+                ?? (t.Length >= 8 && MacroStore.Count > 0 ? MacroStore.TryMatch(t, appClass) : null);
+            if (macro != null)
+            {
+                Fire("macro:" + macro.Id, async ct =>
+                {
+                    var (ok, msg) = await MacroStore.ReplayAsync(macro, ct).ConfigureAwait(false);
+                    if (ok) { AnnotationBoard.I?.ShowResponse(msg); AgentLoop.RecordTurn(raw.Trim(), msg); }
+                    else await DoAgentTask(raw.Trim(), ct).ConfigureAwait(false);
+                }, direct);
+                return;
+            }
+        }
         if (final && LooksLikeActionTask(t))
         {
             string goal = RawFrom(n, start);
@@ -968,19 +1176,20 @@ public sealed class Brain
             string next = Regex.Replace(s,
                 @"^(?:(?:yeah|yes|yep|ok|okay|alright|hey|hello|hi|dude|bro|yo|man|bruh|just|go|go ahead and|let'?s|how about|can we|um|uh|oh|so|well|now|no|nah|nope|you aren'?t|you didn'?t|you don'?t|go lightning|lightning mode|as fast as you(?: possibly)? can|i want you to|want you to|can you not)[,.\s]+)+", "");
             next = Regex.Replace(next, @"^(?:feather|heather|father|further|finder|jarvis|lightning)[,.\s]+", "");
-            next = Regex.Replace(next, @"^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+|now\s+|just\s+)+", "");
+            next = Regex.Replace(next, @"^(?:please\s+|can you\s+|could you\s+|would you\s+|will you\s+|try\s+to\s+|now\s+|just\s+)+", "");
             if (next == s) break;
             s = next;
         }
         if (Regex.IsMatch(s, @"^(?:what|why|how|who|when|where|which|is|are|do|does|did|see|hear)\b")) return false;
         // Catch conversational mid-sentence requests ("Okay, oh, can you open YouTube?", "Can you skip halfway in the video?", "Can you look for ...").
         if (Regex.IsMatch(s, @"\b(?:can you|could you|please|now|want you to|go lightning|let'?s)\s+(?:open|launch|start|click|type|write|close|kill|find|search|look\s+for|browse|apply|check\s+out|pull\s+up|bring\s+up|play|go to|switch|skip|seek|jump|rewind|fast\s*forward|mute|unmute|set|turn)\b") ||
-            Regex.IsMatch(s, @"\bplay\b.*\b(?:continuously|until\s+i\s+stop|for me)\b"))
+            Regex.IsMatch(s, @"\bplay\b.*\b(?:continuously|until\s+i\s+stop|for me)\b") ||
+            Regex.IsMatch(s, @"\b(?:win\s+the\s+game|move\s+the\s+tiles|beat\s+(?:my|the)\s+(?:high\s+score|best))\b"))
             return true;
         if (s.EndsWith('?') && !Regex.IsMatch(s, @"^(?:open|launch|click|tap|type|write|press|scroll|drag|close|play|search|look\s+for|browse|go to|skip|seek|jump|rewind|fast\s*forward|mute|unmute|set|turn)\b")) return false;
         if (Regex.IsMatch(s, @"^(?:open|launch|start|create|make|write|type|press|click|double click|right click|tap|point|show me where|scroll|drag|slide|hover|check(?:\s+out)?|uncheck|toggle|move|copy|paste|save|download|upload|rename|fill|set|change|turn|enable|disable|add|remove|find(?:\s+me)?|browse|look\s+for|go to|navigate|switch|close|kill|quit|terminate|minimize|maximize|full\s*screen|fullscreen|select|delete|play|playing|build|edit|send|post|search|google|look up|call|schedule|book|order|swipe|restore|retry|reload|restart|dismiss|skip(?:\s+to)?|seek|jump|rewind|fast\s*forward|go\s+halfway|put\s+it\s+halfway|mute|unmute|accept|confirm|continue|resume|pull\s+up|bring\s+up)\b"))
             return true;
-        return Regex.IsMatch(s, @"\b(?:click it|click the|click on|open it|open a new|type in|scroll down|scroll up|full\s*screen|fullscreen|start playing|keep playing)\b") ||
+        return Regex.IsMatch(s, @"\b(?:click it|click the|click on|open it|open a new|type in|scroll down|scroll up|full\s*screen|fullscreen|start playing|keep playing|keep\s+(?:[a-z]+\s+)?[a-z]{3,}ing)\b") ||
                Regex.IsMatch(s, @"\b(?:and then|then|and)\b.*\b(?:open|type|click|press|search|write|save|close|scroll|drag|play|playing)\b");
     }
 
@@ -1185,6 +1394,28 @@ public sealed class Brain
 
     // ---------- action implementations ----------
 
+    static async Task EnsureAppVisibleAsync(string label, CancellationToken ct)
+    {
+        if (Actions.OpenTargetOverride != null || Actions.ForegroundWindowOverride != null || string.IsNullOrWhiteSpace(label))
+            return;
+        for (int i = 0; i < 16; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (Actions.FocusWindowByName(label)) return;
+            if (i == 7)
+            {
+                // If launched minimized or only its taskbar button appeared, click the taskbar button once.
+                if (await UiaBridge.ClickShellTargetAsync(label, ct).ConfigureAwait(false))
+                {
+                    await Task.Delay(250, ct).ConfigureAwait(false);
+                    Actions.FocusWindowByName(label);
+                    return;
+                }
+            }
+            await Task.Delay(150, ct).ConfigureAwait(false);
+        }
+    }
+
     async Task DoOpenAppAsync(string resolved, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -1192,13 +1423,24 @@ public sealed class Brain
         string label = resolved.Split('|')[0];
         string target = resolved.Split('|')[1];
 
-        // Skydive-style: if the app icon is on the taskbar or desktop, glide the Feather cursor there and click it!
+        // If already running, bring it straight to the front (avoid toggling/minimizing via taskbar click).
         if (Actions.OpenTargetOverride == null && Actions.ForegroundWindowOverride == null)
         {
+            if (Actions.FocusWindowByName(label))
+            {
+                Overlay.I?.Log("focused " + label, sw.Elapsed.TotalMilliseconds, true);
+                AnnotationBoard.I?.ShowResponse("Opened " + label);
+                AgentLoop.RecordTurn("open " + label, "Opened " + label);
+                Overlay.I?.Flash();
+                if (SpeedMode) Speak("done", true, ct);
+                return;
+            }
+            // Skydive-style: if the app icon is on the taskbar or uncovered desktop, glide the cursor there and click it!
             if (await UiaBridge.ClickShellTargetAsync(label, ct).ConfigureAwait(false))
             {
                 var cursor = Actions.Cursor();
                 Overlay.I?.Annotate(cursor.X, cursor.Y);
+                await EnsureAppVisibleAsync(label, ct).ConfigureAwait(false);
                 Overlay.I?.Log("clicked " + label, sw.Elapsed.TotalMilliseconds, true);
                 AnnotationBoard.I?.ShowResponse("Opened " + label);
                 AgentLoop.RecordTurn("open " + label, "Opened " + label);
@@ -1210,6 +1452,7 @@ public sealed class Brain
 
         bool ok = Actions.OpenTarget(target);
         ct.ThrowIfCancellationRequested();
+        if (ok) await EnsureAppVisibleAsync(label, ct).ConfigureAwait(false);
         Overlay.I?.Log((ok ? "opened " : "couldn't open ") + label, sw.Elapsed.TotalMilliseconds, ok);
         AnnotationBoard.I?.ShowResponse((ok ? "Opened " : "Couldn't open ") + label);
         AgentLoop.RecordTurn("open " + label, (ok ? "Opened " : "Couldn't open ") + label);
@@ -1223,10 +1466,20 @@ public sealed class Brain
         ct.ThrowIfCancellationRequested();
         if (Actions.OpenTargetOverride == null && Actions.ForegroundWindowOverride == null)
         {
+            if (Actions.FocusWindowByName(name))
+            {
+                Overlay.I?.Log("focused " + name, sw.Elapsed.TotalMilliseconds, true);
+                AnnotationBoard.I?.ShowResponse("Opened " + name);
+                AgentLoop.RecordTurn("open " + name, "Opened " + name);
+                Overlay.I?.Flash();
+                if (SpeedMode) Speak("done", true, ct);
+                return;
+            }
             if (await UiaBridge.ClickShellTargetAsync(name, ct).ConfigureAwait(false))
             {
                 var cursor = Actions.Cursor();
                 Overlay.I?.Annotate(cursor.X, cursor.Y);
+                await EnsureAppVisibleAsync(name, ct).ConfigureAwait(false);
                 Overlay.I?.Log("clicked " + name, sw.Elapsed.TotalMilliseconds, true);
                 AnnotationBoard.I?.ShowResponse("Opened " + name);
                 AgentLoop.RecordTurn("open " + name, "Opened " + name);
@@ -1244,6 +1497,7 @@ public sealed class Brain
             await DoAgentTask("open " + name, ct).ConfigureAwait(false);
             return;
         }
+        await EnsureAppVisibleAsync(label, ct).ConfigureAwait(false);
         Overlay.I?.Log("opened " + label, sw.Elapsed.TotalMilliseconds, true);
         AnnotationBoard.I?.ShowResponse("Opened " + label);
         AgentLoop.RecordTurn("open " + name, "Opened " + label);
@@ -1378,7 +1632,124 @@ public sealed class Brain
         if (SpeedMode) Speak("done", true, ct);
     }
 
-    static readonly Regex SpeedPhraseRx = new(@"\b(?:(?:go|in)\s+)?(?:(?:lightning|lighting)\s+mode|in\s+light\s+mode|turbo\s+mode|max(?:imum)?\s+speed|full\s+speed|go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible))\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    internal void StartAgentFromLive(string goal)
+    {
+        if (string.IsNullOrWhiteSpace(goal)) return;
+        MarkLocalAction();
+        Fire("agent:" + goal, ct => DoAgentTask(goal, ct), direct: true);
+    }
+
+    internal static bool TryExtractArrowSequence(string raw, out string[] keys)
+    {
+        keys = [];
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string s = raw.Trim().ToLowerInvariant();
+        s = Regex.Replace(s, @"^(?:(?:ok|okay|alright|now|yeah|yes|so|just|well|um|uh|hey|feather)[,.\s]+)+", "");
+        var mLead = Regex.Match(s, @"^(?:follow\s+my\s+instructions|listen\s+to\s+(?:me|my\s+moves)|do\s+this|press|hit|tap|move|go)[,.\s]+(.+)$");
+        bool hasLead = mLead.Success;
+        string body = hasLead ? mLead.Groups[1].Value : s;
+        body = Regex.Replace(body, @"[.,!?;:]+", " ");
+        body = Regex.Replace(body, @"\b(?:and\s+then|and|then|arrow|key|keys)\b", " ");
+        body = Regex.Replace(body, @"\s+", " ").Trim();
+        if (body.Length == 0) return false;
+        string[] parts = body.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || parts.Length > 12) return false;
+        if (!hasLead && parts.Length < 2) return false;
+        var outKeys = new List<string>(parts.Length);
+        foreach (string p in parts)
+        {
+            string k = p switch
+            {
+                "left" or "less" => "left",
+                "right" => "right",
+                "up" => "up",
+                "down" => "down",
+                "enter" => hasLead ? "enter" : null,
+                "space" => hasLead ? "space" : null,
+                "esc" or "escape" => hasLead ? "esc" : null,
+                _ => null
+            };
+            if (k == null) return false;
+            outKeys.Add(k);
+        }
+        // Only treat "less" as ASR slip for "left" when preceded by "follow my instructions" or paired with real arrow words.
+        if (parts.All(p => p == "less") && !Regex.IsMatch(raw, @"\bfollow\s+my\s+instructions\b", RegexOptions.IgnoreCase))
+            return false;
+        keys = outKeys.ToArray();
+        return keys.Length > 0;
+    }
+
+    internal static bool TryExtractSeekSpec(string raw, out double? ratio, out TimeSpan? abs, out TimeSpan? delta)
+    {
+        ratio = null; abs = null; delta = null;
+        string s = (raw ?? "").Trim().TrimEnd('.', '!', '?').ToLowerInvariant();
+        if (s.Length == 0) return false;
+        if (Regex.IsMatch(s, @"^(?:skip|jump|seek|go|move)(?:\s+(?:it|the\s+video|video|ahead|forward))?(?:\s+to)?(?:\s+exactly)?\s+(?:half\s*way|the\s+middle|middle)(?:\s+(?:through|in|of\s+(?:the|this)\s+video|in\s+(?:the|this)\s+video))?$"))
+        {
+            ratio = 0.5;
+            return true;
+        }
+        var mPct = Regex.Match(s, @"^(?:skip|jump|seek|go|move)(?:\s+(?:it|the\s+video|video))?\s+(?:to|at)\s+(?:exactly\s+)?(\d{1,2})\s*(?:%|percent)(?:\s+(?:through|in|of\s+(?:the|this)\s+video))?$");
+        if (mPct.Success && int.TryParse(mPct.Groups[1].Value, out int pct) && pct >= 0 && pct <= 99)
+        {
+            ratio = pct / 100.0;
+            return true;
+        }
+        var mMmSs = Regex.Match(s, @"^(?:skip|jump|seek|go)\s+(?:to|at)\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$");
+        if (mMmSs.Success)
+        {
+            int a = int.Parse(mMmSs.Groups[1].Value), b = int.Parse(mMmSs.Groups[2].Value);
+            abs = mMmSs.Groups[3].Success ? new TimeSpan(a, b, int.Parse(mMmSs.Groups[3].Value)) : new TimeSpan(0, a, b);
+            return true;
+        }
+        var mDelta = Regex.Match(s, @"^(rewind|go\s+back|skip\s+back|skip\s+forward|skip\s+ahead|fast\s+forward)\s+(\d{1,3})\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)$");
+        if (mDelta.Success && int.TryParse(mDelta.Groups[2].Value, out int n) && n > 0 && n <= 600)
+        {
+            bool back = mDelta.Groups[1].Value.StartsWith("rew") || mDelta.Groups[1].Value.Contains("back");
+            bool isMin = mDelta.Groups[3].Value.StartsWith('m');
+            var span = isMin ? TimeSpan.FromMinutes(n) : TimeSpan.FromSeconds(n);
+            delta = back ? -span : span;
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool TryExtractSeekDigit(string raw, out char digit)
+    {
+        digit = '\0';
+        string s = (raw ?? "").Trim().TrimEnd('.', '!', '?').ToLowerInvariant();
+        if (s.Length == 0) return false;
+        if (Regex.IsMatch(s, @"^(?:skip|jump|seek|go|move)(?:\s+(?:it|the\s+video|video|ahead|forward))?(?:\s+to)?(?:\s+exactly)?\s+(?:half\s*way|the\s+middle|middle)(?:\s+(?:through|in|of\s+(?:the|this)\s+video|in\s+(?:the|this)\s+video))?$"))
+        {
+            digit = '5';
+            return true;
+        }
+        var mPct = Regex.Match(s, @"^(?:skip|jump|seek|go|move)(?:\s+(?:it|the\s+video|video))?\s+(?:to|at)\s+(?:exactly\s+)?(\d{1,2})\s*(?:%|percent)(?:\s+(?:through|in|of\s+(?:the|this)\s+video))?$");
+        if (mPct.Success && int.TryParse(mPct.Groups[1].Value, out int pct) && pct >= 0 && pct <= 95)
+        {
+            digit = (char)('0' + Math.Clamp((int)Math.Round(pct / 10.0), 0, 9));
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool TryExtractDirectOpenApp(string raw, Func<string, string> resolveDynamicApp, out string matchedApp)
+    {
+        matchedApp = null;
+        if (string.IsNullOrWhiteSpace(raw) || resolveDynamicApp == null) return false;
+        string s = raw.Trim().TrimEnd('.', '!', '?').Trim();
+        var m = Regex.Match(s, @"^(?:(?:no|nope|nah|actually|instead|now|stop|wait|hold\s+on)[,.\s]+)*(?:(?:open|launch|switch\s+to|focus)\s+(.+)|((?:the\s+)?[a-z0-9][a-z0-9\s\-]{2,32}\s+(?:app|application)))$", RegexOptions.IgnoreCase);
+        if (!m.Success) return false;
+        string arg = (m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value).Trim();
+        if (Regex.IsMatch(arg, @"\b(?:then|in\s+a|new\s+tab|tab|website|site|url|video)\b|\band\s+(?:type|write|search|click|press|scroll|play|close|open|send|go|navigate|find|look|mute|set|turn)\b", RegexOptions.IgnoreCase))
+            return false;
+        string clean = CleanAppArg(arg);
+        if (clean.Length < 4 || clean.Contains('.')) return false;
+        matchedApp = resolveDynamicApp(clean);
+        return !string.IsNullOrEmpty(matchedApp);
+    }
+
+    static readonly Regex SpeedPhraseRx = new(@"\b(?:(?:turn|switch|flip|put)\s+on\s+(?:the\s+)?|(?:go|in)\s+)?(?:(?:lightning|lighting)\s+mode|in\s+light\s+mode|turbo\s+mode|max(?:imum)?\s+speed|full\s+speed|go\s+(?:super\s+|really\s+|ultra\s+)?fast(?:er|est)?|as\s+fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible)|fast\s+as\s+(?:you\s+(?:possibly\s+)?can|possible))\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     internal static bool HasSpeedPhrase(string text) => !string.IsNullOrWhiteSpace(text) && SpeedPhraseRx.IsMatch(text);
 
@@ -1387,7 +1758,9 @@ public sealed class Brain
         string s = SpeedPhraseRx.Replace(goal ?? "", " ");
         s = Regex.Replace(s, @"\b(?:in|with|and|using)\s*([.!?,]|$)", "$1", RegexOptions.IgnoreCase);
         s = Regex.Replace(s, @"\s+([.!?,])", "$1");
-        s = Regex.Replace(s, @"\s+", " ").Trim().Trim(',', ' ');
+        s = Regex.Replace(s, @"(?:^|[.!?]\s+)(?:yes|yeah|yep|ok|okay)[.!?,\s]+", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"(?:[.!?]\s*){2,}", ". ");
+        s = Regex.Replace(s, @"\s+", " ").Trim().TrimStart('.', '!', '?', ',', ' ').Trim(',', ' ');
         return s.Length > 0 ? s : (goal ?? "").Trim();
     }
 
@@ -1509,13 +1882,44 @@ public sealed class Brain
                 await DoOpenAppAsync(resolvedApp, ct).ConfigureAwait(false);
                 return;
             }
-            // Visual click grounding via 4B Qwen3-VL-Instruct (0-1000 coords, ~230 ms, ~4-5 px error).
+            // Fast visual click grounding: OcrSnapper (~15 ms) -> Swooplet Q8_0 (~220 ms) -> Echo (~230 ms) -> Ollama fallback.
             // Never runs under unit-test overrides or on high-risk targets.
-            if (Actions.ForegroundWindowOverride == null && Actions.ClickAtOverride == null && Model.Online)
+            if (Actions.ForegroundWindowOverride == null && Actions.ClickAtOverride == null &&
+                (SwoopletClient.IsAvailable || EchoVisionClient.IsAvailable || Model.Online))
             {
                 using var shot = Actions.CaptureScreen();
                 byte[] beforeThumb = AgentLoop.DownsampleGray(shot);
-                var pt = await Model.GroundAsync(target, shot, ct).ConfigureAwait(false);
+                (int x, int y)? pt = null;
+                string gSrc = "ocr";
+                var ocrHit = await OcrSnapper.FindTextInRegionAsync(shot, target, null, null, ct).ConfigureAwait(false);
+                if (ocrHit != null && ocrHit.Score >= 80 && !UiaBridge.IsHighRisk(ocrHit.Text))
+                    pt = (ocrHit.X, ocrHit.Y);
+                if (pt == null && SwoopletClient.IsAvailable)
+                {
+                    pt = await SwoopletClient.GroundAsync(target, shot, ct).ConfigureAwait(false);
+                    if (pt != null) gSrc = "swooplet";
+                }
+                if (pt == null && EchoVisionClient.IsAvailable)
+                {
+                    pt = await EchoVisionClient.GroundAsync(target, shot, ct).ConfigureAwait(false);
+                    if (pt != null) gSrc = "echo";
+                }
+                if (pt == null && !SwoopletClient.SwoopletOnly && !EchoVisionClient.EchoOnly && (!Model.HasExternalCli || Model.Online) && Model.Online)
+                {
+                    pt = await Model.GroundAsync(target, shot, ct).ConfigureAwait(false);
+                    if (pt != null) gSrc = "qwen";
+                }
+                if (pt != null && gSrc is "swooplet" or "echo")
+                {
+                    var snap = await OcrSnapper.SnapToTextAsync(shot, target, pt.Value.x, pt.Value.y, 220, 120, ct).ConfigureAwait(false);
+                    if (snap != null && snap.Score >= 78 && !UiaBridge.IsHighRisk(snap.Text))
+                        pt = (snap.X, snap.Y);
+                    else if (gSrc == "swooplet" && SwoopletClient.CloseupEnabled)
+                    {
+                        var refPt = await SwoopletClient.RefineCropAsync(target, shot, pt.Value.x, pt.Value.y, ct).ConfigureAwait(false);
+                        if (refPt != null) pt = refPt;
+                    }
+                }
                 ct.ThrowIfCancellationRequested();
                 if (pt != null)
                 {
@@ -1533,9 +1937,9 @@ public sealed class Brain
                             using var afterShot = Actions.CaptureScreen();
                             double delta = AgentLoop.FrameDelta(beforeThumb, AgentLoop.DownsampleGray(afterShot));
                             changed = delta >= 0.004;
-                            Program.Log($"DoClick '{target}' -> ({pt.Value.x},{pt.Value.y}) delta={delta:0.0000} changed={changed} in {sw.Elapsed.TotalMilliseconds:0} ms");
+                            Program.Log($"DoClick '{target}' [{gSrc}] -> ({pt.Value.x},{pt.Value.y}) delta={delta:0.0000} changed={changed} in {sw.Elapsed.TotalMilliseconds:0} ms");
                         }
-                        catch { Program.Log($"DoClick '{target}' -> clicked ({pt.Value.x},{pt.Value.y}) in {sw.Elapsed.TotalMilliseconds:0} ms"); }
+                        catch { Program.Log($"DoClick '{target}' [{gSrc}] -> clicked ({pt.Value.x},{pt.Value.y}) in {sw.Elapsed.TotalMilliseconds:0} ms"); }
                         string msg = changed ? "Clicked " + target : $"Clicked {target}, but nothing changed on screen.";
                         Overlay.I?.Log((changed ? "clicked " : "missed ") + Clip(target), sw.Elapsed.TotalMilliseconds, changed);
                         AnnotationBoard.I?.ShowResponse(msg);
@@ -1675,6 +2079,20 @@ public sealed class Brain
         if (hadWork && Actions.ForegroundWindowOverride == null)
             AnnotationBoard.I?.ShowResponse("Stopped.");
         Overlay.I?.Log("stopped", 0, true);
+    }
+
+    static string FindSnaprecExe()
+    {
+        string cfg = FeatherConfig.Current.SnaprecPath;
+        if (!string.IsNullOrWhiteSpace(cfg) && File.Exists(cfg)) return cfg;
+        string[] candidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, "snaprec.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity", "scratch", "snaprec", "target", "release", "snaprec.exe")
+        ];
+        foreach (string c in candidates)
+            if (File.Exists(c)) return c;
+        return null;
     }
 
     public void StopAll()

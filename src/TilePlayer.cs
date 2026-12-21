@@ -173,8 +173,9 @@ internal static class TilePlayer
 
     internal static int ChooseMove(ulong board, bool fast, out int nodes)
     {
-        int depth = fast ? 2 : 3;
-        var state = new SearchState(depth, fast ? 35000 : 140000);
+        int empty = CountEmpty(board);
+        int depth = fast ? (empty <= 5 ? 3 : 2) : (empty <= 4 ? 4 : 3);
+        var state = new SearchState(depth, fast ? 45000 : 180000);
         int bestDirection = -1;
         double bestValue = double.NegativeInfinity;
 

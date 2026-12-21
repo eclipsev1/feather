@@ -257,7 +257,9 @@ internal sealed class SoundFeed : IDisposable
             double v = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8)) / 32768.0;
             sum += v * v;
         }
-        int level = Math.Clamp((int)Math.Round(Math.Sqrt(sum / samples) * 450.0), 0, 100);
+        float rms = (float)Math.Sqrt(sum / samples);
+        EchoMonitor.ReportPlaybackRms(rms);
+        int level = Math.Clamp((int)Math.Round(rms * 450.0), 0, 100);
         Level?.Invoke(level);
     }
 

@@ -11,7 +11,9 @@ internal static class FuzzyCommands
     {
         (@"\bopen\s+(?:the\s+)?(?:no|not|note|notes|nota|note\s*pad|no\s*pad|not\s*pad|notebook|notepad)(?:\s+(?:app|application))?\b", "open notepad"),
         (@"\b(?:calcu?lator|calculater|calclator)\b", "calculator"),
-        (@"\b(?:inter?net|browzer|browser)\b", "browser")
+        (@"\b(?:inter?net|browzer|browser)\b", "browser"),
+        (@"\b(?:nintab|newtab|nude\s+tab)\b", "new tab"),
+        (@"\b(new|close|next|previous|prev|last|reopen|restore|this|that)\s+(?:tub|top|tap|tag|cab|dub|sub|tabe)\b", "$1 tab")
     };
 
     internal static string Normalize(string raw)
@@ -72,8 +74,10 @@ internal static class FuzzyCommands
         s = Regex.Replace(s, @"\b((?:can|could|would)\s+you)\s+(?:look|check|go|uh+|um+)?\s*\1\s+", "$1 ", Rx);
         // 3. Remove mid-utterance hesitation sounds ("uh", "um", "erm", "uhh", "umm").
         s = Regex.Replace(s, @"(?<=\s|^)(?:uh+|um+|erm+|hmm+)(?=\s|$|[,.])", " ", Rx);
-        // 4. Collapse consecutive immediate stuttered word duplicates ("open open" -> "open", "the the" -> "the").
+        // 4. Collapse consecutive immediate stuttered word duplicates ("open open" -> "open", "the the" -> "the")
+        //    and exact repeated short command phrases ("go to helium browser go to helium browser").
         s = Regex.Replace(s, @"\b([a-z]{2,})\s+\1\b", "$1", Rx);
+        s = Regex.Replace(s, @"^(.{6,40}?)[,.?!]?\s+\1([.?!]?)$", "$1$2", Rx);
         s = Regex.Replace(s, @"\s+([,.?!])", "$1");
         s = Regex.Replace(s, @"\s+", " ").Trim();
         return s;
