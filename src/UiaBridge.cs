@@ -344,6 +344,8 @@ internal static class UiaBridge
                 System.Windows.Rect r = cur.BoundingRectangle;
                 if (double.IsNaN(r.Width) || r.Width < 2 || r.Height < 2) continue;
                 if (type == ControlType.Button) score += 10;
+                // Avoid matching a browser tab title (e.g. "Game - Play Online") when clicking an in-page button like "PLAY".
+                else if (type == ControlType.TabItem && !normalized.Contains("tab", StringComparison.Ordinal)) score -= 25;
                 if (score > bestScore) { bestScore = score; best = e; }
             }
             catch { }
@@ -468,6 +470,7 @@ internal static class UiaBridge
             int score = MatchLabelScore(Normalize(el.Name), query);
             if (score == 0) continue;
             if (el.Type == "Button") score += 10;
+            else if (el.Type == "TabItem" && !normalized.Contains("tab", StringComparison.Ordinal)) score -= 25;
             if (isInput && (normalized.Contains("input") || normalized.Contains("box") || normalized.Contains("field") || normalized.Contains("search")))
                 score += 12;
             if (score > bestScore) { bestScore = score; hit = el; }
@@ -515,7 +518,14 @@ internal static class UiaBridge
         foreach (string lt in labelTokens)
             if (UnrequestedActionVerbs.Contains(lt) && !wantTokens.Contains(lt, StringComparer.OrdinalIgnoreCase))
                 return 0;
-        if (label.Contains(normalized) || (label.Length >= 4 && normalized.Contains(label) && label.Length * 2 >= normalized.Length)) return 65;
+        // Require whole-word boundary (prevents "guess" matching "Leaderboard for OpenGuessr" or "play" matching a long page title).
+        bool wholePhrase = System.Text.RegularExpressions.Regex.IsMatch(
+            label, @"(?:^|\s)" + System.Text.RegularExpressions.Regex.Escape(normalized) + @"(?:\s|$)");
+        if (wholePhrase)
+            return labelTokens.Length <= wantTokens.Length + 3 ? 68 : 48;
+        if (label.Length >= 4 && normalized.Contains(label) && label.Length * 2 >= normalized.Length &&
+            System.Text.RegularExpressions.Regex.IsMatch(normalized, @"(?:^|\s)" + System.Text.RegularExpressions.Regex.Escape(label) + @"(?:\s|$)"))
+            return 65;
         int matched = 0, significant = 0;
         bool fuzzyUsed = false;
         foreach (string w in wantTokens)
@@ -648,6 +658,195 @@ internal static class UiaBridge
         }
         if (bestName == null || bestScore < 50 || IsHighRisk(bestName)) return null;
         return (bestName, bestX, bestY, isDesktop);
+    }
+
+    static readonly object TabTermsGate = new();
+    static long tabTermsTick;
+    static IntPtr tabTermsHwnd;
+    static string tabTermsCache = "";
+
+    internal static string GetOpenBrowserTabTerms()
+    {
+        try
+        {
+            if (Actions.ForegroundWindowOverride != null) return "";
+            IntPtr fg = Actions.ForegroundWindow();
+            if (fg == IntPtr.Zero || !Actions.IsBrowserWindow(fg)) return "";
+            long now = Environment.TickCount64;
+            lock (TabTermsGate)
+            {
+                if (fg == tabTermsHwnd && now - tabTermsTick < 3000) return tabTermsCache;
+            }
+            var root = AutomationElement.FromHandle(fg);
+            if (root == null) return "";
+            var cacheReq = new CacheRequest { TreeScope = TreeScope.Element, AutomationElementMode = AutomationElementMode.None };
+            cacheReq.Add(AutomationElement.NameProperty);
+            AutomationElementCollection tabs;
+            using (cacheReq.Activate())
+            {
+                tabs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+            }
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var terms = new List<string>(8);
+            int totalLen = 0;
+            int lim = Math.Min(tabs.Count, 14);
+            for (int i = 0; i < lim && terms.Count < 8; i++)
+            {
+                string raw = "";
+                try { raw = (tabs[i].Cached.Name ?? "").Trim(); } catch { continue; }
+                if (raw.Length < 2) continue;
+                int sep = raw.IndexOf(" - ", StringComparison.Ordinal);
+                if (sep < 0) sep = raw.IndexOf(" | ", StringComparison.Ordinal);
+                if (sep >= 2) raw = raw[..sep].Trim();
+                // Trim browser suffix noise like " - Audio playing" or long dynamic page titles.
+                if (raw.Length > 28)
+                {
+                    var words = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    raw = string.Join(' ', words.Take(3));
+                }
+                if (raw.Length < 2 || raw.Equals("New Tab", StringComparison.OrdinalIgnoreCase) || !seen.Add(raw)) continue;
+                if (totalLen + raw.Length + 2 > 120) break;
+                terms.Add(raw);
+                totalLen += raw.Length + 2;
+            }
+            string joined = string.Join(", ", terms);
+            lock (TabTermsGate) { tabTermsHwnd = fg; tabTermsTick = now; tabTermsCache = joined; }
+            return joined;
+        }
+        catch { return ""; }
+    }
+
+    internal static int ScoreTabTitleMatch(string tabTitle, string query)
+    {
+        string tNorm = Normalize(tabTitle);
+        string qNorm = System.Text.RegularExpressions.Regex.Replace(Normalize(query), @"\b(?:the|my|a|an|this|that|tab|page|video|stream)\b", " ").Trim();
+        qNorm = System.Text.RegularExpressions.Regex.Replace(qNorm, @"\s+", " ");
+        if (tNorm.Length == 0 || qNorm.Length < 2) return 0;
+
+        string tCompact = tNorm.Replace(" ", "");
+        string qCompact = qNorm.Replace(" ", "");
+        if (tCompact.Contains(qCompact, StringComparison.Ordinal))
+            return tCompact.StartsWith(qCompact, StringComparison.Ordinal) ? 120 : 100;
+
+        var qToks = qNorm.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(w => w.Length >= 2).ToArray();
+        var tToks = tNorm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (qToks.Length == 0 || tToks.Length == 0) return 0;
+
+        int exactTokHits = 0;
+        foreach (string qt in qToks)
+        {
+            if (tToks.Any(tt => tt.Equals(qt, StringComparison.Ordinal) || (qt.Length >= 4 && tt.StartsWith(qt, StringComparison.Ordinal))))
+                exactTokHits++;
+        }
+        if (exactTokHits == qToks.Length) return 90;
+
+        // Generic phonetic match against tab title words / joined title head (zero site hardcoding).
+        string qSkel = Actions.PhoneticSkeleton(qCompact);
+        int best = exactTokHits * 2 >= qToks.Length && exactTokHits > 0 ? 55 : 0;
+        if (qSkel.Length >= 3)
+        {
+            for (int i = 0; i < tToks.Length; i++)
+            {
+                string one = Actions.PhoneticSkeleton(tToks[i]);
+                int sc = ScoreSkeletonPair(qSkel, one);
+                if (sc > best) best = sc;
+                if (i + 1 < tToks.Length)
+                {
+                    string two = Actions.PhoneticSkeleton(tToks[i] + tToks[i + 1]);
+                    int sc2 = ScoreSkeletonPair(qSkel, two);
+                    if (sc2 > best) best = sc2;
+                }
+            }
+        }
+        return best;
+    }
+
+    static int ScoreSkeletonPair(string qSkel, string cSkel)
+    {
+        if (qSkel.Length < 3 || cSkel.Length < 3 || qSkel[0] != cSkel[0]) return 0;
+        if (qSkel == cSkel) return 85;
+        int d = EditDist(qSkel, cSkel);
+        int maxLen = Math.Max(qSkel.Length, cSkel.Length);
+        if (d == 1 && maxLen >= 4) return 75;
+        if (d == 2 && maxLen >= 6) return 65;
+        return 0;
+    }
+
+    static int EditDist(string a, string b)
+    {
+        var dp = new int[b.Length + 1];
+        for (int j = 0; j <= b.Length; j++) dp[j] = j;
+        for (int i = 1; i <= a.Length; i++)
+        {
+            int prev = dp[0];
+            dp[0] = i;
+            for (int j = 1; j <= b.Length; j++)
+            {
+                int cur = dp[j];
+                int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                dp[j] = Math.Min(Math.Min(dp[j] + 1, dp[j - 1] + 1), prev + cost);
+                prev = cur;
+            }
+        }
+        return dp[b.Length];
+    }
+
+    internal static bool CloseBrowserTabByName(string query, IntPtr hwnd, out string closedTitle)
+    {
+        closedTitle = "";
+        if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(query) || !Actions.IsBrowserWindow(hwnd)) return false;
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return false;
+            var tabs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+            AutomationElement bestTab = null;
+            string bestName = "";
+            int bestScore = 0, secondScore = 0;
+            for (int i = 0; i < Math.Min(tabs.Count, 40); i++)
+            {
+                var tab = tabs[i];
+                string raw = "";
+                try { raw = (tab.Current.Name ?? "").Trim(); } catch { continue; }
+                int sc = ScoreTabTitleMatch(raw, query);
+                if (sc <= 0) continue;
+                if (sc > bestScore) { secondScore = bestScore; bestScore = sc; bestTab = tab; bestName = raw; }
+                else if (sc > secondScore) secondScore = sc;
+            }
+            if (bestTab == null || bestScore < 60 || (bestScore < 100 && bestScore - secondScore < 10))
+                return false;
+
+            // Prefer the tab's own Close button so background tabs close without disturbing the active tab.
+            try
+            {
+                var btns = bestTab.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                for (int i = 0; i < btns.Count; i++)
+                {
+                    string bn = "";
+                    try { bn = (btns[i].Current.Name ?? "").Trim(); } catch { continue; }
+                    if (bn.StartsWith("Close", StringComparison.OrdinalIgnoreCase) &&
+                        btns[i].TryGetCurrentPattern(InvokePattern.Pattern, out object ipObj))
+                    {
+                        ((InvokePattern)ipObj).Invoke();
+                        closedTitle = bestName;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+
+            // Fallback: select the matching tab, then close it via ctrl+w.
+            if (bestTab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object spObj))
+            {
+                ((SelectionItemPattern)spObj).Select();
+                Thread.Sleep(60);
+                Actions.PressKey("ctrl+w");
+                closedTitle = bestName;
+                return true;
+            }
+            return false;
+        }
+        catch { return false; }
     }
 
     static string Normalize(string s)

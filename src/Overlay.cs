@@ -156,19 +156,11 @@ public sealed class Overlay : LayerWindow
         if (Visible) Render();
     });
 
-    public void Heard(string text, bool final) => Ui(() =>
-    {
-        if (Visible && mic == MicState.Listening && !string.IsNullOrWhiteSpace(text))
-        {
-            WakeTimer();
-            effects.Caption(text, final ? 1150 : Motion.Caption, false);
-        }
-    });
+    public void Heard(string text, bool final) { }
 
     public void Log(string text, double ms, bool ok) => Ui(() =>
     {
         Result?.Invoke(text);
-        if (Visible) { WakeTimer(); effects.Caption(text, ok ? Motion.Caption : 4400, !ok); }
     });
 
     public void SetSpeed(bool on) => Ui(() =>
@@ -228,7 +220,8 @@ public sealed class Overlay : LayerWindow
         amplitude += (target - amplitude) * (1 - MathF.Exp(-dt / (float)(target > amplitude ? Motion.Attack : Motion.Release)));
         float pulse = MathF.Exp(-(now - flashAt) / (float)Motion.Pulse);
         phase = motion && !resume ? (phase + MathF.Tau * dt / (fast ? Motion.FastBreath : Motion.Breath)) % MathF.Tau : 0;
-        int interval = motion && (effects.HasActiveAnimation || amplitude > 0.04f || fast || pulse > 0.02f || working) ? 16 : resume || !motion ? 100 : 40;
+        bool needs60fps = motion && (effects.HasActiveAnimation || pulse > 0.02f || working || (!widgetActive && (amplitude > 0.04f || fast)));
+        int interval = needs60fps ? 16 : resume || !motion ? 100 : widgetActive ? 80 : 40;
         if (timer.Interval != interval) timer.Interval = interval;
         if (widgetActive)
         {

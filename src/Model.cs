@@ -12,11 +12,21 @@ public static class Model
 {
     static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(25) };
-    static readonly HttpClient ExtHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+    static readonly HttpClient ExtHttp = new(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseProxy = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            KeepAlivePingDelay = TimeSpan.FromSeconds(20),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(10),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always,
+            EnableMultipleHttp2Connections = true,
+        })
         { Timeout = TimeSpan.FromSeconds(22) };
     internal readonly record struct ChatTurn(string User, string Assistant);
     const string DefaultNvidiaUrl = "https://integrate.api.nvidia.com/v1/chat/completions";
     const string DefaultNvidiaModel = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+    static readonly string FireworksSessionId = "feather-" + Guid.NewGuid().ToString("N")[..12];
     static long externalCooldownUntil;
     public const string Base = "http://127.0.0.1:11434";
     public static string VisionModel = "";
@@ -527,6 +537,8 @@ public static class Model
             dict["stream_options"] = new { include_usage = true };
         if (isFireworks && reasoningEffort.Length > 0 && reasoningEffort != "default")
             dict["reasoning_effort"] = reasoningEffort is "off" or "none" ? "none" : reasoningEffort;
+        if (isFireworks && Environment.GetEnvironmentVariable("FEATHER_FW_AFFINITY") != "0")
+            dict["user"] = FireworksSessionId;
         if (jsonFormat)
         {
             // Anthropic models on OpenRouter and reasoning DeepSeek on Fireworks follow JSON prompts cleanly without strict response_format errors.
@@ -567,6 +579,8 @@ public static class Model
                     Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
                 };
                 req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+                if (url.Contains("fireworks.ai", StringComparison.OrdinalIgnoreCase) && Environment.GetEnvironmentVariable("FEATHER_FW_AFFINITY") != "0")
+                    req.Headers.TryAddWithoutValidation("x-session-affinity", FireworksSessionId);
                 if (url.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))
                 {
                     req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://feather.local");

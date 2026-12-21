@@ -61,7 +61,7 @@ internal static class AgentLoop
         "- Video seek (halfway/N%/mm:ss): use seek_media FIRST (exact SMTC timestamp), else digit keys 0-9 ('5'=50%). Exact volume/mute: use set_volume/mute_app.\n" +
         "- Continuous mode: act every turn until stop; check numeric stop conditions each turn and emit done(verified:true) immediately when reached. Game board open -> skip New Game/Reset popups.\n" +
         "- Honor USER STEERING immediately. Goal mode: never set verified:true on the same turn as clicking/typing.\n" +
-        "- Never press enter after type unless asked to send/submit/search/open URL. Never click Cancel/Close/X/Restore/New Game/Reset/Save/Install/Download/Bookmark or call kill_app unless asked. For browser canvas/game boards, click the board center with xy:[x,y] directly instead of target:\"<name> board\".\n" +
+        "- Never press enter after type unless asked to send/submit/search/open URL. Never click Cancel/Close/X/Restore/New Game/Reset/Save/Install/Download/Bookmark or call kill_app unless asked. For 'restore' / 'restore pages', click the popup button (y>80), NEVER the window titlebar Restore/Minimize/Maximize control (y<40). For browser canvas/game boards, click the board center with xy:[x,y] directly instead of target:\"<name> board\".\n" +
         "- Copy prompt/code/response in AI chat or editor UIs (ChatGPT/Claude/Gemini/Antigravity/Cursor/VS Code): ALWAYS click the Copy button belonging to the AI's reply or fenced prompt/code block (usually the lower/codeblock Copy button), NEVER the user's own earlier message bubble. Distinguish duplicate \"Copy\" buttons via @(x%,y%) coordinates or click(target:\"Copy\", xy:[x,y]). Check clipboard feedback in Recent steps — if clipboard did not change or copied the user's own message, immediately click the AI prompt's Copy button instead.\n" +
         "- Self-correction: if a RED crosshair marks a previous missed click or delta=0%, NEVER click that same spot again — inspect why it missed and pick the right control, different @(x%,y%), right-click, scroll, or shortcut.\n" +
         "- Follow-up pronouns (\"stop it\", \"pause it\", \"close it\", \"undo it\", \"that one\"): resolve \"it\"/\"that\" against the MOST RECENT action in Recent chat (e.g. after playing a song/video, \"stop it\"/\"stop playing\" pauses THAT media — never kill the browser or stop Feather).\n" +
@@ -265,6 +265,7 @@ internal static class AgentLoop
         string lastUiTitle = "";
         string lastUiText = "";
         int sameUiCount = 0;
+        int continuousDoneRepeats = 0;
         bool addressBarReady = false;
         byte[] prevSentThumb = null;
         byte[] prevSentSig64 = null;
@@ -293,6 +294,7 @@ internal static class AgentLoop
                 while (PendingHints.TryDequeue(out string hint))
                 {
                     justSteered = true;
+                    continuousDoneRepeats = 0;
                     pendingVerify = false;
                     unchangedStreak = 0;
                     repeatStreak = 0;
@@ -307,7 +309,9 @@ internal static class AgentLoop
                         !Regex.IsMatch(hint, @"\b(?:stop\s+now|open|click|press|search|play|type|write|close|kill)\b", RegexOptions.IgnoreCase);
                     if (standalone)
                     {
+                        goal = hint;
                         activeGoal = hint;
+                        anyAction = false;
                         resetCodexForSteer = true;
                         deleteApprovedForRun = false;
                     }
@@ -323,11 +327,11 @@ internal static class AgentLoop
                     if (steeredMode == RunMode.Command && standalone &&
                         Regex.IsMatch(hint, @"\b(?:open|search|find|go\s+to|navigate|type|write|send)\b", RegexOptions.IgnoreCase))
                         steeredMode = RunMode.Goal;
-                    if (steeredMode > mode)
+                    if (standalone || steeredMode > mode)
                     {
                         mode = steeredMode;
-                        maxTurns = mode == RunMode.Continuous ? int.MaxValue : GoalMaxTurns;
-                        idleLimit = mode == RunMode.Continuous ? TimeSpan.MaxValue : TimeSpan.FromMinutes(5);
+                        maxTurns = mode == RunMode.Continuous ? int.MaxValue : (mode == RunMode.Goal ? GoalMaxTurns : CommandMaxTurns);
+                        idleLimit = mode == RunMode.Continuous ? TimeSpan.MaxValue : (mode == RunMode.Goal ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(45));
                     }
                     if (steerResets < 12) { steerResets++; turn = 0; }
                     if (pendingFastBoost || Brain.HasSpeedPhrase(hint)) { fastRun = true; pendingFastBoost = false; }
@@ -579,7 +583,7 @@ internal static class AgentLoop
                                         string pk = (st.Key ?? "").ToLowerInvariant();
                                         bool safeKey = pk is "left" or "right" or "up" or "down" or "ctrl+t" or "ctrl+l" or "ctrl+r" or "f11";
                                         if (!safeKey || (pk is "left" or "right" or "up" or "down" && deadArrowKeys.Contains(pk))) return;
-                                        if (pk == "ctrl+l" && !Actions.IsBrowserWindow(Actions.ForegroundWindow())) return;
+                                        if (pk is "ctrl+l" or "ctrl+t" && !Actions.IsBrowserWindow(Actions.ForegroundWindow())) return;
                                         if (Actions.PressKey(pk, ct))
                                         {
                                             earlyStep = st;
@@ -830,7 +834,7 @@ internal static class AgentLoop
                 {
                     string adaptiveEffort = (consecutiveFailures > 0 || unchangedStreak >= 1 || repeatStreak >= 1 || invalidReplies >= 1)
                         ? "medium"
-                        : (mode == RunMode.Command && turn == 0 ? "none" : "low");
+                        : "low";
                     result = await Model.StreamChatAsync(SystemPrompt, userTurnPrompt, jpeg, streamHook, turnCts.Token,
                         Model.PlannerModel, jsonFormat: true, allowExternal: allowExt,
                         history: turnHistory.Count > 0 ? turnHistory : null, highDetail: highDetailImg,
@@ -884,6 +888,7 @@ internal static class AgentLoop
                     continue;
 
                 bool batchMutated = earlyStep != null;
+                if (batchMutated) continuousDoneRepeats = 0;
                 bool stopBatchForFreshFrame = false;
                 bool typedInBatch = false;
                 bool focusedAddressBar = addressBarReady || (earlyStep?.Action == "press" && earlyStep.Key?.ToLowerInvariant() is "ctrl+l" or "ctrl+t");
@@ -994,6 +999,16 @@ internal static class AgentLoop
                                 {
                                     Program.Log($"agent blocked unrequested popup/reset click_id [{act.Id}] '{Clip(el.Name, 32)}'");
                                     AddHistory(recentHistory, $"{executedCount}) skipped unrequested '{Clip(el.Name, 20)}' — continue task");
+                                    stopBatchForFreshFrame = true;
+                                    break;
+                                }
+                                // Never mistake Windows titlebar Restore Down / Minimize (y<45) for a browser "Restore pages" popup button.
+                                if (!pointOnly && el.Y < 45 && el.H <= 56 &&
+                                    Regex.IsMatch((el.Name ?? "").Trim(), @"^(?:restore(?:\s+down)?|minimize)$", RegexOptions.IgnoreCase) &&
+                                    !Regex.IsMatch(effectiveGoal, @"\b(?:unmaximize|minimize|shrink|resize|restore\s+(?:the\s+)?window|make\s+(?:it|the\s+window)\s+small(?:er)?)\b", RegexOptions.IgnoreCase))
+                                {
+                                    Program.Log($"agent blocked titlebar chrome click_id [{act.Id}] '{Clip(el.Name, 24)}' y={el.Y}");
+                                    AddHistory(recentHistory, $"{executedCount}) skipped titlebar '{Clip(el.Name, 20)}' (not the popup button)");
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
@@ -1379,6 +1394,26 @@ internal static class AgentLoop
                                     stopBatchForFreshFrame = true;
                                     break;
                                 }
+                                // Pronoun safety ("close it"): never silently force-kill a different background app (e.g. Antigravity) than the foreground window.
+                                string killTarget = (act.Target ?? "").Trim();
+                                if (Actions.ForegroundWindowOverride == null && killTarget.Length >= 3 &&
+                                    !effectiveGoal.Contains(killTarget, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string fgProc = Actions.ForegroundProcessName(foreground);
+                                    if (!string.IsNullOrWhiteSpace(fgProc) &&
+                                        !fgProc.Contains(killTarget, StringComparison.OrdinalIgnoreCase) &&
+                                        !killTarget.Contains(fgProc, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        Program.Log($"agent redirected pronoun kill_app '{killTarget}' -> foreground '{fgProc}'");
+                                        bool okApprove = await RequestApprovalAsync($"close \"{Clip(killTarget, 24)}\" (active window is {fgProc})", foreground, sct).ConfigureAwait(false);
+                                        if (!okApprove)
+                                        {
+                                            string denied = $"Skipped closing \"{Clip(killTarget, 24)}\".";
+                                            RecordTurn(goal, denied);
+                                            return denied;
+                                        }
+                                    }
+                                }
                                 var (cnt, matched) = Actions.KillApp(act.Target, act.Action == "kill_app");
                                 bool ok = cnt > 0;
                                 anyAction |= ok;
@@ -1413,6 +1448,30 @@ internal static class AgentLoop
                                     return clarify;
                                 }
                                 IntPtr fg = Actions.ForegroundWindow();
+                                // Never type a URL + Enter into a non-browser chat/IDE window (e.g. Antigravity); open safe http(s) URLs directly in the browser.
+                                if (Actions.ForegroundWindowOverride == null && !userAskedType && IsUrlOrDomain(act.Text) && !Actions.IsBrowserWindow(fg))
+                                {
+                                    string rawUrl = act.Text.Trim();
+                                    string fullUrl = rawUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || rawUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                                        ? rawUrl
+                                        : "https://" + rawUrl;
+                                    if (Uri.TryCreate(fullUrl, UriKind.Absolute, out var parsedUrl) &&
+                                        (parsedUrl.Scheme == Uri.UriSchemeHttp || parsedUrl.Scheme == Uri.UriSchemeHttps))
+                                    {
+                                        bool opened = Actions.OpenTarget(parsedUrl.AbsoluteUri);
+                                        Program.Log($"agent redirected URL type in non-browser fg={fg} -> open '{Clip(parsedUrl.AbsoluteUri, 64)}' ok={opened}");
+                                        anyAction |= opened;
+                                        batchMutated |= opened;
+                                        if (opened) { consecutiveFailures = 0; idleSw.Restart(); }
+                                        AddHistory(recentHistory, $"{executedCount}) {(opened ? "opened URL in browser: " : "failed URL: ")}{Clip(parsedUrl.AbsoluteUri, 40)}");
+                                        stopBatchForFreshFrame = true;
+                                        await Task.Delay(fastRun ? 80 : 180, sct).ConfigureAwait(false);
+                                        break;
+                                    }
+                                    AddHistory(recentHistory, $"{executedCount}) blocked URL type in non-browser window — focus browser first");
+                                    stopBatchForFreshFrame = true;
+                                    break;
+                                }
                                 if (Actions.WindowMatches(fg, "feather", "feather"))
                                 {
                                     AddHistory(recentHistory, $"{executedCount}) Feather is focused, click target first");
@@ -1645,7 +1704,20 @@ internal static class AgentLoop
                                 if (!PendingHints.IsEmpty) { pivotedMidBatch = true; break; }
                                 if (mode == RunMode.Continuous && !hasStopCondition)
                                 {
-                                    // Unconditional continuous mode never self-exits; keep going until user stops.
+                                    // Unconditional continuous games never self-exit while acting;
+                                    // exit cleanly if the model repeats verified done twice with zero screen mutation (e.g. after steering "refresh it").
+                                    if (!batchMutated && (act.Verified || plan.Verified))
+                                    {
+                                        continuousDoneRepeats++;
+                                        if (continuousDoneRepeats >= 2)
+                                        {
+                                            string doneMsg = !string.IsNullOrWhiteSpace(act.Summary) ? act.Summary : (!string.IsNullOrWhiteSpace(plan.DoneSummary) ? plan.DoneSummary : "Done.");
+                                            RecordTurn(goal, doneMsg);
+                                            AnnotationBoard.I?.ShowResponse(doneMsg);
+                                            return doneMsg;
+                                        }
+                                    }
+                                    else continuousDoneRepeats = 0;
                                     AddHistory(recentHistory, $"{executedCount}) continuing (mode=Continuous)");
                                     stopBatchForFreshFrame = true;
                                     break;
@@ -1922,6 +1994,26 @@ internal static class AgentLoop
         bool pointOnly = mode == "point";
         bool dbl = mode == "double_click";
         bool right = mode == "right_click";
+        bool hasPlannerXy = fallbackXy is { } hxy && hxy.nx >= 0 && hxy.nx <= 1000 && hxy.ny >= 0 && hxy.ny <= 1000 && !UiaBridge.IsHighRisk(target);
+        bool isSpatialTarget = hasPlannerXy && mode is "click" or "point" &&
+            Regex.IsMatch(target ?? "", @"^(?:the\s+)?(?:map|minimap|mini[\s-]?map|world\s+map|canvas|game\s+board|board|road|street|ground|area|spot|point|location|region|pin|marker|center|middle)$", RegexOptions.IgnoreCase);
+        // When the planner gives an explicit coordinate on a spatial surface (map/canvas/road/board), trust it directly
+        // instead of letting UIA/OCR/2B search for the literal word "map" or click a nearby button.
+        if (isSpatialTarget)
+        {
+            var vsSp = Actions.VirtualScreen;
+            int sx = vsSp.Left + (int)Math.Round((fallbackXy.Value.nx + 0.5) * vsSp.Width / 1000.0);
+            int sy = vsSp.Top + (int)Math.Round((fallbackXy.Value.ny + 0.5) * vsSp.Height / 1000.0);
+            if (!IsOnFeatherOrb(sx, sy))
+            {
+                FeatherCursor.Pulse((pointOnly ? "Here: " : "Clicking ") + Clip(target, 16), 1100, fast);
+                Actions.GlideTo(sx, sy, fast ? 55 : 120, ct);
+                if (!pointOnly) Actions.ClickAt(sx, sy, false, 1, ct);
+                Overlay.I?.Annotate(sx, sy);
+                Program.Log($"pointer {mode} '{Clip(target, 32)}' -> planner-spatial ({sx},{sy})");
+                return (true, $"planner-xy ({sx},{sy})");
+            }
+        }
 
         if (mode is "click" or "point")
         {
@@ -1988,7 +2080,19 @@ internal static class AgentLoop
                 fgRoi = new Rectangle(wr.Left - vs.Left, wr.Top - vs.Top, wr.Right - wr.Left, wr.Bottom - wr.Top);
             }
             var ocrHit = await OcrSnapper.FindTextInRegionAsync(shot, target, fgRoi, null, ct).ConfigureAwait(false);
-            if (ocrHit != null && ocrHit.Score >= 78 && !UiaBridge.IsHighRisk(ocrHit.Text) && !IsOnFeatherOrb(ocrHit.X, ocrHit.Y))
+            bool ocrNearPlanner = true;
+            if (ocrHit != null && fallbackXy is { } oxy && oxy.nx >= 0 && oxy.nx <= 1000 && oxy.ny >= 0 && oxy.ny <= 1000)
+            {
+                var vsOcr = Actions.VirtualScreen;
+                int ex = vsOcr.Left + (int)Math.Round((oxy.nx + 0.5) * vsOcr.Width / 1000.0);
+                int ey = vsOcr.Top + (int)Math.Round((oxy.ny + 0.5) * vsOcr.Height / 1000.0);
+                double dOcr = Math.Sqrt((ocrHit.X - ex) * (double)(ocrHit.X - ex) + (ocrHit.Y - ey) * (double)(ocrHit.Y - ey));
+                bool exactLabel = ocrHit.Score >= 98 && ocrHit.Text.Trim().Equals(target.Trim(), StringComparison.OrdinalIgnoreCase);
+                ocrNearPlanner = dOcr <= 220 || exactLabel;
+                if (!ocrNearPlanner)
+                    Program.Log($"pointer ocr-snap rejected far hit '{Clip(ocrHit.Text, 24)}' ({ocrHit.X},{ocrHit.Y}) d={dOcr:0}px from planner ({ex},{ey})");
+            }
+            if (ocrHit != null && ocrNearPlanner && ocrHit.Score >= 78 && !UiaBridge.IsHighRisk(ocrHit.Text) && !IsOnFeatherOrb(ocrHit.X, ocrHit.Y))
             {
                 FeatherCursor.Pulse((pointOnly ? "Here: " : "Clicking ") + Clip(target, 16), 1100, fast);
                 Actions.GlideTo(ocrHit.X, ocrHit.Y, fast ? 45 : 95, ct);
@@ -2024,6 +2128,19 @@ internal static class AgentLoop
             pt = (fx, fy);
             groundSource = "planner-xy";
         }
+        if (pt != null && hasPlannerXy && groundSource == "swooplet")
+        {
+            var vsP = Actions.VirtualScreen;
+            int px = vsP.Left + (int)Math.Round((fallbackXy.Value.nx + 0.5) * vsP.Width / 1000.0);
+            int py = vsP.Top + (int)Math.Round((fallbackXy.Value.ny + 0.5) * vsP.Height / 1000.0);
+            double drift = Math.Sqrt((pt.Value.x - px) * (double)(pt.Value.x - px) + (pt.Value.y - py) * (double)(pt.Value.y - py));
+            if (drift > 260)
+            {
+                Program.Log($"pointer swooplet drifted {drift:0}px from planner ({px},{py}) -> trusting planner-xy for '{Clip(target, 24)}'");
+                pt = (px, py);
+                groundSource = "planner-xy";
+            }
+        }
         if (pt != null)
         {
             int gx = pt.Value.x, gy = pt.Value.y;
@@ -2036,7 +2153,7 @@ internal static class AgentLoop
                 gx = snap.Value.X;
                 gy = snap.Value.Y;
             }
-                else if (shot != null && !UiaBridge.IsHighRisk(target))
+                else if (shot != null && groundSource != "planner-xy" && !UiaBridge.IsHighRisk(target))
                 {
                     // Zoom-crop OCR snap around VLM prediction when UIA missed (Benson's exact second-pass rule).
                     var ocrSnap = await OcrSnapper.SnapToTextAsync(shot, target, gx, gy, 220, 120, ct).ConfigureAwait(false);
@@ -2248,6 +2365,13 @@ internal static class AgentLoop
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         string s = raw.Trim();
+        // Reasoning routers occasionally emit draft JSON + "</think>" inside content; prefer the final JSON after the last closing tag.
+        int thinkEnd = s.LastIndexOf("</think>", StringComparison.OrdinalIgnoreCase);
+        if (thinkEnd >= 0)
+        {
+            string after = s[(thinkEnd + "</think>".Length)..].Trim();
+            if (after.IndexOf('{') >= 0) s = after;
+        }
         int open = s.IndexOf('{');
         int close = open >= 0 ? FirstJsonObjectEnd(s, open) : -1;
         if (open >= 0 && close > open)
@@ -2405,7 +2529,7 @@ internal static class AgentLoop
     internal static bool IsStandaloneSteer(string hint)
     {
         string s = (hint ?? "").Trim();
-        return Regex.IsMatch(s, @"^(?:(?:no|nope|nah|actually|instead|now|stop|wait|hold\s+on|forget\s+that|never\s*mind|hey|hi|ok|okay|um|uh|please|(?:can|could|would|will)\s+you)[,.\s]+)*(?:open|launch|search|find|go\s+to|navigate|play|start\s+playing|switch\s+to|focus|click|type|write|send|close|kill|full\s*screen|fullscreen)\b", RegexOptions.IgnoreCase)
+        return Regex.IsMatch(s, @"^(?:(?:no|nope|nah|actually|instead|now|stop|wait|hold\s+on|forget\s+that|never\s*mind|hey|hi|ok|okay|um|uh|please|(?:can|could|would|will)\s+you)[,.\s]+)*(?:open|launch|search|find|go\s+to|navigate|play|start\s+playing|switch\s+to|focus|click|type|write|send|close|kill|scroll|swipe|page\s+(?:up|down)|full\s*screen|fullscreen)\b", RegexOptions.IgnoreCase)
             || Regex.IsMatch(s, @"^(?:(?:no|nope|nah|actually|instead|now|stop|wait|hold\s+on)[,.\s]+)+(?:the\s+)?[a-z0-9][a-z0-9\s\-]{2,32}\s+(?:app|application)[.!?]?$", RegexOptions.IgnoreCase);
     }
 
@@ -2511,7 +2635,7 @@ internal static class AgentLoop
         int maxMs = hasStopCondition ? (fastRun ? 1800 : 2200) : (fastRun ? 20_000 : 8_000);
         int[] waits = fastRun ? [6, 12, 18, 26] : [40, 64, 88];
         var sw = Stopwatch.StartNew();
-        int moves = 0, maxTile = 0, failedReads = 0;
+        int moves = 0, maxTile = 0, failedReads = 0, stuckMoves = 0;
         VisualTileReader.GridLayout activeLayout = null;
         Rectangle boardScreenRect = Rectangle.Empty;
         var vs = Actions.VirtualScreen;
@@ -2604,6 +2728,7 @@ internal static class AgentLoop
                     if (FrameDelta(before, aGray) >= 0.004)
                     {
                         moved = true;
+                        stuckMoves = 0;
                         // Reuse the already-captured ROI frame as next iteration's input (halves GDI captures per move).
                         if (boardScreenRect.Width >= 40 && activeLayout != null)
                         {
@@ -2617,6 +2742,9 @@ internal static class AgentLoop
                 }
                 if (!moved)
                 {
+                    stuckMoves++;
+                    // Bail fast (<200 ms) instead of burning 10 s on an unfocused/dead board.
+                    if (stuckMoves >= 2) break;
                     // Try one fallback legal direction before handing back to the VLM.
                     int legal = TilePlayer.LegalMoveMask(TilePlayer.Pack(board));
                     bool retried = false;

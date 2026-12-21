@@ -162,7 +162,7 @@ internal sealed class LiveContext : IDisposable
                     session.FirstFrame.TrySetResult(image);
                 }
                 if (sharing == session && Status == "Starting screen") Status = "Screen live";
-                await Task.Delay(brain.SpeedMode ? 140 : 280, ct);
+                await Task.Delay(brain.SpeedMode ? 250 : 400, ct);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }

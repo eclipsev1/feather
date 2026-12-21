@@ -13,7 +13,7 @@ internal static class WhisperServer
 {
     const int Port = 8178;
     const string BaseUrl = "http://127.0.0.1:8178";
-    const string DefaultPrompt = "Feather, Brave, Chrome, Spotify, Discord, Antigravity, Notepad, Calculator, File Explorer, Settings, Terminal.";
+    const string DefaultPrompt = "Feather, Ultrafast, ChatGPT, Brave, Chrome, Spotify, Discord, Antigravity, Notepad, Calculator, File Explorer, Settings, Terminal.";
     static string Prompt
     {
         get
@@ -21,9 +21,11 @@ internal static class WhisperServer
             string basePrompt = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
                 ? DefaultPrompt
                 : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
+            string tabs = UiaBridge.GetOpenBrowserTabTerms();
             string extra = Actions.GetDynamicAsrTerms();
-            if (string.IsNullOrEmpty(extra)) return basePrompt;
-            string combined = basePrompt.TrimEnd('.') + ", " + extra + ".";
+            string tail = string.Join(", ", new[] { tabs, extra }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (string.IsNullOrEmpty(tail)) return basePrompt;
+            string combined = basePrompt.TrimEnd('.') + ", " + tail + ".";
             return combined.Length <= 420 ? combined : combined[..420];
         }
     }
@@ -111,7 +113,7 @@ internal static class WhisperServer
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 1 -bo 1 -fa -nf -sns -mc 0 -nth 0.60 -et 2.40 -lpt -1.00 --no-timestamps --prompt \"{bootPrompt.Replace("\"", "")}\"",
+                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 3 -bo 3 -fa -nf -sns -mc 0 -nth 0.60 -et 2.40 -lpt -1.00 --no-timestamps --prompt \"{bootPrompt.Replace("\"", "")}\"",
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,

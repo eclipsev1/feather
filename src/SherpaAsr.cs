@@ -54,8 +54,8 @@ public sealed class SherpaAsr : IDisposable
     const int MinSpeechSamples = 2240;           // 140 ms voiced minimum
     const int ShortCommandSilenceSamples = 5760; // 360 ms silence endpoint (matches Echo adaptive complete cutoff)
     const int EndpointSilenceSamples = 7680;     // 480 ms silence endpoint for quiet/longer speech
-    const int PartialIntervalSamples = 7200;     // ~450 ms progressive partial cadence while speaking
-    const int MinPartialSpeechSamples = 5120;    // 320 ms before first partial
+    const int PartialIntervalSamples = 12800;    // ~800 ms progressive partial cadence (saves heavy CPU while speaking)
+    const int MinPartialSpeechSamples = 8000;    // 500 ms before first partial
     const int MaxUtteranceSamples = 10 * SampleRate;
     const int TailPadSamples = 2560;             // 160 ms zero tail for clean TDT final token
 
@@ -203,7 +203,7 @@ public sealed class SherpaAsr : IDisposable
 
     public float SpeechActivityRmsThreshold = 0.0018F;
 
-    public SherpaAsr(string modelDirectory = null, int numThreads = 4)
+    public SherpaAsr(string modelDirectory = null, int numThreads = 2)
     {
         ModelDirectory = ResolveModelDirectory(modelDirectory);
         isOffline = IsParakeetDirectory(ModelDirectory);
@@ -849,14 +849,15 @@ public sealed class SherpaAsr : IDisposable
                 if (canHold)
                 {
                     float endProb = SmartTurnGate.PredictEndProbability(combined);
-                    if (endProb < SmartTurnEndThreshold)
+                    bool incompleteClause = !string.IsNullOrWhiteSpace(partial) && EndsWithIncompleteClause(partial);
+                    if (endProb < SmartTurnEndThreshold || incompleteClause)
                     {
                         pendingTurn.AddRange(combined);
                         pendingSilenceSamples = 0;
                         sileroWasSpeaking = false;
                         activeSpeech.Clear();
                         sileroSamplesSincePartial = 0;
-                        Program.Log($"SmartTurn hold ({combined.Length / (float)SampleRate:0.00}s, endProb={endProb:0.000})");
+                        Program.Log($"SmartTurn hold ({combined.Length / (float)SampleRate:0.00}s, endProb={endProb:0.000}{(incompleteClause ? ", incomplete" : "")})");
                         continue;
                     }
                     Program.Log($"SmartTurn commit ({combined.Length / (float)SampleRate:0.00}s, endProb={endProb:0.000})");
@@ -1220,8 +1221,8 @@ public sealed class SherpaAsr : IDisposable
                 Program.Log($"Whisper skipped quiet uncorroborated rms={rawAvgGate:0.0000} floor={noiseFloorRms:0.0000}");
                 return "";
             }
-            float[] whisperInput = prepared.Length > SampleRate * 6
-                ? prepared[(prepared.Length - SampleRate * 6)..]
+            float[] whisperInput = prepared.Length > SampleRate * 10
+                ? prepared[(prepared.Length - SampleRate * 10)..]
                 : prepared;
             long sw0 = Stopwatch.GetTimestamp();
             string localWhisper = WhisperServer.TryTranscribe(EncodeWav16k(whisperInput));
@@ -1238,11 +1239,11 @@ public sealed class SherpaAsr : IDisposable
                 bool cliche = IsShortCliche(localWhisper);
                 bool nonAscii = HasNonAsciiLetter(localWhisper);
                 bool ultraQuiet = rawAvgGate < 0.0018F;
-                if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii || ultraQuiet) && offlineRecognizer != null)
+                if (string.IsNullOrWhiteSpace(pText) && (rawAvgGate < 0.012F || cliche || nonAscii || ultraQuiet) && offlineRecognizer != null)
                     pText = DecodeOfflineParakeet(prepared);
                 lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText) && TranscriptsAgree(localWhisper, pText);
                 bool quietUncorroborated = rawAvgGate < 0.0080F && string.IsNullOrWhiteSpace(pText);
-                bool quietDisagree = rawAvgGate < 0.0032F && !string.IsNullOrWhiteSpace(pText) && !TranscriptsAgree(localWhisper, pText);
+                bool quietDisagree = rawAvgGate < 0.0055F && !string.IsNullOrWhiteSpace(pText) && !TranscriptsAgree(localWhisper, pText);
                 // Any quiet room noise where Parakeet hears nothing (or completely disagrees) is a Whisper hallucination.
                 string fused = ((ultraQuiet || quietUncorroborated) && string.IsNullOrWhiteSpace(pText)) || quietDisagree
                     ? "" : FuseTranscripts(localWhisper, pText, Actions.MatchesKnownAppName);
@@ -1698,6 +1699,15 @@ public sealed class SherpaAsr : IDisposable
         return false;
     }
 
+    internal static bool EndsWithIncompleteClause(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        return System.Text.RegularExpressions.Regex.IsMatch(
+            text.Trim(),
+            @"\b(?:is|are|was|were|and(?:\s+then)?|then|so|but|because|if|when|while|that|to|for|with|of|the|a|an|my|your|um+|uh+|like|wait|also|or)\s*[.,…]*$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    }
+
     internal static string FuseTranscripts(string whisperText, string parakeetText, Func<string, bool> matchesKnownApp = null)
     {
         string w = (whisperText ?? "").Trim();
@@ -1801,7 +1811,7 @@ public sealed class SherpaAsr : IDisposable
         int pScore = ScoreCommandClarity(p, matchesKnownApp);
         if ((TranscriptsAgree(w, p) && pScore > wScore) || pScore >= wScore + 3)
             return RepairCommandPhonetics(p);
-        // Word-level splice: if Parakeet has a clean command bigram ("new tab") where Whisper garbled the tail word.
+        // Word-level splice: if Parakeet has a clean command bigram ("new tab") or trailing "close ... tab" where Whisper garbled "tab" (e.g. "up"/"two").
         if (System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(new|close|next|previous|prev|reopen)\s+tab\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
             !System.Text.RegularExpressions.Regex.IsMatch(w, @"\b(?:new|close|next|previous|prev|reopen)\s+tab\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
             System.Text.RegularExpressions.Regex.IsMatch(w, @"\b(?:open|close|next|previous|prev|reopen|new|nin|in\s+a)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
@@ -1811,6 +1821,10 @@ public sealed class SherpaAsr : IDisposable
                 return spliced;
             return p;
         }
+        if (System.Text.RegularExpressions.Regex.IsMatch(p, @"\bclose\s+.+\btab\.?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(w, @"\bclose\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+            !System.Text.RegularExpressions.Regex.IsMatch(w, @"\btab\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            return p;
         return RepairCommandPhonetics(w);
     }
 
@@ -1861,8 +1875,8 @@ public sealed class SherpaAsr : IDisposable
         "new tab", "close tab", "next tab", "previous tab", "reopen tab", "address bar", "search bar",
         "go back", "go forward", "full screen", "scroll down", "scroll up", "scroll to top", "scroll to bottom",
         "lightning mode", "normal speed", "stop working", "stop listening", "turn on", "turn off",
-        "volume up", "volume down", "mute this app", "unmute", "skip halfway", "click on", "can you open", "could you open",
-        "turn on lightning", "turn off lightning", "go faster", "speed up"
+        "volume up", "volume down", "mute this app", "unmute", "skip halfway", "click on",
+        "turn on lightning", "turn off lightning", "ultrafast", "ultra fast", "turn on ultrafast", "turn off ultrafast", "go faster", "speed up"
     };
 
     static int ScoreCommandClarity(string text, Func<string, bool> matchesKnownApp)
@@ -1882,7 +1896,9 @@ public sealed class SherpaAsr : IDisposable
         {
             string word = tok.Value;
             if (matchesKnownApp != null && matchesKnownApp(word)) continue;
-            if (System.Text.RegularExpressions.Regex.IsMatch(word, @"[bcdfghjklmnpqrstvwxz]{4,}", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            // Skip CamelCase proper/brand names (e.g. "FooBarBaz") and require 5+ consecutive consonants so real compound words aren't penalized as ASR noise.
+            if (System.Text.RegularExpressions.Regex.IsMatch(word[1..], "[A-Z]")) continue;
+            if (System.Text.RegularExpressions.Regex.IsMatch(word, @"[bcdfghjklmnpqrstvwxz]{5,}", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 score -= 2;
         }
         if (text.Contains('\n')) score -= 1;

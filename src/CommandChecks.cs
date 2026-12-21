@@ -534,6 +534,14 @@ static class CommandChecks
         Check(SherpaAsr.FuseTranscripts("Open kill him.", "I'll be in helium.", w => w.Equals("helium", StringComparison.OrdinalIgnoreCase)) == "Open helium", test, "verb+known-app fusion failed");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Oh, yeah.") == "", test, "cliche+backchannel leak (09:58:06)");
         Check(SherpaAsr.FuseTranscripts("Thank you.", "Yeah.") == "", test, "cliche+yeah leak (09:58:10)");
+Check(SherpaAsr.FuseTranscripts("Open MapScryer for me.", "Can you open Mapsryer for me?") == "Open MapScryer for me.", test, "proper-noun 4-consonant fusion bias");
+Check(AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"wait\",\"ms\":1}]} Wait</think>{\"steps\":[{\"action\":\"open\",\"target\":\"Brave\"}]}")?.Steps[0].Target == "Brave", test, "ParsePlan should prefer JSON after </think>");
+Check(Brain.IsDeicticOrNonAppTarget("that one") && Brain.IsDeicticOrNonAppTarget("other one") && Brain.IsDeicticOrNonAppTarget("this one") && !Brain.IsDeicticOrNonAppTarget("brave"), test, "deictic close target filter failed");
+Check(UiaBridge.ScoreTabTitleMatch("MapScryer - Play", "map scryer") >= 100 && UiaBridge.ScoreTabTitleMatch("QuestBoard - Lobby", "quest bord") >= 60 && UiaBridge.ScoreTabTitleMatch("Nexus Cloud - Console", "video hub") == 0, test, "tab title fuzzy matcher failed");
+Check(SherpaAsr.FuseTranscripts("Can you turn on Ultra first?", "Can you turn on ultra fast?") == "Can you turn on ultra fast?", test, "ultrafast fusion preference failed");
+Check(SherpaAsr.FuseTranscripts("Close the map tool up.", "Close the map tool tab.") == "Close the map tool tab.", test, "close ... tab fusion splice failed");
+Check(SherpaAsr.EndsWithIncompleteClause("play this game and then") && SherpaAsr.EndsWithIncompleteClause("what I want to do is") && !SherpaAsr.EndsWithIncompleteClause("open notepad") && !SherpaAsr.EndsWithIncompleteClause("close the other tab"), test, "incomplete clause SmartTurn hold failed");
+Check(UiaBridge.MatchLabelScore("leaderboard for openguessr", "guess") == 0 && UiaBridge.MatchLabelScore("guess", "guess") == 100 && UiaBridge.MatchLabelScore("submit guess now", "guess") == 68, test, "MatchLabelScore word-boundary check failed");
         Check(SherpaAsr.FuseTranscripts("I'll see you next time.", "") == "", test, "outro ghost leak");
         Check(SherpaAsr.FuseTranscripts("you", "Funny") == "", test, "bare 'you' whisper leak (09:55:16)");
         Check(SherpaAsr.IsLikelyHallucination("I don't know.", 0.0035f, 0.015f, 0.0016f), test, "quiet 'I don't know.' leak (10:04:47)");
@@ -573,11 +581,17 @@ static class CommandChecks
         Check(Actions.ResolveDynamicAppFuzzy("anti-gravity", appPool) == "antigravity", test, "hyphen compact fuzzy failed for anti-gravity");
         Check(Actions.ResolveDynamicAppFuzzy("integrity", appPool) == "antigravity", test, "vowel-folded fuzzy failed for integrity->antigravity");
         Check(Actions.ResolveDynamicAppFuzzy("the integrity app", appPool) == "antigravity", test, "app-suffix strip failed for the integrity app");
+        var gptPool = new[] { "chatgpt", "antigravity", "brave", "spotify", "discord", "notepad" };
+        Check(Actions.ResolveDynamicAppFuzzy("chat jubi tea", gptPool) == "chatgpt", test, "phonetic fuzzy failed for chat jubi tea->chatgpt");
+        Check(Actions.ResolveDynamicAppFuzzy("chai-jubi tea", gptPool) == "chatgpt", test, "phonetic fuzzy failed for chai-jubi tea->chatgpt");
+        Check(Actions.ResolveDynamicAppFuzzy("chai tea", gptPool) == null, test, "negative phonetic guard failed for chai tea");
+        Check(Actions.ResolveDynamicAppFuzzy("a brave", gptPool) == "brave", test, "article-stripped fuzzy failed for a brave");
         Check(Actions.ResolveDynamicAppFuzzy("and take gravity", appPool) == "antigravity", test, "compound fuzzy failed for and take gravity");
         Check(Actions.ResolveDynamicAppFuzzy("internet", appPool) == null && Actions.ResolveDynamicAppFuzzy("important", appPool) == null &&
               Actions.ResolveDynamicAppFuzzy("entire", appPool) == null && Actions.ResolveDynamicAppFuzzy("interface", appPool) == null &&
               Actions.ResolveDynamicAppFuzzy("integration", appPool) == null, test, "negative vowel-folded guard failed");
-        Check(AgentLoop.IsStandaloneSteer("Stop. Open and take gravity.") && AgentLoop.IsStandaloneSteer("No, the Integrity app."), test, "IsStandaloneSteer missed stop/app-correction prefix");
+        Check(AgentLoop.IsStandaloneSteer("Stop. Open and take gravity.") && AgentLoop.IsStandaloneSteer("No, the Integrity app.") &&
+              AgentLoop.IsStandaloneSteer("Scroll down a little bit until you see a cool video.") && AgentLoop.IsStandaloneSteer("Scroll down"), test, "IsStandaloneSteer missed stop/app-correction/scroll prefix");
         Check(Brain.TryExtractDirectOpenApp("Stop. Open and take gravity.", p => Actions.ResolveDynamicAppFuzzy(p, appPool), out string d1) && d1 == "antigravity", test, "TryExtractDirectOpenApp missed Stop. Open ...");
         Check(Brain.TryExtractDirectOpenApp("No, the Integrity app.", p => Actions.ResolveDynamicAppFuzzy(p, appPool), out string d2) && d2 == "antigravity", test, "TryExtractDirectOpenApp missed No, the Integrity app.");
         Check(!Brain.TryExtractDirectOpenApp("Stop. Open and take gravity and type hi", p => Actions.ResolveDynamicAppFuzzy(p, appPool), out _), test, "TryExtractDirectOpenApp must not grab multi-step goal");

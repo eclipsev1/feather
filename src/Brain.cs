@@ -765,7 +765,7 @@ public sealed class Brain
             if (mKill.Success)
             {
                 string appTarget = CleanAppArg(mKill.Groups[1].Value);
-                if (appTarget.Length >= 2 && appTarget is not ("yourself" or "feather" or "lightning" or "it" or "that" or "this"))
+                if (appTarget.Length >= 2 && !IsDeicticOrNonAppTarget(appTarget))
                 {
                     FireSync("kill:" + appTarget, ct => DoKillApp(appTarget, true, ct), direct);
                     return;
@@ -773,23 +773,72 @@ public sealed class Brain
             }
             // Guard against "close chrome tab", "close the video", or "close <active site> in <browser>" killing the whole browser!
             bool fgIsBrowser = Actions.ForegroundWindowOverride == null && Actions.IsBrowserWindow(Actions.ForegroundWindow());
-            if (Regex.IsMatch(t, @"^close\s+.*\b(?:tab|video|page|stream)\b"))
+            if (Regex.IsMatch(t, @"^close\s+(?:the\s+|my\s+)?(?:other|previous|prev|last)\s+(?:tab|page)\b"))
+            {
+                if (fgIsBrowser)
+                {
+                    Fire("key:closeothertab", async ct =>
+                    {
+                        Actions.PressKey("ctrl+shift+tab");
+                        await Task.Delay(80, ct).ConfigureAwait(false);
+                        Actions.PressKey("ctrl+w");
+                        Overlay.I?.Log("close other tab", 80, true);
+                    }, direct);
+                    return;
+                }
+            }
+            else if (Regex.IsMatch(t, @"^close\s+(?:(?:the|this|that|my|current|active|browser|chrome|google\s+chrome|brave|edge|microsoft\s+edge|firefox|opera|arc|helium|safari)\s+)?(?:tab|video|page|stream)\.?$"))
             {
                 FireQuick("key:closetab", "close tab", _ => Actions.PressKey("ctrl+w"), direct);
                 return;
+            }
+            var mNamedTab = Regex.Match(t, @"^close\s+(?:the\s+|my\s+)?(.+?)\s+(?:tab|page|video|stream)\.?$");
+            if (mNamedTab.Success)
+            {
+                string tabName = mNamedTab.Groups[1].Value.Trim();
+                string rawGoal = RawFrom(n, start);
+                if (tabName.Length >= 2 && !IsDeicticOrNonAppTarget(tabName))
+                {
+                    Fire("closetab:" + tabName, async ct =>
+                    {
+                        var sw = Stopwatch.StartNew();
+                        IntPtr fg = Actions.ForegroundWindow();
+                        if (fgIsBrowser && UiaBridge.CloseBrowserTabByName(tabName, fg, out string closedTitle))
+                        {
+                            string msg = "Closed tab: " + Clip(closedTitle);
+                            Overlay.I?.Log(msg, sw.Elapsed.TotalMilliseconds, true);
+                            AnnotationBoard.I?.ShowResponse(msg);
+                            AgentLoop.RecordTurn(rawGoal, msg);
+                            Overlay.I?.Flash();
+                            return;
+                        }
+                        if (fgIsBrowser && UiaBridge.ScoreTabTitleMatch(Actions.WindowTitle(fg), tabName) >= 60)
+                        {
+                            Actions.PressKey("ctrl+w", ct);
+                            Overlay.I?.Log("close active tab " + tabName, sw.Elapsed.TotalMilliseconds, true);
+                            AnnotationBoard.I?.ShowResponse("Closed " + tabName + " tab.");
+                            AgentLoop.RecordTurn(rawGoal, "Closed " + tabName + " tab.");
+                            Overlay.I?.Flash();
+                            return;
+                        }
+                        // Never blindly press ctrl+w on the wrong tab — let AgentLoop locate it visually.
+                        await DoAgentTask(rawGoal, ct).ConfigureAwait(false);
+                    }, direct);
+                    return;
+                }
             }
             var mCloseApp = Regex.Match(t, @"^close\s+(?:the\s+|my\s+)?(.+)$");
             if (mCloseApp.Success)
             {
                 string rawTarget = Regex.Replace(mCloseApp.Groups[1].Value, @"\s+in\s+\S.*$", "").Trim();
                 string appTarget = CleanAppArg(rawTarget);
-                if (fgIsBrowser && appTarget.Length >= 3 &&
+                if (fgIsBrowser && appTarget.Length >= 3 && !IsDeicticOrNonAppTarget(appTarget) &&
                     Actions.WindowTitle(Actions.ForegroundWindow()).Contains(appTarget, StringComparison.OrdinalIgnoreCase))
                 {
                     FireQuick("key:closetab", "close tab", _ => Actions.PressKey("ctrl+w"), direct);
                     return;
                 }
-                if (appTarget.Length >= 2 && appTarget is not ("window" or "this" or "that" or "it" or "yourself" or "feather" or "lightning"))
+                if (appTarget.Length >= 2 && !IsDeicticOrNonAppTarget(appTarget))
                 {
                     FireSync("close:" + appTarget, ct => DoKillApp(appTarget, false, ct), direct);
                     return;
@@ -799,7 +848,7 @@ public sealed class Brain
             if (mSwitchApp.Success)
             {
                 string appTarget = CleanAppArg(mSwitchApp.Groups[1].Value);
-                if (appTarget.Length >= 2 && appTarget is not ("window" or "it" or "that"))
+                if (appTarget.Length >= 2 && !IsDeicticOrNonAppTarget(appTarget))
                 {
                     Fire("focus:" + appTarget, ct => DoFocusAppAsync(appTarget, ct), direct);
                     return;
@@ -1287,9 +1336,18 @@ public sealed class Brain
         };
     }
 
+    internal static bool IsDeicticOrNonAppTarget(string target)
+    {
+        string s = (target ?? "").Trim().ToLowerInvariant();
+        if (s.Length == 0) return true;
+        return Regex.IsMatch(s, @"^(?:it|that|this|one|other|another|previous|prev|last|first|second|third|new|old|current|active|same|window|tab|page|yourself|feather|lightning|ultrafast)$")
+            || Regex.IsMatch(s, @"^(?:this|that|the|other|another|previous|prev|last|first|second|third|new|old|current|active)\s+one$")
+            || Regex.IsMatch(s, @"^(?:other|another|previous|prev|last|first|second|third)\s+(?:window|tab|page|app)$");
+    }
+
     static string CleanAppArg(string s)
     {
-        s = Regex.Replace(s ?? "", @"\b(please|for me|now|right now|up|the|a|an|my|app|application|program|window|tab)\b", " ");
+        s = Regex.Replace(s ?? "", @"\b(please|for me|now|right now|up|the|a|an|my|your|app|application|program|window|tab)\b", " ");
         s = Regex.Replace(s, @"\s+", " ").Trim().TrimEnd('.', '!', '?', ',', ';', ':').Trim();
         var conjunction = Regex.Match(s, @"\s+and\s+");
         return conjunction.Success ? s.Substring(0, conjunction.Index).Trim() : s;

@@ -644,10 +644,31 @@ public static class Actions
         "setting", "settings", "newtab", "closetab", "nexttab", "search", "google", "website"
     };
 
+    internal static string PhoneticSkeleton(string compact)
+    {
+        if (string.IsNullOrEmpty(compact)) return "";
+        string s = compact
+            .Replace("ph", "f").Replace("ck", "c").Replace("sh", "s").Replace("ch", "c")
+            .Replace("dg", "g").Replace("qu", "kw").Replace("x", "cs")
+            .Replace("j", "g").Replace("b", "p").Replace("d", "t")
+            .Replace("v", "f").Replace("z", "s").Replace("k", "c").Replace("q", "c");
+        var sb = new StringBuilder(s.Length);
+        char prev = '\0';
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (ch is 'a' or 'e' or 'i' or 'o' or 'u' or 'y' or 'h' or 'w') continue;
+            if (ch == prev) continue;
+            sb.Append(ch);
+            prev = ch;
+        }
+        return sb.ToString();
+    }
+
     internal static string ResolveDynamicAppFuzzy(string phrase, IEnumerable<string> candidatesOverride = null)
     {
         string raw = (phrase ?? "").Trim().ToLowerInvariant();
-        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"^(?:the|my)\s+", "");
+        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"^(?:the|my|your|a|an)\s+", "");
         raw = System.Text.RegularExpressions.Regex.Replace(raw, @"\s+(?:app|application)$", "").Trim();
         if (raw.Length < 4 || raw.Length > 36) return null;
         if (raw.Contains('.')) return null;
@@ -657,6 +678,7 @@ public static class Actions
         if (want.Length < 4 || want.Length > 30 || FuzzyStopWords.Contains(want)) return null;
         string wantSkel = ConsonantSkeleton(want);
         string wantVSkel = VowelFoldedSkeleton(want);
+        string wantPSkel = PhoneticSkeleton(want);
         bool multiWord = raw.Contains(' ') || raw.Contains('-');
         IEnumerable<string> pool = candidatesOverride;
         if (pool == null)
@@ -703,6 +725,17 @@ public static class Actions
                 {
                     int vsd = FuzzyCommands.Distance(wantVSkel, cVSkel);
                     if (vsd <= 1) score = 63 + (1 - vsd) * 8;
+                }
+            }
+            if (score == 0 && wantPSkel.Length >= 4 && sim >= 0.34 && lenDiff <= 5)
+            {
+                // Voicing/affricate ASR slip (e.g. "chat jubi tea" / "chai-jubi tea" -> "ChatGPT").
+                string cPSkel = PhoneticSkeleton(c);
+                if (cPSkel.Length >= 4 && Math.Abs(wantPSkel.Length - cPSkel.Length) <= 1 && wantPSkel[0] == cPSkel[0])
+                {
+                    int pd = FuzzyCommands.Distance(wantPSkel, cPSkel);
+                    if (pd == 0 || (pd == 1 && wantPSkel.Length >= 4 && cPSkel.Length >= 4))
+                        score = pd == 0 ? 74 : 64;
                 }
             }
             if (score <= 0) continue;
