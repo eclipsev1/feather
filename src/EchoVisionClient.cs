@@ -38,6 +38,7 @@ internal static class EchoVisionClient
     static readonly Regex TypeRx = new(@"^\s*type\s*:\s*([^\r\n]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex KeyRx = new(@"^\s*(?:press|key|hotkey)\s*:\s*([a-z0-9_+ ]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex ScrollRx = new(@"^\s*scroll\s*:\s*(up|down)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    static readonly Regex DragRx = new(@"^\s*drag\s*:\s*([^\r\n;|]+)\s*\|\s*(\d{1,4})\s*[, ]\s*(\d{1,4})\s+to\s+(\d{1,4})\s*[, ]\s*(\d{1,4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // GBNF grammars matching MIT Freefall / Echo (freefall/live/grammars.py) so echo-vision-1 emits tight 8-token replies.
     internal const string GrammarGround = "root ::= \"none\" | [0-9]{3} \" \" [0-9]{3}";
@@ -55,7 +56,7 @@ internal static class EchoVisionClient
     static long lastExternalProbeTick;
     static readonly int EchoAppPort = 8081;
 
-    internal sealed record EchoPlanAction(string Kind, string Label = "", string Text = "", string Key = "", (int nx, int ny)? NormPt = null);
+    internal sealed record EchoPlanAction(string Kind, string Label = "", string Text = "", string Key = "", (int nx, int ny)? NormPt = null, (int nx, int ny)? EndNormPt = null);
 
     internal static EchoPlanAction TryParsePlanStep(string raw)
     {
@@ -85,6 +86,17 @@ internal static class EchoVisionClient
             string k = km.Groups[1].Value.Trim().ToLowerInvariant().Replace(" ", "");
             if (k is "enter" or "return" or "ctrl+t" or "ctrl+l" or "ctrl+r" or "ctrl+w" or "ctrl+s" or "ctrl+z" or "ctrl+a" or "left" or "right" or "up" or "down" or "pageup" or "pagedown" or "esc" or "escape" or "f11")
                 return new EchoPlanAction("press", Key: k switch { "return" => "enter", "escape" => "esc", _ => k });
+        }
+        var dm = DragRx.Match(trimmed);
+        if (dm.Success &&
+            int.TryParse(dm.Groups[2].Value, out int dx1) && int.TryParse(dm.Groups[3].Value, out int dy1) &&
+            int.TryParse(dm.Groups[4].Value, out int dx2) && int.TryParse(dm.Groups[5].Value, out int dy2) &&
+            dx1 is >= 0 and <= 1000 && dy1 is >= 0 and <= 1000 &&
+            dx2 is >= 0 and <= 1000 && dy2 is >= 0 and <= 1000)
+        {
+            string dlbl = dm.Groups[1].Value.Trim().Trim('"', '\'', '.');
+            if (dlbl.Length > 0 && !UiaBridge.IsHighRisk(dlbl))
+                return new EchoPlanAction("drag", Label: dlbl, NormPt: (dx1, dy1), EndNormPt: (dx2, dy2));
         }
         if (TryParsePlanClick(trimmed, out string lbl, out var pt))
         {

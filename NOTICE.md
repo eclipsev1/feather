@@ -22,7 +22,8 @@ Local models fetched separately (see `scripts/fetch-models.ps1`, never bundled i
 - `sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06` — reported CC-BY-SA by Banafo; check the upstream model card before redistribution or commercial use
 - `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` / `v3-int8` (optional) — NVIDIA Parakeet is reported CC-BY-4.0
 
-Third-party MIT source adaptations (code only):
+Third-party open-source adaptations (code only):
 
-- `deegolol/echo` (MIT) — cursor physics, loop breaker, pre-warm diff helpers, orb motion
-- `kenveroworks/benson` (MIT) — privacy policy, power policy, browser URL/CDP helpers, streaming scanners, timing/wait policies, Earlybird C# inference port, MCP server skeleton
+- `deegolol/echo` (MIT) — cursor physics, loop breaker, pre-warm diff helpers, orb motion, generic UI word guard, in-page tie-break
+- `kenveroworks/benson` (MIT) — privacy policy, power policy, browser URL/CDP helpers, streaming scanners, timing/wait policies, Earlybird C# inference port, MCP server skeleton, untrusted payload nonce sanitizer
+- `byte271/BlinkDive` (Apache-2.0) — `NativeObservationLane` bounded UIA COM worker lane, `ActionReview` FormKC/CamelCase high-risk label normalization, exterior SoM badge placement for small controls

@@ -248,6 +248,7 @@ internal sealed class Controller : IDisposable
 
     void StartListening()
     {
+        StandbyWake.Stop();
         if (!ready)
         {
             SetFeedback("Global stop unavailable. Restart Feather before listening.");
@@ -369,7 +370,7 @@ internal sealed class Controller : IDisposable
         duplexSpoken += end;
     }
 
-    void Stop(string message = "")
+    void Stop(string message = "", bool armStandby = true)
     {
         if (stopping || disposed) return;
         stopping = true;
@@ -377,6 +378,7 @@ internal sealed class Controller : IDisposable
         inputEpoch++;
         try
         {
+            StandbyWake.Stop();
             ClearDuplex();
             live.Cancel();
             live.Configure(false, speak);
@@ -388,6 +390,17 @@ internal sealed class Controller : IDisposable
             playbackLevel = 0;
             SetFeedback(message);
             if (!Launcher.Visible && message.Length > 0) Reveal();
+            if (armStandby && !disposed && !pausedBySystem)
+            {
+                StandbyWake.Start(reason => PostUi(() =>
+                {
+                    if (!disposed && !pausedBySystem && !voice.Listening && !stopping)
+                    {
+                        Program.Log("standby wake triggered: " + reason);
+                        StartListening();
+                    }
+                }));
+            }
             Refresh();
         }
         finally { stopping = false; }
@@ -395,7 +408,7 @@ internal sealed class Controller : IDisposable
 
     void Quit()
     {
-        Stop();
+        Stop(armStandby: false);
         Launcher.Close();
         Application.Exit();
     }
@@ -410,6 +423,7 @@ internal sealed class Controller : IDisposable
     void SubmitTextCommand(string text)
     {
         if (disposed || string.IsNullOrWhiteSpace(text)) return;
+        Model.PrewarmConnectionAsync();
         text = NormalizeSpeedAliases(text.Trim());
         SetFeedback("");
         heard = text;
@@ -661,7 +675,7 @@ internal sealed class Controller : IDisposable
         {
             PostUi(() =>
             {
-                if (voice.Listening) { pausedBySystem = true; Stop("Paused (locked)"); }
+                if (voice.Listening) { pausedBySystem = true; Stop("Paused (locked)", armStandby: false); }
             });
         }
         else if (e.Reason is Microsoft.Win32.SessionSwitchReason.SessionUnlock or Microsoft.Win32.SessionSwitchReason.ConsoleConnect)
@@ -677,7 +691,7 @@ internal sealed class Controller : IDisposable
     {
         if (disposed) return;
         if (e.Mode == Microsoft.Win32.PowerModes.Suspend)
-            PostUi(() => { if (voice.Listening) { pausedBySystem = true; Stop("Paused (sleep)"); } });
+            PostUi(() => { if (voice.Listening) { pausedBySystem = true; Stop("Paused (sleep)", armStandby: false); } });
         else if (e.Mode == Microsoft.Win32.PowerModes.Resume)
             PostUi(() => { if (pausedBySystem && !disposed && !voice.Listening && !stopping) { pausedBySystem = false; StartListening(); } });
     }
@@ -709,6 +723,7 @@ internal sealed class Controller : IDisposable
         SwoopletClient.Shutdown();
         EchoVisionClient.Shutdown();
         WhisperServer.Shutdown();
+        StandbyWake.Stop();
         voice.Dispose();
         DxgiCapture.Shutdown();
         try { CdpBrowserClient.Shared.Dispose(); } catch { }

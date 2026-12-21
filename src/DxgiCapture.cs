@@ -236,6 +236,95 @@ internal static class DxgiCapture
     }
 
     /// <summary>
+    /// Zero-allocation GPU ROI pixel reader: invokes <paramref name="reader"/> directly over D3D11_MAPPED_SUBRESOURCE
+    /// inside Map/Unmap with zero Bitmap allocation or 7 MB Buffer.MemoryCopy.
+    /// Returns false when DXGI is unavailable (caller may fall back to GDI) or true when handled (check <paramref name="gotFrame"/>).
+    /// </summary>
+    internal static unsafe bool TryInspectRegion(Rectangle screenRect, bool skipIfUnchanged, out bool gotFrame, Action<IntPtr, int, int, int> reader)
+    {
+        gotFrame = false;
+        if (IsDisabled || !ScreenConsent.IsAllowed || reader == null) return false;
+        lock (Gate)
+        {
+            if (!EnsureInitLocked()) return false;
+            if (screenRect.Left < monX || screenRect.Top < monY ||
+                screenRect.Right > monX + monW || screenRect.Bottom > monY + monH ||
+                screenRect.Width < 4 || screenRect.Height < 4)
+                return false;
+
+            IntPtr resource = IntPtr.Zero, tex = IntPtr.Zero;
+            bool frameAcquired = false;
+            try
+            {
+                int hr = Vtbl<AcquireNextFrameFn>(dupl, 8)(dupl, 0, out var info, out resource);
+                if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+                {
+                    if (hasAcquiredOnce) return true;
+                    return false;
+                }
+                if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL)
+                {
+                    ShutdownLocked();
+                    return false;
+                }
+                if (hr < 0 || resource == IntPtr.Zero) return false;
+                frameAcquired = true;
+
+                if (skipIfUnchanged && hasAcquiredOnce && info.AccumulatedFrames == 0 && info.LastPresentTime == lastPresentTime)
+                    return true;
+                if (info.LastPresentTime != 0) lastPresentTime = info.LastPresentTime;
+
+                var tid = IID_ID3D11Texture2D;
+                if (Vtbl<QueryInterfaceFn>(resource, 0)(resource, ref tid, out tex) < 0 || tex == IntPtr.Zero)
+                    return false;
+
+                int w = screenRect.Width, h = screenRect.Height;
+                EnsureStagingLocked(w, h);
+                if (staging == IntPtr.Zero) return false;
+
+                var box = new D3D11_BOX
+                {
+                    left = (uint)(screenRect.Left - monX),
+                    top = (uint)(screenRect.Top - monY),
+                    front = 0,
+                    right = (uint)(screenRect.Right - monX),
+                    bottom = (uint)(screenRect.Bottom - monY),
+                    back = 1
+                };
+                Vtbl<CopySubresourceRegionFn>(ctx, 46)(ctx, staging, 0, 0, 0, 0, tex, 0, ref box);
+
+                hr = Vtbl<MapFn>(ctx, 14)(ctx, staging, 0, D3D11_MAP_READ, 0, out var mapped);
+                if (hr < 0 || mapped.pData == IntPtr.Zero) return false;
+                try
+                {
+                    hasAcquiredOnce = true;
+                    gotFrame = true;
+                    reader(mapped.pData, (int)mapped.RowPitch, w, h);
+                    return true;
+                }
+                finally
+                {
+                    Vtbl<UnmapFn>(ctx, 15)(ctx, staging, 0);
+                }
+            }
+            catch
+            {
+                ShutdownLocked();
+                return false;
+            }
+            finally
+            {
+                SafeRelease(ref tex);
+                SafeRelease(ref resource);
+                if (frameAcquired && dupl != IntPtr.Zero)
+                {
+                    try { Vtbl<ReleaseFrameFn>(dupl, 14)(dupl); } catch { }
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Grabs a primary-monitor region via GPU CopySubresourceRegion.
     /// When skipIfUnchanged=true and the compositor has not presented a new frame since last grab, returns (null, false).
     /// Returns (bitmap, true) on fresh frame, or (null, true) when DXGI is unavailable (caller uses GDI).

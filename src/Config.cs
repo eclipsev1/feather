@@ -26,7 +26,6 @@ internal sealed class FeatherConfig
     public bool DisableLocalWhisper { get; set; } = false;
     public bool PreferOpenRouter { get; set; } = false;
     public bool PreferFireworks { get; set; } = false;
-    public bool EnableGroqStt { get; set; } = false;
     public bool EnableEarlybird { get; set; } = false;
     public bool ShowHudInCapture { get; set; } = false;
     public bool EnableCdpBrowser { get; set; } = false;
@@ -84,7 +83,7 @@ internal sealed class FeatherConfig
         if (c.PrewarmDexter) SetIfMissing("FEATHER_PREWARM_DEXTER", "1");
         if (c.EnableEchoVision) SetIfMissing("FEATHER_ECHO", "1");
         if (c.EchoEagerPrewarm) SetIfMissing("FEATHER_ECHO_WARM", "1");
-        if (c.EchoVerify) SetIfMissing("FEATHER_ECHO_VERIFY", "1");
+        SetIfMissing("FEATHER_ECHO_VERIFY", c.EchoVerify ? "1" : "0");
         if (c.EchoPlan) SetIfMissing("FEATHER_ECHO_PLAN", "1");
         if (c.EchoRefine) SetIfMissing("FEATHER_ECHO_REFINE", "1");
         if (c.EchoOnly)
@@ -95,7 +94,6 @@ internal sealed class FeatherConfig
         if (c.DisableLocalWhisper) SetIfMissing("FEATHER_LOCAL_WHISPER", "0");
         if (c.PreferOpenRouter) SetIfMissing("FEATHER_PREFER_OPENROUTER", "1");
         if (c.PreferFireworks) SetIfMissing("FEATHER_PREFER_FIREWORKS", "1");
-        if (c.EnableGroqStt) SetIfMissing("FEATHER_GROQ", "1");
         if (c.EnableEarlybird) SetIfMissing("FEATHER_EARLYBIRD", "1");
         if (c.ShowHudInCapture) SetIfMissing("FEATHER_CAPTURE_HUD", "1");
         if (c.EnableCdpBrowser) SetIfMissing("FEATHER_CDP", "1");

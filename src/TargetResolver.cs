@@ -41,6 +41,20 @@ internal static class TargetResolver
     static string NormRole(string role) =>
         new string((role ?? "").Where(char.IsLetter).ToArray()).ToLowerInvariant();
 
+    static readonly HashSet<string> GenericUiWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "this", "that", "and", "for", "with", "from", "into", "button", "link", "tab", "icon",
+        "click", "select", "dropdown", "box", "sidebar", "menu", "bar", "page", "in", "on", "of", "to",
+        "option", "options", "more", "setting", "settings", "tool", "tools", "action", "actions",
+        "show", "hide", "view", "other", "extra", "panel", "dialog", "control", "section"
+    };
+
+    static string[] SignificantTokens(string text) =>
+        Regex.Matches((text ?? "").ToLowerInvariant(), @"[a-z0-9]{2,}")
+            .Select(m => m.Value)
+            .Where(w => !GenericUiWords.Contains(w))
+            .ToArray();
+
     static string NormText(string text) =>
         Regex.Replace((text ?? "").ToLowerInvariant(), @"\s+", " ").Trim(' ', '.', ':', '…');
 
@@ -103,15 +117,32 @@ internal static class TargetResolver
             if (bestAnchor < MinimumScore) anchor = null;
         }
 
+        // MIT Echo resolve.py rule: when matching controls tie between browser chrome and page content, prefer in-page.
+        var docs = elements.Where(d => d.W > 0 && d.H > 0 && NormRole(d.Type) is "document" or "axwebarea" or "webarea").ToList();
+        bool InPage(UiaBridge.ElementInfo el)
+        {
+            if (docs.Count == 0 || NormRole(el.Type) is "document" or "axwebarea" or "webarea") return false;
+            var c = Center(el);
+            return docs.Any(d => c.x >= d.X && c.x <= d.X + d.W && c.y >= d.Y && c.y <= d.Y + d.H);
+        }
+
+        string[] significantWant = SignificantTokens(label);
         var scored = new List<(UiaBridge.ElementInfo el, int score)>();
         foreach (var el in elements)
         {
             if (el.W <= 0 || el.H <= 0) continue;
             int score = TextScore(label, el.Name);
             if (score < MinimumScore - 5) continue;
+            // MIT Echo resolve.py rule: generic qualifiers ("options", "settings", "more") must never carry a partial match alone.
+            if (score < 100 && significantWant.Length > 0)
+            {
+                string candLow = (el.Name ?? "").ToLowerInvariant();
+                if (!significantWant.Any(t => ContainsWholeWords(t, candLow))) continue;
+            }
             if (wantedRole.Length > 0) score += RoleMatches(wantedRole, el) ? 15 : -25;
             else if (IsInteractive(el.Type)) score += 5;
             if (!el.Enabled) score -= 30;
+            if (InPage(el)) score += 4;
             if (anchor is (double ax, double ay))
             {
                 var c = Center(el);
@@ -135,13 +166,18 @@ internal static class TargetResolver
         return new Match(best.el, best.score, ties);
     }
 
-    /// <summary>Nudge a near-miss pixel click within tolerance px onto the closest interactive UIA control.</summary>
+    /// <summary>
+    /// Nudge a near-miss pixel click onto the closest matching interactive UIA control center.
+    /// Tight tolerance snaps unconditionally; wider tolerance (up to ~42px) snaps only when the element name matches <paramref name="targetHint"/>.
+    /// </summary>
     internal static (UiaBridge.ElementInfo Element, int X, int Y, double Distance)? SnapTarget(
-        int x, int y, List<UiaBridge.ElementInfo> elements, int tolerance = 10)
+        int x, int y, List<UiaBridge.ElementInfo> elements, int tolerance = 14, string targetHint = "", int namedTolerance = 42)
     {
         if (elements == null || elements.Count == 0) return null;
+        string[] hintTokens = string.IsNullOrWhiteSpace(targetHint) ? [] : SignificantTokens(targetHint);
         UiaBridge.ElementInfo bestEl = null;
         double bestDist = double.MaxValue;
+        bool bestNamed = false;
         foreach (var el in elements)
         {
             if (el.W <= 0 || el.H <= 0 || !el.Enabled || !IsInteractive(el.Type)) continue;
@@ -150,11 +186,22 @@ internal static class TargetResolver
             int dx = Math.Max(Math.Max(el.X - x, 0), x - right);
             int dy = Math.Max(Math.Max(el.Y - y, 0), y - bottom);
             double d = Math.Sqrt(dx * dx + dy * dy);
-            if (d <= tolerance && d < bestDist) { bestDist = d; bestEl = el; }
+            string elLower = (el.Name ?? "").ToLowerInvariant();
+            bool namedMatch = hintTokens.Length > 0 && elLower.Length > 0 && hintTokens.Any(t => elLower.Contains(t, StringComparison.Ordinal));
+            int limit = namedMatch ? Math.Max(tolerance, namedTolerance) : tolerance;
+            if (d <= limit && ((namedMatch && !bestNamed) || (namedMatch == bestNamed && d < bestDist)))
+            {
+                bestDist = d;
+                bestEl = el;
+                bestNamed = namedMatch;
+            }
         }
         if (bestEl == null) return null;
-        int insetX = Math.Min(3, Math.Max(0, bestEl.W / 4));
-        int insetY = Math.Min(3, Math.Max(0, bestEl.H / 4));
+        // Center-snap normal buttons/tabs/inputs so near-misses don't clip the outer 3px CSS border.
+        if (bestEl.W <= 260 && bestEl.H <= 90)
+            return (bestEl, bestEl.X + bestEl.W / 2, bestEl.Y + bestEl.H / 2, bestDist);
+        int insetX = Math.Min(8, Math.Max(2, bestEl.W / 4));
+        int insetY = Math.Min(8, Math.Max(2, bestEl.H / 4));
         int sx = Math.Clamp(x, bestEl.X + insetX, Math.Max(bestEl.X + insetX, bestEl.X + bestEl.W - insetX));
         int sy = Math.Clamp(y, bestEl.Y + insetY, Math.Max(bestEl.Y + insetY, bestEl.Y + bestEl.H - insetY));
         return (bestEl, sx, sy, bestDist);

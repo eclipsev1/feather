@@ -91,4 +91,42 @@ internal static class PrivacyRedactor
         }
         return count is >= 13 and <= 16 && sum % 10 == 0;
     }
+
+    static readonly Regex UntrustedTagRx = new(@"<\s*/?\s*untrusted_screen_data[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Strips invisible Unicode format/bidi characters and neutralizes spoofed boundary tags (ported from MIT Benson).
+    /// </summary>
+    internal static string SanitizeUntrustedScreenData(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new System.Text.StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+            {
+                if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(text, i) != System.Globalization.UnicodeCategory.Format)
+                { sb.Append(c); sb.Append(text[i + 1]); }
+                i++;
+                continue;
+            }
+            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format)
+                continue;
+            sb.Append(c);
+        }
+        string cleaned = sb.ToString();
+        cleaned = UntrustedTagRx.Replace(cleaned, "[tag]");
+        if (cleaned.Contains("&lt;", StringComparison.OrdinalIgnoreCase))
+            cleaned = cleaned.Replace("&lt;", "<", StringComparison.OrdinalIgnoreCase);
+        cleaned = UntrustedTagRx.Replace(cleaned, "[tag]");
+        return cleaned;
+    }
+
+    internal static string WrapUntrusted(string label, string payload, string nonce)
+    {
+        string safe = SanitizeUntrustedScreenData(payload);
+        string tag = $"untrusted_screen_data_{nonce}";
+        return $"{label}: <{tag}>{safe}</{tag}>";
+    }
 }

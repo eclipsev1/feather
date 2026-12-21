@@ -162,7 +162,8 @@ internal sealed class SoundFeed : IDisposable
             (int)Math.Ceiling(source.WaveFormat.AverageBytesPerSecond * 0.02));
         var silence = new byte[frameBytes];
         int idleTicks = 0;
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(10));
+        // 20 ms tick matches 640-byte 20 ms frames (halves idle timer wakeups from 100 Hz to 50 Hz).
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))

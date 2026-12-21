@@ -83,4 +83,17 @@ internal static class ScreenHistory
     }
 
     internal static int Count { get { lock (Gate) return Ring.Count; } }
+
+    internal static string FormatCompactStatus()
+    {
+        long now = Environment.TickCount64;
+        lock (Gate)
+        {
+            Ring.RemoveAll(k => now - k.AtTick > MaxAgeMs);
+            if (Ring.Count < 2) return "";
+            double age = Math.Max(0, (now - Ring[^1].AtTick) / 1000.0);
+            bool moved = !ClickPrewarm.IsVisuallySame(Ring[^2].Sig64, Ring[^1].Sig64);
+            return $"Screen motion: {(moved ? "changed" : "steady")} {age:0.1}s ago ({Ring.Count} frames)";
+        }
+    }
 }

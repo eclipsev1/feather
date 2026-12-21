@@ -12,12 +12,13 @@ internal static class UiaBridge
         public string Type = "";
         public int X, Y, W, H;
         public bool Enabled;
+        public bool? Selected; // ToggleState.On / SelectionItem.IsSelected (MIT/Apache-2.0 BlinkDive [SELECTED] tag)
         public int[] RuntimeId;
     }
 
     static readonly HashSet<string> HighRisk = new(StringComparer.OrdinalIgnoreCase)
     {
-        "DELETE", "REMOVE", "ERASE", "SUBMIT", "SEND", "POST", "PUBLISH", "BUY", "PURCHASE",
+        "DELETE", "REMOVE", "ERASE", "SHRED", "SUBMIT", "SEND", "POST", "PUBLISH", "BUY", "PURCHASE",
         "PAY", "CHECKOUT", "TRANSFER", "CONFIRM", "APPROVE", "SAVE", "PASSWORD", "RESET", "CLEAR"
     };
 
@@ -29,7 +30,112 @@ internal static class UiaBridge
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+    /// <summary>
+    /// Bounds UIA COM calls (max 3 workers, 1 per PID) even when cancellation cannot interrupt a hung provider.
+    /// Ported from Apache-2.0 BlinkDive NativeObservationLane.cs.
+    /// </summary>
+    internal sealed class NativeObservationLane(int maxWorkers = 3)
+    {
+        readonly object sync = new();
+        readonly HashSet<uint> active = [];
+        TaskCompletionSource changed = NewSignal();
+
+        static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal int ActiveCount { get { lock (sync) return active.Count; } }
+
+        internal async Task<T> ReadAsync<T>(uint process, Func<CancellationToken, T> read, TimeSpan timeout, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            budget.CancelAfter(timeout);
+            var readToken = budget.Token;
+            try
+            {
+                while (true)
+                {
+                    readToken.ThrowIfCancellationRequested();
+                    Task wake;
+                    lock (sync)
+                    {
+                        if (active.Count < maxWorkers && active.Add(process)) break;
+                        wake = changed.Task;
+                    }
+                    await wake.WaitAsync(readToken).ConfigureAwait(false);
+                }
+
+                // Never pass readToken to Task.Run so finally always frees the PID slot once COM returns.
+                var worker = Task.Run(() =>
+                {
+                    try
+                    {
+                        readToken.ThrowIfCancellationRequested();
+                        var value = read(readToken);
+                        readToken.ThrowIfCancellationRequested();
+                        return value;
+                    }
+                    finally
+                    {
+                        TaskCompletionSource signal;
+                        lock (sync)
+                        {
+                            active.Remove(process);
+                            signal = changed;
+                            changed = NewSignal();
+                        }
+                        signal.TrySetResult();
+                    }
+                });
+                _ = worker.ContinueWith(static t => { _ = t.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                var result = await worker.WaitAsync(readToken).ConfigureAwait(false);
+                readToken.ThrowIfCancellationRequested();
+                return result;
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && readToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("UI Automation provider timed out.");
+            }
+        }
+    }
+
+    static readonly NativeObservationLane UiaLane = new(maxWorkers: 3);
+
+    static uint ResolvePid(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return 0;
+        try { GetWindowThreadProcessId(hwnd, out uint pid); return pid; }
+        catch { return 0; }
+    }
+
+    static async Task<T> RunLaneAsync<T>(IntPtr hwnd, Func<CancellationToken, T> work, int timeoutMs, CancellationToken ct)
+    {
+        try { return await UiaLane.ReadAsync(ResolvePid(hwnd), work, TimeSpan.FromMilliseconds(timeoutMs), ct).ConfigureAwait(false); }
+        catch (TimeoutException) { return default; }
+        catch (OperationCanceledException) { throw; }
+        catch { return default; }
+    }
+
+    /// <summary>Returns false only when a different process's window (e.g. popup/toast) now covers (x,y).</summary>
+    internal static bool IsPointOnWindowProcess(int x, int y, IntPtr targetHwnd)
+    {
+        if (targetHwnd == IntPtr.Zero) return true;
+        try
+        {
+            IntPtr hit = WindowFromPoint(new POINT { X = x, Y = y });
+            if (hit == IntPtr.Zero) return true;
+            IntPtr root = GetAncestor(hit, 2); // GA_ROOT
+            GetWindowThreadProcessId(root != IntPtr.Zero ? root : hit, out uint hitPid);
+            GetWindowThreadProcessId(targetHwnd, out uint targetPid);
+            if (hitPid == 0 || targetPid == 0) return true;
+            return hitPid == targetPid;
+        }
+        catch { return true; }
+    }
 
     static bool IsDesktopPointUncovered(int x, int y)
     {
@@ -71,8 +177,16 @@ internal static class UiaBridge
     internal static bool IsHighRisk(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return true;
-        string upper = name.ToUpperInvariant();
-        foreach (string word in upper.Split(new[] { ' ', '-', '_', '.', ':', '(', ')', '/', '\\' }, StringSplitOptions.RemoveEmptyEntries))
+        // Apache-2.0 BlinkDive ActionReview.cs rules: strip accelerator '&', normalize FormKC (fullwidth chars), split CamelCase.
+        string visible = name.Replace("&", "");
+        try { visible = visible.Normalize(System.Text.NormalizationForm.FormKC); }
+        catch (ArgumentException) { return true; }
+        string upper = visible.ToUpperInvariant();
+        string key = System.Text.RegularExpressions.Regex.Replace(upper, @"\s+", "").TrimEnd('.', '!', '?', '…');
+        if (HighRisk.Contains(key) || key.StartsWith("DELETE", StringComparison.Ordinal) || key.StartsWith("ERASE", StringComparison.Ordinal))
+            return true;
+        string split = System.Text.RegularExpressions.Regex.Replace(visible, @"([a-z])([A-Z])", "$1 $2");
+        foreach (string word in split.ToUpperInvariant().Split(new[] { ' ', '-', '_', '.', ':', '(', ')', '/', '\\', '…', '!', '?' }, StringSplitOptions.RemoveEmptyEntries))
             if (HighRisk.Contains(word)) return true;
         return upper.Contains("SIGN IN") || upper.Contains("LOG IN") || upper.Contains("LOGIN");
     }
@@ -80,7 +194,7 @@ internal static class UiaBridge
     internal static async Task<List<ElementInfo>> ListAsync(IntPtr foreground, int max = 40, string goalHint = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => ListCore(foreground, max, goalHint), 320, ct), ct).ConfigureAwait(false)
+        return await RunLaneAsync(foreground, _ => ListCore(foreground, max, goalHint), 320, ct).ConfigureAwait(false)
             ?? new List<ElementInfo>();
     }
 
@@ -151,7 +265,7 @@ internal static class UiaBridge
         int chromeBottomY = wr.Bottom > wr.Top + 200 ? wr.Top + 135 : vs.Top + 135;
         string[] goalTokens = ExtractGoalTokens(goalHint);
         bool wantsCopy = !string.IsNullOrWhiteSpace(goalHint) && goalHint.Contains("copy", StringComparison.OrdinalIgnoreCase);
-        var scored = new List<(ElementInfo info, int score)>(Math.Min(count, 200));
+        var scored = new List<(AutomationElement el, ElementInfo info, int score)>(Math.Min(count, 200));
         for (int i = 0; i < count; i++)
         {
             AutomationElement e;
@@ -173,7 +287,6 @@ internal static class UiaBridge
                 string typeName = type.ProgrammaticName.Replace("ControlType.", "");
                 if (!seen.Add($"{typeName}|{name}|{cx / 12}|{cy / 12}")) continue;
                 int[] rid = null;
-                try { rid = e.GetRuntimeId(); } catch { }
                 var info = new ElementInfo
                 {
                     Name = name,
@@ -190,13 +303,19 @@ internal static class UiaBridge
                 if (cy >= chromeBottomY) score += 32;
                 string lowName = name.ToLowerInvariant();
                 if (wantsCopy && lowName.Contains("copy", StringComparison.Ordinal)) score += 160;
+                int tokenHits = 0;
                 foreach (string tok in goalTokens)
                 {
-                    if (lowName.Contains(tok, StringComparison.Ordinal)) { score += 110; break; }
+                    if (lowName.Contains(tok, StringComparison.Ordinal))
+                    {
+                        tokenHits++;
+                        if (tokenHits >= 3) break;
+                    }
                 }
+                if (tokenHits > 0) score += 80 + tokenHits * 50;
                 if (lowName is "minimize" or "maximize" or "restore" or "close" or "back" or "forward" or "reload")
                     score -= 18;
-                scored.Add((info, score));
+                scored.Add((e, info, score));
             }
             catch { }
         }
@@ -208,7 +327,24 @@ internal static class UiaBridge
             return c != 0 ? c : a.info.X.CompareTo(b.info.X);
         });
         int take = Math.Min(max, scored.Count);
-        for (int i = 0; i < take; i++) list.Add(scored[i].info);
+        for (int i = 0; i < take; i++)
+        {
+            var item = scored[i];
+            try { item.info.RuntimeId = item.el.GetRuntimeId(); } catch { }
+            // Read Toggle/Selection state only on shortlisted candidates (<= 40 RPCs) so the planner sees [SELECTED].
+            if (item.info.Type is "CheckBox" or "RadioButton" or "TabItem" or "ListItem" or "Button")
+            {
+                try
+                {
+                    if (item.el.TryGetCurrentPattern(TogglePattern.Pattern, out var tpObj) && tpObj is TogglePattern tp)
+                        item.info.Selected = tp.Current.ToggleState == ToggleState.On;
+                    else if (item.el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var spObj) && spObj is SelectionItemPattern sp)
+                        item.info.Selected = sp.Current.IsSelected;
+                }
+                catch { }
+            }
+            list.Add(item.info);
+        }
         // Re-order selected shortlist top-to-bottom so [1]..[N] tags read cleanly down the screen.
         list.Sort((a, b) => { int c = a.Y.CompareTo(b.Y); return c != 0 ? c : a.X.CompareTo(b.X); });
         return list;
@@ -218,7 +354,7 @@ internal static class UiaBridge
     {
         if (el?.RuntimeId == null || el.RuntimeId.Length == 0 || IsHighRisk(el.Name)) return false;
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => InvokeElementCore(foreground, el.RuntimeId), 240, ct), ct).ConfigureAwait(false);
+        return await RunLaneAsync(foreground, _ => InvokeElementCore(foreground, el.RuntimeId), 240, ct).ConfigureAwait(false);
     }
 
     static bool InvokeElementCore(IntPtr foreground, int[] runtimeId)
@@ -249,7 +385,7 @@ internal static class UiaBridge
     {
         if (el?.RuntimeId == null || el.RuntimeId.Length == 0 || text == null) return false;
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => SetValueCore(foreground, el.RuntimeId, text), 240, ct), ct).ConfigureAwait(false);
+        return await RunLaneAsync(foreground, _ => SetValueCore(foreground, el.RuntimeId, text), 240, ct).ConfigureAwait(false);
     }
 
     static bool SetValueCore(IntPtr foreground, int[] runtimeId, string text)
@@ -288,7 +424,7 @@ internal static class UiaBridge
     {
         if (string.IsNullOrWhiteSpace(name) || IsHighRisk(name)) return false;
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => ClickCore(foreground, name.Trim(), ct), 320, ct), ct).ConfigureAwait(false);
+        return await RunLaneAsync(foreground, rct => ClickCore(foreground, name.Trim(), rct), 320, ct).ConfigureAwait(false);
     }
 
     static bool ClickCore(IntPtr foreground, string target, CancellationToken ct)
@@ -384,7 +520,7 @@ internal static class UiaBridge
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => FocusCore(foreground, name.Trim(), ct), 320, ct), ct).ConfigureAwait(false);
+        return await RunLaneAsync(foreground, rct => FocusCore(foreground, name.Trim(), rct), 320, ct).ConfigureAwait(false);
     }
 
     static bool FocusCore(IntPtr foreground, string target, CancellationToken ct)
@@ -443,7 +579,7 @@ internal static class UiaBridge
 
     internal static async Task<string> TitleAsync(IntPtr foreground, CancellationToken ct = default)
     {
-        return await Task.Run(() => OnMta(() =>
+        return await RunLaneAsync(foreground, _ =>
         {
             try
             {
@@ -451,7 +587,7 @@ internal static class UiaBridge
                 return root?.Current.Name ?? "";
             }
             catch { return ""; }
-        }, 150, ct), ct).ConfigureAwait(false) ?? "";
+        }, 150, ct).ConfigureAwait(false) ?? "";
     }
 
     internal static bool TryFindElementInList(List<ElementInfo> items, string target, out ElementInfo hit)
@@ -566,7 +702,7 @@ internal static class UiaBridge
         if (Actions.ForegroundWindowOverride != null || Actions.OpenTargetOverride != null ||
             string.IsNullOrWhiteSpace(name) || IsHighRisk(name)) return false;
         ct.ThrowIfCancellationRequested();
-        var hit = await Task.Run(() => OnMta(() => FindShellCore(name.Trim()), 420, ct), ct).ConfigureAwait(false);
+        var hit = await RunLaneAsync(IntPtr.Zero, _ => FindShellCore(name.Trim()), 420, ct).ConfigureAwait(false);
         if (hit == null) return false;
         ct.ThrowIfCancellationRequested();
         Program.Log($"UiaBridge shell click '{hit.Value.Name}' at ({hit.Value.X},{hit.Value.Y}) desktop={hit.Value.IsDesktop}");
@@ -789,6 +925,22 @@ internal static class UiaBridge
             }
         }
         return dp[b.Length];
+    }
+
+    internal static bool CloseAnyBrowserTabByName(string query, IntPtr preferredFg, out string closedTitle)
+    {
+        closedTitle = "";
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        if (preferredFg != IntPtr.Zero && Actions.IsBrowserWindow(preferredFg) &&
+            CloseBrowserTabByName(query, preferredFg, out closedTitle))
+            return true;
+        foreach (IntPtr h in Actions.EnumVisibleBrowserWindows())
+        {
+            if (h == preferredFg) continue;
+            if (CloseBrowserTabByName(query, h, out closedTitle))
+                return true;
+        }
+        return false;
     }
 
     internal static bool CloseBrowserTabByName(string query, IntPtr hwnd, out string closedTitle)

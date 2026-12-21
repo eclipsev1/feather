@@ -21,6 +21,26 @@ internal static class OcrSnapper
     static readonly Lazy<OcrEngine> Engine = new(() =>
         OcrEngine.TryCreateFromUserProfileLanguages() ?? OcrEngine.TryCreateFromLanguage(new Language("en-US")));
     static readonly SemaphoreSlim Gate = new(1, 1);
+    // BlinkDive-style 5-second OCR reuse cache keyed by exact crop dimensions + sampled BGRA digest.
+    sealed record CachedOcr(long AtTick, int W, int H, ulong Hash, IReadOnlyList<OcrLine> Lines, double ScaleX, double ScaleY);
+    static readonly object CacheGate = new();
+    static CachedOcr lastOcrCache;
+    internal static int CacheHits { get; private set; }
+
+    static ulong ComputeBgraDigest(byte[] bgra, int w, int h)
+    {
+        // Fast FNV-1a stride sample over BGRA buffer (~0.02 ms) — exact enough to detect any UI text/color change.
+        ulong hash = 14695981039346656037UL;
+        int len = bgra.Length;
+        int step = Math.Max(4, (len / 2048) & ~3);
+        for (int i = 0; i < len; i += step)
+        {
+            hash ^= bgra[i]; hash *= 1099511628211UL;
+            if (i + 2 < len) { hash ^= bgra[i + 2]; hash *= 1099511628211UL; }
+        }
+        hash ^= (ulong)(w * 397 ^ h);
+        return hash * 1099511628211UL;
+    }
 
     static string Norm(string s) =>
         Regex.Replace((s ?? "").ToLowerInvariant(), @"[^a-z0-9]+", " ").Trim();
@@ -89,10 +109,32 @@ internal static class OcrSnapper
                 }
 
                 byte[] bgra = ToBgraBytes(work, out int w, out int h);
-                using var sb = SoftwareBitmap.CreateCopyFromBuffer(
-                    bgra.AsBuffer(), BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Ignore);
-                var result = await ocr.RecognizeAsync(sb).AsTask(ct).ConfigureAwait(false);
-                if (result?.Lines == null || result.Lines.Count == 0)
+                ulong digest = ComputeBgraDigest(bgra, w, h);
+                IReadOnlyList<OcrLine> lines = null;
+                lock (CacheGate)
+                {
+                    if (lastOcrCache != null && Environment.TickCount64 - lastOcrCache.AtTick <= 5000 &&
+                        lastOcrCache.W == w && lastOcrCache.H == h && lastOcrCache.Hash == digest)
+                    {
+                        lines = lastOcrCache.Lines;
+                        scaleX = lastOcrCache.ScaleX;
+                        scaleY = lastOcrCache.ScaleY;
+                        CacheHits++;
+                    }
+                }
+                if (lines == null)
+                {
+                    using var sb = SoftwareBitmap.CreateCopyFromBuffer(
+                        bgra.AsBuffer(), BitmapPixelFormat.Bgra8, w, h, BitmapAlphaMode.Ignore);
+                    var result = await ocr.RecognizeAsync(sb).AsTask(ct).ConfigureAwait(false);
+                    lines = result?.Lines;
+                    if (lines != null)
+                    {
+                        lock (CacheGate)
+                            lastOcrCache = new CachedOcr(Environment.TickCount64, w, h, digest, lines, scaleX, scaleY);
+                    }
+                }
+                if (lines == null || lines.Count == 0)
                 {
                     if (ownsWork) work.Dispose();
                     return null;
@@ -102,9 +144,11 @@ internal static class OcrSnapper
                 double bestDist = double.MaxValue;
                 string[] wantWords = want.Split(' ', StringSplitOptions.RemoveEmptyEntries);
 
-                foreach (var line in result.Lines)
+                foreach (var line in lines)
                 {
                     if (line.Words == null || line.Words.Count == 0) continue;
+                    // Never match Feather's own captured HUD caption/tooltip text ("looking for: ...", "Clicking ...").
+                    if (AgentLoop.IsOwnCursorLabel(line.Text, target)) continue;
                     int wc = line.Words.Count;
                     // Check exact contiguous word spans of length == wantWords.Length first, then full line.
                     for (int i = 0; i < wc; i++)

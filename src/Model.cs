@@ -485,7 +485,7 @@ public static class Model
         var messages = new List<object>(2 + (history?.Count ?? 0) * 2) { systemMsg };
         if (history != null && history.Count > 0)
         {
-            int start = Math.Max(0, history.Count - 4);
+            int start = Math.Max(0, history.Count - 6);
             for (int i = start; i < history.Count; i++)
             {
                 var turn = history[i];
@@ -539,19 +539,47 @@ public static class Model
             dict["reasoning_effort"] = reasoningEffort is "off" or "none" ? "none" : reasoningEffort;
         if (isFireworks && Environment.GetEnvironmentVariable("FEATHER_FW_AFFINITY") != "0")
             dict["user"] = FireworksSessionId;
+        if (isFireworks && jsonFormat)
+            dict["stop"] = new[] { "\nUser:", "\n<|" };
         if (jsonFormat)
         {
             // Anthropic models on OpenRouter and reasoning DeepSeek on Fireworks follow JSON prompts cleanly without strict response_format errors.
             if (!(isOpenRouter && isAnthropic) && !isFireworks)
                 dict["response_format"] = new { type = "json_object" };
-            if (!isOpenRouter && !isFireworks && reasoningEffort.Length > 0 && reasoningEffort != "default")
-                dict["reasoning_effort"] = reasoningEffort;
+            if (!(isOpenRouter && isAnthropic) && !isFireworks && reasoningEffort.Length > 0 && reasoningEffort != "default")
+                dict["reasoning_effort"] = reasoningEffort is "off" or "none" ? "none" : reasoningEffort;
         }
-        else if (url.Contains("cerebras.ai", StringComparison.OrdinalIgnoreCase) && reasoningEffort.Length > 0 && reasoningEffort != "default")
+        else if (!isOpenRouter && !isFireworks && reasoningEffort.Length > 0 && reasoningEffort != "default" &&
+                 (url.Contains("cerebras.ai", StringComparison.OrdinalIgnoreCase) || !string.IsNullOrWhiteSpace(reasoningOverride)))
         {
-            dict["reasoning_effort"] = reasoningEffort;
+            dict["reasoning_effort"] = reasoningEffort is "off" or "none" ? "none" : reasoningEffort;
         }
         return dict;
+    }
+
+    static long lastPrewarmPingTick;
+
+    /// <summary>Opens/keeps the planner HTTP/2 TLS connection warm during speech onset or typed submit ($0, 0 tokens).</summary>
+    internal static void PrewarmConnectionAsync()
+    {
+        long now = Environment.TickCount64;
+        long prev = Interlocked.Read(ref lastPrewarmPingTick);
+        if (prev > 0 && now - prev < 20_000) return;
+        if (Interlocked.CompareExchange(ref lastPrewarmPingTick, now, prev) != prev) return;
+        var (url, _, _) = ResolveExternalPlanner();
+        if (url.Length == 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var uri = new Uri(url);
+                string origin = uri.GetLeftPart(UriPartial.Authority) + "/";
+                using var req = new HttpRequestMessage(HttpMethod.Head, origin);
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                using var resp = await ExtHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+            }
+            catch { }
+        });
     }
 
     static async Task<(string text, double ms)> TryExternalChatAsync(
@@ -612,54 +640,97 @@ public static class Model
             }
             if (useStream)
             {
-                await using var stream = await finalResp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
-                using var reader = new StreamReader(stream);
-                var sb = new StringBuilder();
-                int inTok = 0, cachedTok = 0, outTok = 0, reasonChars = 0;
-                double firstTokMs = 0;
-                while (true)
+                bool isFw = url.Contains("fireworks.ai", StringComparison.OrdinalIgnoreCase);
+                HttpResponseMessage curResp = finalResp;
+                for (int streamTry = 0; streamTry < (isFw ? 2 : 1); streamTry++)
                 {
-                    timeoutCts.Token.ThrowIfCancellationRequested();
-                    string line = await reader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
-                    if (line == null) break;
-                    if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-                    string payload = line.Length > 5 ? line[5..].Trim() : "";
-                    if (payload.Length == 0 || payload == "[DONE]") continue;
+                    if (streamTry == 1)
+                    {
+                        using var retryReq = new HttpRequestMessage(HttpMethod.Post, url)
+                        {
+                            Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
+                        };
+                        retryReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+                        if (Environment.GetEnvironmentVariable("FEATHER_FW_AFFINITY") != "0")
+                            retryReq.Headers.TryAddWithoutValidation("x-session-affinity", FireworksSessionId);
+                        curResp = await ExtHttp.SendAsync(retryReq, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
+                        if (!curResp.IsSuccessStatusCode)
+                        {
+                            Program.Log($"external planner stream retry HTTP {(int)curResp.StatusCode} ({model})");
+                            curResp.Dispose();
+                            break;
+                        }
+                    }
                     try
                     {
-                        using var doc = JsonDocument.Parse(payload);
-                        var root = doc.RootElement;
-                        if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
-                            (inTok, cachedTok, outTok) = ExtractUsageObject(u);
-                        if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
+                        await using var stream = await curResp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
+                        using var reader = new StreamReader(stream);
+                        var sb = new StringBuilder();
+                        int inTok = 0, cachedTok = 0, outTok = 0, reasonChars = 0;
+                        string finishReason = "";
+                        double firstTokMs = 0;
+                        while (true)
                         {
-                            var ch = choices[0];
-                            if (ch.TryGetProperty("delta", out var dObj) && dObj.ValueKind == JsonValueKind.Object)
+                            timeoutCts.Token.ThrowIfCancellationRequested();
+                            string line = await reader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+                            if (line == null) break;
+                            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                            string payload = line.Length > 5 ? line[5..].Trim() : "";
+                            if (payload.Length == 0 || payload == "[DONE]") continue;
+                            try
                             {
-                                if (dObj.TryGetProperty("reasoning_content", out var rcEl) && rcEl.ValueKind == JsonValueKind.String)
-                                    reasonChars += (rcEl.GetString() ?? "").Length;
-                                if (dObj.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String)
+                                using var doc = JsonDocument.Parse(payload);
+                                var root = doc.RootElement;
+                                if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+                                    (inTok, cachedTok, outTok) = ExtractUsageObject(u);
+                                if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
                                 {
-                                    string chunk = cEl.GetString() ?? "";
-                                    if (chunk.Length > 0)
+                                    var ch = choices[0];
+                                    if (ch.TryGetProperty("finish_reason", out var frEl) && frEl.ValueKind == JsonValueKind.String)
+                                        finishReason = frEl.GetString() ?? "";
+                                    if (ch.TryGetProperty("delta", out var dObj) && dObj.ValueKind == JsonValueKind.Object)
                                     {
-                                        if (firstTokMs == 0) firstTokMs = sw.Elapsed.TotalMilliseconds;
-                                        sb.Append(chunk);
-                                        onDelta?.Invoke(chunk);
+                                        if (dObj.TryGetProperty("reasoning_content", out var rcEl) && rcEl.ValueKind == JsonValueKind.String)
+                                            reasonChars += (rcEl.GetString() ?? "").Length;
+                                        if (dObj.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String)
+                                        {
+                                            string chunk = cEl.GetString() ?? "";
+                                            if (chunk.Length > 0)
+                                            {
+                                                if (firstTokMs == 0) firstTokMs = sw.Elapsed.TotalMilliseconds;
+                                                sb.Append(chunk);
+                                                onDelta?.Invoke(chunk);
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            catch { }
+                        }
+                        string streamed = sb.ToString().Trim();
+                        if (streamed.Length > 0)
+                        {
+                            Program.Log($"external planner stream ({model}, effort={effLog}, rchars={reasonChars}, ttft={firstTokMs:0}ms, total={sw.Elapsed.TotalMilliseconds:0}ms, in={inTok}, cached={cachedTok}, out={outTok}, turns={history?.Count ?? 0}{(streamTry > 0 ? ", retry=1" : "")})");
+                            return (streamed, sw.Elapsed.TotalMilliseconds);
+                        }
+                        Program.Log($"external planner stream empty ({model}, effort={effLog}, finish={finishReason}, rchars={reasonChars}, in={inTok}, cached={cachedTok}, out={outTok}, try={streamTry + 1})");
+                        if (streamTry == 0 && isFw)
+                        {
+                            // Retry once fast on Fireworks instead of paying a 3.3s cold fallback; drop reasoning if it exhausted max_tokens.
+                            if (finishReason == "length" || reasonChars > 900)
+                            {
+                                body["reasoning_effort"] = "none";
+                                body["max_tokens"] = 512;
+                                effLog = "none";
+                            }
+                            continue;
                         }
                     }
-                    catch { }
+                    finally
+                    {
+                        if (streamTry > 0) curResp.Dispose();
+                    }
                 }
-                string streamed = sb.ToString().Trim();
-                if (streamed.Length > 0)
-                {
-                    Program.Log($"external planner stream ({model}, effort={effLog}, rchars={reasonChars}, ttft={firstTokMs:0}ms, total={sw.Elapsed.TotalMilliseconds:0}ms, in={inTok}, cached={cachedTok}, out={outTok}, turns={history?.Count ?? 0})");
-                    return (streamed, sw.Elapsed.TotalMilliseconds);
-                }
-                Program.Log($"external planner stream empty ({model}) — falling back to local");
                 return ("", sw.Elapsed.TotalMilliseconds);
             }
             string raw = await finalResp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);

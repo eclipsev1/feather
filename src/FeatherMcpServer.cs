@@ -95,6 +95,11 @@ internal static class FeatherMcpServer
         }
     }
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    struct POINT { public int X, Y; }
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
     static async Task<(bool ok, string text)> CallToolAsync(string name, JsonElement args, CancellationToken ct)
     {
         IntPtr fg = Actions.ForegroundWindow();
@@ -113,6 +118,15 @@ internal static class FeatherMcpServer
             case "feather_click":
                 int x = args.GetProperty("x").GetInt32();
                 int y = args.GetProperty("y").GetInt32();
+                IntPtr hitHwnd = WindowFromPoint(new POINT { X = x, Y = y });
+                if (hitHwnd != IntPtr.Zero)
+                {
+                    IntPtr hitRoot = GetAncestor(hitHwnd, 2); // GA_ROOT
+                    string hitProc = "";
+                    try { hitProc = Actions.ForegroundProcessName(hitRoot != IntPtr.Zero ? hitRoot : hitHwnd); } catch { }
+                    if (PrivacyAppPolicy.IsPrivacyBlocked(hitProc, hitProc) || PrivacyAppPolicy.IsSystemSecurityOrSelf(hitProc))
+                        return (false, "Blocked by Privacy Shield on target window: " + hitProc);
+                }
                 bool dbl = args.TryGetProperty("double", out var db) && db.ValueKind == JsonValueKind.True;
                 Actions.ClickAt(x, y, false, dbl ? 2 : 1, ct);
                 return (true, $"Clicked ({x},{y}).");

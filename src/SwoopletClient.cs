@@ -36,6 +36,16 @@ internal static class SwoopletClient
     static byte[] lastWarmSig;
     static long lastWarmTick;
     static int prewarmInflight;
+    static long suspendPrewarmUntilTick;
+
+    internal static void SuspendPrewarm(int ms)
+    {
+        long until = Environment.TickCount64 + Math.Clamp(ms, 200, 10_000);
+        long prev = Interlocked.Read(ref suspendPrewarmUntilTick);
+        if (until > prev) Interlocked.Exchange(ref suspendPrewarmUntilTick, until);
+    }
+
+    static bool IsPrewarmSuspended => Environment.TickCount64 < Interlocked.Read(ref suspendPrewarmUntilTick);
     static long lastUseTick;
     static long idleTimerActive;
 
@@ -177,6 +187,13 @@ internal static class SwoopletClient
     static byte[] EncodeResizedPng(Bitmap src, int blocks, double grow = 1.0)
     {
         int w = src.Width, h = src.Height;
+        // Exact 1:1 fast path when the crop already aligns to 32px patch grid (zero resampling or aspect drift).
+        if (w % 32 == 0 && h % 32 == 0 && (w / 32) * (h / 32) <= blocks && (w / 32) * (h / 32) >= 64)
+        {
+            using var exactMs = new MemoryStream();
+            src.Save(exactMs, ImageFormat.Png);
+            return exactMs.ToArray();
+        }
         double s = Math.Min(grow, Math.Sqrt(blocks * 1024.0 / Math.Max(1, w * h)));
         int W = Math.Max(2, (int)Math.Round(w * s / 32.0));
         int H = Math.Max(2, (int)Math.Round(h * s / 32.0));
@@ -222,11 +239,14 @@ internal static class SwoopletClient
                     RedirectStandardError = true,
                     WorkingDirectory = Path.GetDirectoryName(ServerPath) ?? AppContext.BaseDirectory,
                 };
+                string imgTokMax = int.TryParse(Environment.GetEnvironmentVariable("FEATHER_SWOOPLET_IMG_TOKENS"), out int it) && it >= 128 && it <= 1024
+                    ? it.ToString() : "384";
                 foreach (var a in new[]
                 {
                     "-m", ModelPath, "-mm", MmprojPath,
                     "-ngl", "99", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
                     "-c", "2048", "-np", "1", "-b", "2048", "-ub", "512", "-t", "4",
+                    "--image-max-tokens", imgTokMax,
                     "--host", "127.0.0.1", "--port", Port.ToString()
                 }) psi.ArgumentList.Add(a);
                 var p = Process.Start(psi);
@@ -334,7 +354,7 @@ internal static class SwoopletClient
     /// <summary>Continuous local-eyes pre-warm: keeps Swooplet's KV cache warm on the newest changed desktop UIA list.</summary>
     internal static void PrewarmUiaList(IReadOnlyList<UiaBridge.ElementInfo> uiElements)
     {
-        if (!RouteEnabled || !IsAvailable || !IsRunning || uiElements == null || uiElements.Count == 0) return;
+        if (!RouteEnabled || !IsAvailable || !IsRunning || IsPrewarmSuspended || uiElements == null || uiElements.Count == 0) return;
         string rows = FormatUiaList(uiElements);
         if (rows.Length == 0) return;
         string prefix = Head + "On screen:\n" + rows + "\n\n" + Said;
@@ -358,7 +378,7 @@ internal static class SwoopletClient
     /// <summary>Continuous local-eyes frame pre-warm (Echo ScreenStream pattern on 3 GB Swooplet).</summary>
     internal static void PrewarmFrame(Bitmap shot, byte[] sig64)
     {
-        if (!EagerPrewarmEnabled || !IsAvailable || !IsRunning || shot == null || sig64 == null) return;
+        if (!EagerPrewarmEnabled || !IsAvailable || !IsRunning || IsPrewarmSuspended || shot == null || sig64 == null) return;
         long now = Environment.TickCount64;
         if (now - Interlocked.Read(ref lastWarmTick) < 1200) return;
         if (lastWarmSig != null && ClickPrewarm.IsVisuallySame(lastWarmSig, sig64)) return;
@@ -383,7 +403,7 @@ internal static class SwoopletClient
 
     internal static void PreloadAsync()
     {
-        if (!IsAvailable || !EagerPrewarmEnabled || IsRunning) return;
+        if (!IsAvailable || !EagerPrewarmEnabled || IsRunning || IsPrewarmSuspended) return;
         _ = Task.Run(async () =>
         {
             if (!await SlotGate.WaitAsync(0).ConfigureAwait(false)) return;
@@ -400,6 +420,7 @@ internal static class SwoopletClient
         string rows = FormatUiaList(uiElements);
         if (rows.Length == 0) return null;
         string prefix = Head + "On screen:\n" + rows + "\n\n" + Said;
+        SuspendPrewarm(1500);
         await SlotGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -420,6 +441,7 @@ internal static class SwoopletClient
     {
         if (!IsAvailable || shot == null || string.IsNullOrWhiteSpace(target)) return null;
         byte[] png = EncodeResizedPng(shot, 600);
+        SuspendPrewarm(1500);
         await SlotGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -439,13 +461,15 @@ internal static class SwoopletClient
         if (!CloseupEnabled || !IsAvailable || shot == null || shot.Width <= 420 || shot.Height <= 260 || string.IsNullOrWhiteSpace(target))
             return null;
         var vs = Actions.VirtualScreen;
-        int cw = Math.Max(240, (int)(shot.Width * 0.30));
-        int ch = Math.Max(180, (int)(shot.Height * 0.30));
+        // 512x288 (16x9 patches of 32px = 144 tokens) keeps 1:1 native screen pixels with 0% aspect-ratio stretch distortion.
+        int cw = Math.Min(shot.Width, 512);
+        int ch = Math.Min(shot.Height, 288);
         int sx = Math.Clamp((int)Math.Round((gx - vs.Left) * shot.Width / (double)Math.Max(1, vs.Width) - cw / 2.0), 0, shot.Width - cw);
         int sy = Math.Clamp((int)Math.Round((gy - vs.Top) * shot.Height / (double)Math.Max(1, vs.Height) - ch / 2.0), 0, shot.Height - ch);
         byte[] cropPng;
         using (var crop = shot.Clone(new Rectangle(sx, sy, cw, ch), shot.PixelFormat))
-            cropPng = EncodeResizedPng(crop, 200, 1.6);
+            cropPng = EncodeResizedPng(crop, 200, 1.0);
+        SuspendPrewarm(1500);
         await SlotGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {

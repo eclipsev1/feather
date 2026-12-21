@@ -16,6 +16,7 @@ public static class Actions
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
     [StructLayout(LayoutKind.Explicit)] struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
     [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int cbSize);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int n);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
@@ -36,7 +37,7 @@ public static class Actions
                MOUSEEVENTF_RIGHTDOWN = 0x0008, MOUSEEVENTF_RIGHTUP = 0x0010,
                MOUSEEVENTF_ABSOLUTE = 0x8000, MOUSEEVENTF_VIRTUALDESK = 0x4000,
                MOUSEEVENTF_WHEEL = 0x0800,
-               KEYEVENTF_KEYUP = 0x0002, KEYEVENTF_UNICODE = 0x0004;
+               KEYEVENTF_EXTENDEDKEY = 0x0001, KEYEVENTF_KEYUP = 0x0002, KEYEVENTF_UNICODE = 0x0004;
 
     // Internal deterministic-test seams. They stay null in normal operation.
     internal static Func<string, bool> OpenTargetOverride;
@@ -59,14 +60,21 @@ public static class Actions
         ClipboardTextOverride = null;
     }
 
+    internal static bool IsExtendedKey(ushort vk) => vk is
+        (>= 0x21 and <= 0x28) or 0x2C or 0x2D or 0x2E or
+        0x5B or 0x5C or 0x5D or 0x6F or 0x90 or 0xA3 or 0xA5 or
+        (>= 0xAD and <= 0xB3);
+
     static INPUT[] KeyInput(ushort vk, bool up)
     {
-        return new[] { new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = vk, dwFlags = up ? KEYEVENTF_KEYUP : 0 } } };
+        uint flags = (up ? KEYEVENTF_KEYUP : 0) | (IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+        ushort scan = (ushort)MapVirtualKeyW(vk, 0);
+        return new[] { new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = flags } } };
     }
 
     public static void KeyDown(ushort vk) => SendInput(1, KeyInput(vk, false), Marshal.SizeOf<INPUT>());
     public static void KeyUp(ushort vk) => SendInput(1, KeyInput(vk, true), Marshal.SizeOf<INPUT>());
-    public static void Tap(ushort vk) { KeyDown(vk); Thread.Sleep(8); KeyUp(vk); }
+    public static void Tap(ushort vk) { KeyDown(vk); Thread.Sleep(18); KeyUp(vk); }
     public static void Chord(params ushort[] keys)
     {
         foreach (var k in keys) KeyDown(k);
@@ -504,14 +512,17 @@ public static class Actions
         var terms = new List<string>();
         var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        void AddTerm(string raw)
+        void AddTerm(string raw, bool toPrompt = true)
         {
             string clean = (raw ?? "").Trim();
             if (clean.Length < 4 || clean.Length > 24) return;
             if (!System.Text.RegularExpressions.Regex.IsMatch(clean, @"^[A-Za-z][A-Za-z0-9\-]*$")) return;
             if (ProtectedProcesses.Contains(clean)) return;
-            if (seen.Add(clean) && terms.Count < 28) terms.Add(clean);
             tokens.Add(clean);
+            if (!toPrompt) return;
+            if (System.Text.RegularExpressions.Regex.IsMatch(clean, @"(?:host|ctrl|driver|daemon|service|helper|updater|setup|uninstall|taskmgr|terminal|monitor|console|readme|license|copying|doc(?:s|umentation|ument)|dokumentation|changelog|donate|feedback|report)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                return;
+            if (seen.Add(clean) && terms.Count < 10) terms.Add(clean);
         }
         if (ForegroundWindowOverride == null)
         {
@@ -538,7 +549,7 @@ public static class Actions
                 string trimmed = name.Trim();
                 if (trimmed.Length == 0) continue;
                 string first = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-                if (first.Equals(trimmed, StringComparison.OrdinalIgnoreCase)) AddTerm(first);
+                if (first.Equals(trimmed, StringComparison.OrdinalIgnoreCase)) AddTerm(first, toPrompt: false);
                 else
                 {
                     if (first.Length >= 5) tokens.Add(first);
@@ -727,16 +738,16 @@ public static class Actions
                     if (vsd <= 1) score = 63 + (1 - vsd) * 8;
                 }
             }
-            if (score == 0 && wantPSkel.Length >= 4 && sim >= 0.34 && lenDiff <= 5)
+            if (score == 0 && wantPSkel.Length >= 3 && sim >= 0.34 && lenDiff <= 5)
             {
-                // Voicing/affricate ASR slip (e.g. "chat jubi tea" / "chai-jubi tea" -> "ChatGPT").
+                // Voicing/affricate ASR slip (e.g. "chat jubi tea" -> "ChatGPT"; strict exact 3-consonant match "brief" -> "Brave").
                 string cPSkel = PhoneticSkeleton(c);
-                if (cPSkel.Length >= 4 && Math.Abs(wantPSkel.Length - cPSkel.Length) <= 1 && wantPSkel[0] == cPSkel[0])
-                {
-                    int pd = FuzzyCommands.Distance(wantPSkel, cPSkel);
-                    if (pd == 0 || (pd == 1 && wantPSkel.Length >= 4 && cPSkel.Length >= 4))
-                        score = pd == 0 ? 74 : 64;
-                }
+                bool firstAligned = want[0] == c[0] || (wantPSkel.Length > 0 && cPSkel.Length > 0 && wantPSkel[0] == cPSkel[0]);
+                if (firstAligned && cPSkel.Length == wantPSkel.Length && wantPSkel == cPSkel &&
+                    (wantPSkel.Length >= 4 || (!multiWord && lenDiff <= 1 && want.Length >= 4 && c.Length >= 4)))
+                    score = 74;
+                else if (wantPSkel.Length >= 4 && cPSkel.Length >= 4 && Math.Abs(wantPSkel.Length - cPSkel.Length) <= 1 && firstAligned && FuzzyCommands.Distance(wantPSkel, cPSkel) == 1)
+                    score = 64;
             }
             if (score <= 0) continue;
             if (score > bestScore) { bestScore = score; best = rawCand; tie = false; }
@@ -803,6 +814,38 @@ public static class Actions
         }
     }
 
+    static readonly HashSet<string> NonAppShortcutNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "homepage", "home page", "website", "web site", "documentation", "docs", "manual",
+        "readme", "help", "support", "forum", "wiki", "faq", "changelog", "license",
+        "donate", "about", "release notes", "user guide", "getting started",
+        "reference documentation", "command line", "uninstall"
+    };
+
+    static readonly string[] NonAppShortcutSuffixes =
+    {
+        " on the web", " web site", " website", " documentation", " faq",
+        " support center", " release notes", " howto", " wiki"
+    };
+
+    static readonly string[] NonAppExtensions = { ".txt", ".html", ".htm", ".md", ".pdf", ".chm", ".rtf", ".url" };
+
+    internal static bool IsNonAppStartShortcut(string name, string appId)
+    {
+        string id = (appId ?? "").Trim();
+        if (id.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            id.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return true;
+        foreach (string ext in NonAppExtensions)
+            if (id.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) return true;
+        string norm = CleanName(name ?? "");
+        if (norm.Length == 0) return true;
+        if (NonAppShortcutNames.Contains(norm)) return true;
+        foreach (string suf in NonAppShortcutSuffixes)
+            if (norm.EndsWith(suf, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
     /// <summary>Opens ANY installed Windows app dynamically via StartApps (shell:AppsFolder), App Paths, or Start Menu.</summary>
     public static bool OpenAppDynamic(string query, out string matchedName)
     {
@@ -817,6 +860,7 @@ public static class Actions
         if (want.Length < 2 || want is "new" or "tab" or "page" or "site" or "video" or "game" or "app" or "open" or "add")
             return false;
         bool userAskedUtility = System.Text.RegularExpressions.Regex.IsMatch(want, @"\b(?:add|install|uninstall|remove|update|repair)\b");
+        if (!userAskedUtility && NonAppShortcutNames.Contains(want)) return false;
         if (want.Length == 0) return false;
 
         // Generic "browser" -> focus any already-running browser window instead of alphabetically launching Opera.
@@ -846,7 +890,8 @@ public static class Actions
             string norm = CleanName(app.Name);
             if (norm.Length == 0) continue;
             if (!userAskedUtility &&
-                (norm.StartsWith("add a ", StringComparison.Ordinal) ||
+                (IsNonAppStartShortcut(app.Name, app.AppId) ||
+                 norm.StartsWith("add a ", StringComparison.Ordinal) ||
                  norm.StartsWith("uninstall ", StringComparison.Ordinal) ||
                  norm.StartsWith("install ", StringComparison.Ordinal) ||
                  norm.StartsWith("remove ", StringComparison.Ordinal)))
@@ -863,7 +908,8 @@ public static class Actions
         }
         if (best == null || bestScore < 62)
         {
-            string fuzzyName = ResolveDynamicAppFuzzy(want, apps.Select(a => a.Name));
+            string fuzzyName = ResolveDynamicAppFuzzy(want,
+                apps.Where(a => userAskedUtility || !IsNonAppStartShortcut(a.Name, a.AppId)).Select(a => a.Name));
             if (fuzzyName != null)
             {
                 var found = apps.FirstOrDefault(a => string.Equals(a.Name, fuzzyName, StringComparison.OrdinalIgnoreCase));
@@ -891,6 +937,65 @@ public static class Actions
         return OpenTarget(matchedName);
     }
 
+    internal static bool IsBrowserProcessName(string procOrName)
+    {
+        string p = CleanName(procOrName);
+        if (p.Length == 0) return false;
+        return p is "chrome" or "google chrome" or "msedge" or "edge" or "microsoft edge"
+            or "brave" or "brave browser" or "firefox" or "mozilla firefox"
+            or "helium" or "opera" or "vivaldi" or "arc" or "chromium" or "waterfox" or "librewolf";
+    }
+
+    internal static bool KillAppMatchesProcess(string procName, string mainWindowTitle, string query)
+    {
+        string want = CleanName(query);
+        if (want.Length < 2) return false;
+        string cleanProc = CleanName(procName);
+        if (cleanProc.Length == 0) return false;
+        if (cleanProc == want ||
+            (want.Length >= 4 && cleanProc.Contains(want, StringComparison.Ordinal)) ||
+            (cleanProc.Length >= 4 && want.Contains(cleanProc, StringComparison.Ordinal)))
+            return true;
+        // Never kill a browser process solely because an active tab title mentions a website name (e.g. "Discord", "Snooze").
+        if (IsBrowserProcessName(cleanProc)) return false;
+        string title = CleanName(mainWindowTitle);
+        return want.Length >= 4 && title.Contains(want, StringComparison.Ordinal);
+    }
+
+    internal static List<IntPtr> EnumVisibleBrowserWindows()
+    {
+        var list = new List<IntPtr>();
+        if (ForegroundWindowOverride != null) return list;
+        EnumWindows((h, _) =>
+        {
+            if (IsWindowVisible(h) && IsBrowserWindow(h)) list.Add(h);
+            return list.Count < 16;
+        }, IntPtr.Zero);
+        return list;
+    }
+
+    internal static bool HasRunningNonBrowserApp(string query)
+    {
+        string want = CleanName(query);
+        if (want.Length < 2) return false;
+        int selfPid = Environment.ProcessId;
+        foreach (var proc in Process.GetProcesses())
+        {
+            try
+            {
+                if (proc.Id == selfPid) continue;
+                string pname = (proc.ProcessName ?? "").ToLowerInvariant();
+                if (ProtectedProcesses.Contains(pname) || IsBrowserProcessName(pname)) continue;
+                string title = "";
+                try { title = proc.MainWindowTitle ?? ""; } catch { }
+                if (KillAppMatchesProcess(pname, title, query)) return true;
+            }
+            catch { }
+            finally { try { proc.Dispose(); } catch { } }
+        }
+        return false;
+    }
+
     /// <summary>Closes or force-kills ANY running app by process name or visible window title (zero hardcoding).</summary>
     public static (int count, string matchedName) KillApp(string query, bool force)
     {
@@ -900,7 +1005,8 @@ public static class Actions
         if (want.Length < 2) return (0, "");
 
         var targets = new List<Process>();
-        string matched = "";
+        var matchedNames = new List<string>();
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int selfPid = Environment.ProcessId;
         foreach (var proc in Process.GetProcesses())
         {
@@ -909,15 +1015,11 @@ public static class Actions
                 if (proc.Id == selfPid) { proc.Dispose(); continue; }
                 string pname = (proc.ProcessName ?? "").ToLowerInvariant();
                 if (ProtectedProcesses.Contains(pname)) { proc.Dispose(); continue; }
-                string cleanProc = CleanName(pname);
                 string title = "";
-                try { title = CleanName(proc.MainWindowTitle ?? ""); } catch { }
-                bool hit = cleanProc == want ||
-                           (want.Length >= 4 && (cleanProc.Contains(want, StringComparison.Ordinal) || title.Contains(want, StringComparison.Ordinal))) ||
-                           (cleanProc.Length >= 4 && want.Contains(cleanProc, StringComparison.Ordinal));
-                if (hit)
+                try { title = proc.MainWindowTitle ?? ""; } catch { }
+                if (KillAppMatchesProcess(pname, title, query))
                 {
-                    if (matched.Length == 0) matched = proc.ProcessName;
+                    if (seenNames.Add(proc.ProcessName)) matchedNames.Add(proc.ProcessName);
                     targets.Add(proc);
                 }
                 else proc.Dispose();
@@ -953,6 +1055,7 @@ public static class Actions
             catch { }
             finally { try { proc.Dispose(); } catch { } }
         }
+        string matched = string.Join(", ", matchedNames);
         Program.Log($"KillApp '{query}' force={force} -> {matched} ({closed} proc)");
         return (closed, matched);
     }
@@ -1100,8 +1203,7 @@ public static class Actions
         {
             GetWindowThreadProcessId(h, out uint pid);
             if (pid == 0) return false;
-            string proc = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant();
-            return proc is "chrome" or "msedge" or "brave" or "firefox" or "helium" or "opera" or "vivaldi" or "arc" or "chromium" or "waterfox" or "librewolf";
+            return IsBrowserProcessName(Process.GetProcessById((int)pid).ProcessName);
         }
         catch { return false; }
     }
@@ -1111,8 +1213,8 @@ public static class Actions
         if (h == IntPtr.Zero) return false;
         string proc = ForegroundProcessName(h);
         if (proc.Length == 0) return false;
-        return proc is "chrome" or "msedge" or "brave" or "firefox" or "helium" or "opera" or "vivaldi" or "arc" or "chromium" or "waterfox" or "librewolf"
-            or "spotify" or "discord" or "code" or "slack" or "notion" or "figma" or "electron" or "cursor" or "antigravity" or "windsurf" or "obsidian";
+        return IsBrowserProcessName(proc)
+            || proc is "spotify" or "discord" or "code" or "slack" or "notion" or "figma" or "electron" or "cursor" or "antigravity" or "windsurf" or "obsidian";
     }
 
     internal static Func<string> ClipboardTextOverride;

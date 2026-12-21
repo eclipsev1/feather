@@ -14,7 +14,42 @@ internal static class WhisperServer
     const int Port = 8178;
     const string BaseUrl = "http://127.0.0.1:8178";
     const string DefaultPrompt = "Feather, Ultrafast, ChatGPT, Brave, Chrome, Spotify, Discord, Antigravity, Notepad, Calculator, File Explorer, Settings, Terminal.";
-    static string Prompt
+    static readonly HashSet<string> ContextStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Button", "Close", "Minimize", "Maximize", "Restore", "Back", "Forward", "Refresh", "Reload",
+        "Search", "Settings", "Window", "Menu", "Home", "More", "Share", "Like", "Save", "Open",
+        "File", "Edit", "View", "Help", "Tools", "Tabs", "Page", "New", "Tab", "Cancel", "Submit",
+        "Next", "Prev", "Previous", "Copy", "Paste", "Delete", "Play", "Pause", "Stop", "Mute",
+        "Brave", "Chrome", "Edge", "Firefox", "Microsoft", "Windows", "Google", "Https", "Http",
+        "Com", "Org", "Net", "Address", "Notifications", "Profile", "Account", "Sign", "Login"
+    };
+
+    internal static string ExtractContextTerms(string windowTitle, IReadOnlyList<UiaBridge.ElementInfo> uiElements, int maxTerms = 6)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var terms = new List<string>(maxTerms);
+        void AddFrom(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text) || terms.Count >= maxTerms) return;
+            foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(text, @"\b[A-Z][A-Za-z0-9]{3,20}\b"))
+            {
+                if (terms.Count >= maxTerms) return;
+                string tok = m.Value;
+                if (ContextStopWords.Contains(tok) || System.Text.RegularExpressions.Regex.IsMatch(tok, @"^[0-9A-Fa-f]{6,}$")) continue;
+                if (seen.Add(tok)) terms.Add(tok);
+            }
+        }
+        AddFrom(windowTitle);
+        if (uiElements != null)
+        {
+            int cap = Math.Min(uiElements.Count, 24);
+            for (int i = 0; i < cap && terms.Count < maxTerms; i++)
+                AddFrom(uiElements[i].Name);
+        }
+        return string.Join(", ", terms);
+    }
+
+    internal static string Prompt
     {
         get
         {
@@ -22,11 +57,34 @@ internal static class WhisperServer
                 ? DefaultPrompt
                 : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
             string tabs = UiaBridge.GetOpenBrowserTabTerms();
+            string ctx = "";
+            if (Actions.ForegroundWindowOverride == null)
+            {
+                try
+                {
+                    IntPtr fg = Actions.ForegroundWindow();
+                    var cached = SpeculativeCache.PeekForWindow(fg);
+                    ctx = ExtractContextTerms(Actions.WindowTitle(fg), cached?.elements);
+                }
+                catch { }
+            }
             string extra = Actions.GetDynamicAsrTerms();
-            string tail = string.Join(", ", new[] { tabs, extra }.Where(s => !string.IsNullOrWhiteSpace(s)));
-            if (string.IsNullOrEmpty(tail)) return basePrompt;
-            string combined = basePrompt.TrimEnd('.') + ", " + tail + ".";
-            return combined.Length <= 420 ? combined : combined[..420];
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var parts = new List<string>();
+            int len = 0;
+            foreach (string src in new[] { basePrompt.TrimEnd('.'), tabs, ctx, extra })
+            {
+                if (string.IsNullOrWhiteSpace(src)) continue;
+                foreach (string raw in src.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (raw.Length < 2 || !seen.Add(raw)) continue;
+                    int next = len + (parts.Count > 0 ? 2 : 0) + raw.Length;
+                    if (next > 280) break;
+                    parts.Add(raw);
+                    len = next;
+                }
+            }
+            return parts.Count == 0 ? basePrompt : string.Join(", ", parts) + ".";
         }
     }
 
@@ -113,7 +171,7 @@ internal static class WhisperServer
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 3 -bo 3 -fa -nf -sns -mc 0 -nth 0.60 -et 2.40 -lpt -1.00 --no-timestamps --prompt \"{bootPrompt.Replace("\"", "")}\"",
+                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 1 -bo 1 -fa -nf -sns -mc 0 -nth 0.60 -et 2.40 -lpt -1.00 --no-timestamps --prompt \"{bootPrompt.Replace("\"", "")}\"",
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
@@ -173,7 +231,11 @@ internal static class WhisperServer
         catch { return false; }
     }
 
-    internal static string TryTranscribe(byte[] wavBytes)
+    internal sealed record WhisperResult(string Text, double AvgLogProb, double NoSpeechProb, double MinWordProb, int WordCount, double DurationSec);
+
+    internal static string TryTranscribe(byte[] wavBytes) => TryTranscribeDetailed(wavBytes)?.Text;
+
+    internal static WhisperResult TryTranscribeDetailed(byte[] wavBytes)
     {
         if (wavBytes == null || wavBytes.Length < 44 || !IsAvailable) return null;
         if (!IsReady && !EnsureRunning()) return null;
@@ -184,7 +246,7 @@ internal static class WhisperServer
             audio.Headers.ContentType = MediaTypeHeaderValue.Parse("audio/wav");
             form.Add(audio, "file", "audio.wav");
             form.Add(new StringContent("0.0"), "temperature");
-            form.Add(new StringContent("json"), "response_format");
+            form.Add(new StringContent("verbose_json"), "response_format");
             form.Add(new StringContent("en"), "language");
             form.Add(new StringContent(Prompt), "prompt");
             using var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + "/inference") { Content = form };
@@ -196,8 +258,35 @@ internal static class WhisperServer
             }
             using var stream = resp.Content.ReadAsStream();
             using var doc = JsonDocument.Parse(stream);
-            if (doc.RootElement.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
-                return t.GetString()?.Trim();
+            var root = doc.RootElement;
+            string text = root.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String ? (t.GetString()?.Trim() ?? "") : "";
+            double duration = root.TryGetProperty("duration", out var dur) && dur.TryGetDouble(out double d) ? d : 0;
+            double avgLp = 0, noSpeech = 0, minWp = 1.0;
+            int segCount = 0;
+            bool sawWord = false;
+            if (root.TryGetProperty("segments", out var segs) && segs.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var seg in segs.EnumerateArray())
+                {
+                    if (seg.TryGetProperty("avg_logprob", out var lp) && lp.TryGetDouble(out double lpv)) { avgLp += lpv; segCount++; }
+                    if (seg.TryGetProperty("no_speech_prob", out var ns) && ns.TryGetDouble(out double nsv)) noSpeech = Math.Max(noSpeech, nsv);
+                    if (seg.TryGetProperty("words", out var words) && words.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var wd in words.EnumerateArray())
+                        {
+                            if (wd.TryGetProperty("probability", out var wp) && wp.TryGetDouble(out double wpv))
+                            {
+                                sawWord = true;
+                                if (wpv < minWp) minWp = wpv;
+                            }
+                        }
+                    }
+                }
+            }
+            if (segCount > 0) avgLp /= segCount;
+            if (!sawWord) minWp = -1;
+            int wc = string.IsNullOrWhiteSpace(text) ? 0 : text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+            return new WhisperResult(text, avgLp, noSpeech, minWp, wc, duration);
         }
         catch (Exception ex)
         {
@@ -205,6 +294,21 @@ internal static class WhisperServer
             lock (ProcLock) { ready = false; }
         }
         return null;
+    }
+
+    internal static (string text, string reason) SelectWhisperOrParakeet(WhisperResult w, string parakeetText)
+    {
+        if (w == null) return (parakeetText ?? "", "whisper-null");
+        string p = (parakeetText ?? "").Trim();
+        int pWords = p.Length == 0 ? 0 : p.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        if (w.NoSpeechProb >= 0.70)
+            return (pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p) ? p : "", $"nsp={w.NoSpeechProb:0.00}");
+        // Runaway monologue hallucination on short audio (e.g. 17 words in 2-3 s while Parakeet heard <=5 words).
+        if (w.DurationSec > 0 && w.DurationSec <= 4.5 && w.WordCount > Math.Max(12, pWords * 2 + 5))
+            return (pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p) ? p : "", $"runaway({w.WordCount}w/{w.DurationSec:0.1}s vs p={pWords}w)");
+        if (w.AvgLogProb < -0.75 && pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p))
+            return (p, $"low-alp({w.AvgLogProb:0.00})");
+        return (w.Text ?? "", "whisper");
     }
 
     static void MarkFail(string err)

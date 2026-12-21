@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Drawing.Imaging;
 
 namespace Lightning;
 
@@ -52,23 +53,38 @@ internal static class ClickAccuracy
         return tight < 0.012;
     }
 
-    static double RegionMeanAbsDiff(Bitmap a, Bitmap b, int cx, int cy, int half)
+    static unsafe double RegionMeanAbsDiff(Bitmap a, Bitmap b, int cx, int cy, int half)
     {
         var r = Rectangle.Intersect(new Rectangle(cx - half, cy - half, half * 2, half * 2), new Rectangle(0, 0, a.Width, a.Height));
         if (r.Width < 8 || r.Height < 8) return 1.0;
-        int step = Math.Max(1, r.Width / 24);
-        long sum = 0;
-        int n = 0;
-        for (int y = r.Top; y < r.Bottom; y += step)
+        try
         {
-            for (int x = r.Left; x < r.Right; x += step)
+            var bdA = a.LockBits(r, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            var bdB = b.LockBits(r, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                var p1 = a.GetPixel(x, y);
-                var p2 = b.GetPixel(x, y);
-                sum += Math.Abs(p1.R - p2.R) + Math.Abs(p1.G - p2.G) + Math.Abs(p1.B - p2.B);
-                n += 3;
+                int step = Math.Max(1, r.Width / 24);
+                long sum = 0;
+                int n = 0;
+                for (int y = 0; y < r.Height; y += step)
+                {
+                    byte* pA = (byte*)bdA.Scan0 + y * bdA.Stride;
+                    byte* pB = (byte*)bdB.Scan0 + y * bdB.Stride;
+                    for (int x = 0; x < r.Width; x += step)
+                    {
+                        int o = x * 4;
+                        sum += Math.Abs(pA[o] - pB[o]) + Math.Abs(pA[o + 1] - pB[o + 1]) + Math.Abs(pA[o + 2] - pB[o + 2]);
+                        n += 3;
+                    }
+                }
+                return n > 0 ? sum / (255.0 * n) : 0.0;
+            }
+            finally
+            {
+                a.UnlockBits(bdA);
+                b.UnlockBits(bdB);
             }
         }
-        return n > 0 ? sum / (255.0 * n) : 0.0;
+        catch { return 0.0; }
     }
 }
