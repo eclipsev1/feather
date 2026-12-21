@@ -6,6 +6,13 @@ bench/
 *.user
 *.suo
 *.log
+*.key
+*.key.off
+config.json
+*.gguf
+*.safetensors
+*.onnx
+*.bin
 NUL
 HANDOFF.md
 plan.md

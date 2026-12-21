@@ -154,7 +154,7 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
             }
         }
 
-        // Smooth ambient screen-corner aura: whisper-soft cyan when working, warm molten gold in Lightning Mode.
+        // Smooth ambient screen-corner aura: whisper-soft cyan when working, cyan-to-violet-to-gold gradient in Ultrafast mode.
         float targetAlpha = fast
             ? Math.Clamp(68f + 16f * wave + 38f * pulse, 0f, 128f)
             : active
@@ -190,11 +190,11 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
     {
         var screen = Screen.FromControl(owner).Bounds;
         int side = Math.Min(owner.DeviceDpi * 3, Math.Min(screen.Width, screen.Height) / 3);
-        Color center = fast ? Color.FromArgb(255, 204, 82) : Color.FromArgb(99, 212, 250);
-        Color surround = fast ? Color.FromArgb(0, 255, 176, 42) : Color.FromArgb(0, 71, 136, 247);
         foreach (bool right in new[] { false, true })
         foreach (bool bottom in new[] { false, true })
         {
+            Color center = !fast ? Color.FromArgb(99, 212, 250) : (right ? (bottom ? Color.FromArgb(255, 198, 92) : Color.FromArgb(192, 132, 252)) : Color.FromArgb(88, 214, 255));
+            Color surround = !fast ? Color.FromArgb(0, 71, 136, 247) : (right ? (bottom ? Color.FromArgb(0, 245, 158, 11) : Color.FromArgb(0, 139, 92, 246)) : Color.FromArgb(0, 56, 189, 248));
             var corner = new LayerWindow();
             corners.Add(corner);
             var bounds = new Rectangle(right ? screen.Right - side : screen.Left,

@@ -63,7 +63,17 @@ internal static class CanvasSkill
             overlay = "screen text moved " + move.Groups[1].Value.ToLowerInvariant();
             return true;
         }
-        if (Regex.IsMatch(input, @"^(?:erase|remove|delete)\s+(?:that|it|the\s+text|the\s+last\s+thing)$", Rx))
+        var annotate = Regex.Match(input, @"^(?:annotate|label)\s+(?:this|here|it)(?:\s+(?:as|with))?\s+(.+)$", Rx);
+        if (annotate.Success)
+        {
+            if (board == null) { reply = "On-screen annotations aren't available."; return true; }
+            var c = Actions.Cursor();
+            board.ShowAnnotation(annotate.Groups[1].Value.Trim(), c.X, c.Y, withArrow: true);
+            reply = "";
+            overlay = "annotated";
+            return true;
+        }
+        if (Regex.IsMatch(input, @"^(?:erase|remove|delete)\s+(?:that|it|the\s+text|the\s+last\s+thing|the\s+arrow|the\s+circle|the\s+annotation|the\s+drawing)$", Rx))
         {
             board?.EraseLast();
             reply = "";
@@ -90,11 +100,22 @@ internal static class CanvasSkill
             string shape = draw.Groups[1].Value.ToLowerInvariant();
             if (shape == "tick") shape = "check";
             if (shape == "x") shape = "cross";
-            string color = draw.Groups[2].Success ? draw.Groups[2].Value : "gold";
+            string color = draw.Groups[2].Success ? draw.Groups[2].Value : "blue";
             bool marker = Regex.IsMatch(input, @"\bmarker\b|\bmark\b", Rx);
             board?.DrawShape(shape, color, marker);
             reply = "";
             overlay = "drew " + shape;
+            return true;
+        }
+        var quickShape = Regex.Match(input, @"^(circle|underline|box|arrow|highlight)\s+(?:this|here|that|it)$", Rx);
+        if (quickShape.Success)
+        {
+            string s = quickShape.Groups[1].Value.ToLowerInvariant();
+            bool marker = s == "highlight";
+            if (marker) s = "underline";
+            board?.DrawShape(s, "blue", marker);
+            reply = "";
+            overlay = "drew " + s;
             return true;
         }
         return false;

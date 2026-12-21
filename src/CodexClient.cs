@@ -19,15 +19,23 @@ internal static class CodexClient
         "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external",
         "browser_use_full_cdp_access", "computer_use", "in_app_browser", "image_generation",
         "view_image", "multi_agent", "multi_agent_v2", "memories", "hooks", "goals",
-        "request_permissions_tool", "web_search_request", "web_search_cached",
-        "standalone_web_search", "tool_search", "tool_suggest", "js_repl", "code_mode",
+        "request_permissions_tool", "tool_search", "tool_suggest", "js_repl", "code_mode",
         "sleep_tool", "skill_mcp_dependency_install"
     ];
 
     static readonly HashSet<string> AllowedItems = new(StringComparer.Ordinal)
     {
-        "userMessage", "agentMessage", "reasoning", "plan", "contextCompaction"
+        "userMessage", "agentMessage", "reasoning", "plan", "contextCompaction", "webSearch"
     };
+
+    static string WebSearchMode
+    {
+        get
+        {
+            string m = (Environment.GetEnvironmentVariable("FEATHER_CODEX_WEB_SEARCH") ?? "").Trim().ToLowerInvariant();
+            return m is "live" or "indexed" or "disabled" ? m : "cached";
+        }
+    }
 
     static readonly Regex SafeKeyRx = new(@"^[A-Za-z0-9_-]+$", RegexOptions.Compiled);
     static readonly HashSet<string> EnvKeep = new(StringComparer.OrdinalIgnoreCase)
@@ -44,13 +52,17 @@ internal static class CodexClient
     static readonly Queue<string> StderrTail = new();
     static readonly object StderrGate = new();
     static readonly object SessionGate = new();
-    const int MaxSessionTurns = 12;
-    const long SessionIdleTimeoutMs = 90_000;
-    static string sessionThreadId = "";
-    static string sessionSystem = "";
-    static string sessionModel = "";
-    static int sessionTurns;
-    static long sessionLastUsedTick;
+    const int MaxSessionTurns = 24;
+    const long SessionIdleTimeoutMs = 300_000;
+    const int MaxThreadSlots = 3;
+    sealed class ThreadSlot
+    {
+        public string ThreadId = "";
+        public int Turns;
+        public long LastUsedTick;
+    }
+    static readonly Dictionary<string, ThreadSlot> ThreadPool = new(StringComparer.Ordinal);
+    static volatile bool modelFallbackToDefault;
     static Process proc;
     static StreamWriter stdin;
     static Task readerTask;
@@ -159,15 +171,12 @@ internal static class CodexClient
         return outEnv;
     }
 
-    internal static void ResetSession()
+    internal static void ResetSession(string slotKey = null)
     {
         lock (SessionGate)
         {
-            sessionThreadId = "";
-            sessionSystem = "";
-            sessionModel = "";
-            sessionTurns = 0;
-            sessionLastUsedTick = 0;
+            if (slotKey == null) ThreadPool.Clear();
+            else ThreadPool.Remove(slotKey);
         }
     }
 
@@ -196,20 +205,32 @@ internal static class CodexClient
                 return ("", 0);
             }
 
-            string chosenModel = ActiveModel.Length > 0 ? ActiveModel : resolvedModel;
+            string chosenModel = modelFallbackToDefault ? "" : (ActiveModel.Length > 0 ? ActiveModel : resolvedModel);
+            string searchHint = WebSearchMode != "disabled"
+                ? " Read-only web search is enabled — use it to identify unfamiliar creators, games, products, or URLs instead of guessing."
+                : " You have no tools enabled.";
             string effectiveSystem = jsonFormat
-                ? system + "\nYou have no tools enabled. Reply directly with ONLY the requested single-line JSON object."
-                : system + "\nYou have no tools enabled. Reply directly in plain natural English.";
+                ? system + searchHint + " Reply directly with ONLY the requested single-line JSON object."
+                : system + searchHint + " Reply directly in plain natural English.";
+            string slotKey = effectiveSystem + "\0" + chosenModel;
+            int slotTurns = 1;
             lock (SessionGate)
             {
-                bool fresh = Environment.TickCount64 - sessionLastUsedTick < SessionIdleTimeoutMs;
-                if (fresh && sessionThreadId.Length > 0 && sessionTurns < MaxSessionTurns &&
-                    sessionSystem == effectiveSystem && sessionModel == chosenModel)
+                if (ThreadPool.TryGetValue(slotKey, out var slot))
                 {
-                    threadId = sessionThreadId;
-                    sessionTurns++;
-                    sessionLastUsedTick = Environment.TickCount64;
-                    reused = true;
+                    bool fresh = Environment.TickCount64 - slot.LastUsedTick < SessionIdleTimeoutMs;
+                    if (fresh && slot.ThreadId.Length > 0 && slot.Turns < MaxSessionTurns)
+                    {
+                        threadId = slot.ThreadId;
+                        slot.Turns++;
+                        slot.LastUsedTick = Environment.TickCount64;
+                        slotTurns = slot.Turns;
+                        reused = true;
+                    }
+                    else
+                    {
+                        ThreadPool.Remove(slotKey);
+                    }
                 }
             }
 
@@ -222,7 +243,7 @@ internal static class CodexClient
                     ["sandbox"] = "read-only",
                     ["approvalPolicy"] = "never",
                     ["ephemeral"] = true,
-                    ["config"] = new Dictionary<string, object> { ["web_search"] = "disabled" },
+                    ["config"] = new Dictionary<string, object> { ["web_search"] = WebSearchMode },
                     ["serviceName"] = "feather",
                     ["cwd"] = workdir
                 };
@@ -235,11 +256,12 @@ internal static class CodexClient
                 if (threadId.Length == 0) throw new InvalidDataException("empty thread id");
                 lock (SessionGate)
                 {
-                    sessionThreadId = threadId;
-                    sessionSystem = effectiveSystem;
-                    sessionModel = chosenModel;
-                    sessionTurns = 1;
-                    sessionLastUsedTick = Environment.TickCount64;
+                    if (ThreadPool.Count >= MaxThreadSlots && !ThreadPool.ContainsKey(slotKey))
+                    {
+                        string oldest = ThreadPool.OrderBy(kv => kv.Value.LastUsedTick).First().Key;
+                        ThreadPool.Remove(oldest);
+                    }
+                    ThreadPool[slotKey] = new ThreadSlot { ThreadId = threadId, Turns = 1, LastUsedTick = Environment.TickCount64 };
                 }
             }
 
@@ -331,13 +353,13 @@ internal static class CodexClient
                         }
                         string answer = sb.ToString().Trim();
                         double ms = sw.Elapsed.TotalMilliseconds;
-                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, effort={Effort}, ttft={(ttftMs >= 0 ? $"{ttftMs:0}" : "?")} total={ms:0} ms, cached={cachedTok}/{inTok} out={outTok}{(reused ? " reused" : "")})");
-                        if (inTok > 30_000 || (inTok > 22_000 && !AgentLoop.IsRunning)) ResetSession();
+                        Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, effort={Effort}, ttft={(ttftMs >= 0 ? $"{ttftMs:0}" : "?")} total={ms:0} ms, cached={cachedTok}/{inTok} out={outTok} turn={slotTurns}{(reused ? " reused" : "")})");
+                        if (inTok > 30_000 || (inTok > 22_000 && !AgentLoop.IsRunning)) ResetSession(slotKey);
                         return (answer, ms);
                     }
                 }
             }
-            ResetSession();
+            ResetSession(slotKey);
             return ("", 0);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -346,6 +368,14 @@ internal static class CodexClient
         }
         catch (Exception ex)
         {
+            if (!modelFallbackToDefault && (ex.Message.Contains("model_not_found", StringComparison.OrdinalIgnoreCase) ||
+                ex.Message.Contains("model_not_in_accessible_catalog", StringComparison.OrdinalIgnoreCase)))
+            {
+                modelFallbackToDefault = true;
+                ResetSession();
+                Program.Log("codex planner: requested model unavailable in catalog; falling back to CLI default model");
+                return ("", 0);
+            }
             ResetSession();
             Program.Log("codex planner fallback: " + ex.Message);
             if (ex is IOException or InvalidDataException) ResetClient();
@@ -400,6 +430,7 @@ internal static class CodexClient
 
             var p = Process.Start(psi);
             if (p == null) return false;
+            JobObject.Assign(p);
             proc = p;
             stdin = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
             readerTask = Task.Run(() => ReadLoop(p.StandardOutput));
@@ -502,7 +533,7 @@ internal static class CodexClient
         var args = new List<string> { "app-server" };
         args.AddRange(flags);
         args.Add("-c");
-        args.Add("web_search=\"disabled\"");
+        args.Add($"web_search=\"{WebSearchMode}\"");
         foreach (string m in disabledMcps)
         {
             args.Add("-c");

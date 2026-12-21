@@ -78,7 +78,7 @@ public sealed class Launcher : Form
         StyleCheck(screenBox, "Live screen awareness", 292, false, v => ScreenShareChanged?.Invoke(v));
         StyleCheck(audioBox, "Listen to system audio (context only)", 318, false, v => ComputerAudioChanged?.Invoke(v));
         StyleCheck(speakBox, "Voice replies (off = HUD card only)", 344, false, v => SpeakChanged?.Invoke(v));
-        StyleCheck(fastBox, "Lightning mode", 370, false, v => LightningChanged?.Invoke(v));
+        StyleCheck(fastBox, "Ultrafast mode", 370, false, v => LightningChanged?.Invoke(v));
         StyleCheck(duplexBox, "Experimental duplex audio", 396, false, v => DuplexChanged?.Invoke(v));
 
         var prompt = new Label { Text = "COMMAND", ForeColor = Color.FromArgb(148, 163, 184), Location = new Point(24, 434), AutoSize = true, Font = new Font("Segoe UI Semibold", 8f) };
@@ -192,7 +192,7 @@ public sealed class Launcher : Form
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(BackColor);
-        string label = current.Busy ? "Working" : current.Speaking ? "Speaking" : current.Fast ? "Lightning" : current.Mic switch
+        string label = current.Busy ? "Working" : current.Speaking ? "Speaking" : current.Fast ? "Ultrafast" : current.Mic switch
         {
             MicState.Listening => "Listening", MicState.Paused => "Paused", MicState.Unavailable => "Mic off", _ => "Starting"
         };

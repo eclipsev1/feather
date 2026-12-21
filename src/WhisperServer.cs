@@ -13,7 +13,7 @@ internal static class WhisperServer
 {
     const int Port = 8178;
     const string BaseUrl = "http://127.0.0.1:8178";
-    const string DefaultPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, open, click on, close, type, scroll down, scroll up, new tab, close tab, next tab, previous tab, refresh, go back, pause, resume, mute, unmute, volume, percent, skip, seek, rewind, fast forward, full screen, address bar, stop working, lightning mode.";
+    const string DefaultPrompt = "Feather, Brave, Chrome, Spotify, Discord, Antigravity, Notepad, Calculator, File Explorer, Settings, Terminal.";
     static string Prompt
     {
         get
@@ -30,7 +30,7 @@ internal static class WhisperServer
 
     static readonly HttpClient Http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
-        Timeout = TimeSpan.FromSeconds(8),
+        Timeout = TimeSpan.FromMilliseconds(3500),
     };
     static readonly object ProcLock = new();
     static Process proc;
@@ -107,10 +107,11 @@ internal static class WhisperServer
             {
                 // If an external whisper-server is already up on the port, reuse it cleanly.
                 if (Probe()) { ready = true; return true; }
+                string bootPrompt = Prompt;
                 var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 1 -bo 1 -nf -sns -mc 0 --no-timestamps --carry-initial-prompt --prompt \"{Prompt.Replace("\"", "")}\"",
+                    Arguments = $"-m \"{modelPath}\" --host 127.0.0.1 --port {Port} -l en -t 4 -bs 1 -bo 1 -fa -nf -sns -mc 0 -nth 0.60 -et 2.40 -lpt -1.00 --no-timestamps --prompt \"{bootPrompt.Replace("\"", "")}\"",
                     WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
@@ -119,6 +120,8 @@ internal static class WhisperServer
                 };
                 var p = Process.Start(psi);
                 if (p == null) { MarkFail("Process.Start returned null"); return false; }
+                JobObject.Assign(p);
+                Program.Log($"WhisperServer boot prompt len={bootPrompt.Length}");
                 p.OutputDataReceived += (_, _) => { };
                 p.ErrorDataReceived += (_, e) =>
                 {

@@ -37,9 +37,14 @@ public sealed class Voice : IDisposable
             mic.Start(false, () => false);
             if (computerAudio)
             {
+                EchoMonitor.StopStandalone();
                 playback = new SoundFeed(loopback: true);
                 Attach(playback, true);
                 playback.Start(true, () => Muted);
+            }
+            else
+            {
+                EchoMonitor.StartStandalone();
             }
             Listening = true;
             Status = computerAudio ? "Mic + computer audio" : "Mic on";
@@ -125,6 +130,7 @@ public sealed class Voice : IDisposable
         var oldMic = mic;
         var oldPlayback = playback;
         mic = playback = null;
+        EchoMonitor.StopStandalone();
         previous = partial = "";
         StopSpeaking();
         var disposals = new List<Task>();

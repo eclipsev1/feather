@@ -325,6 +325,12 @@ internal static class VisualTileReader
             shiftedCells[i] = new Rectangle(c.X - layout.FrameX, c.Y - layout.FrameY, c.Width, c.Height);
         }
         var shifted = new GridLayout(shiftedCells, 0, 0, layout.FrameW, layout.FrameH, layout.BgR, layout.BgG, layout.BgB);
+        var fastBoard = TryReadCellsFastFromColors(roiShot, shifted);
+        if (fastBoard != null)
+        {
+            LastFailure = "";
+            return fastBoard;
+        }
         if (!VerifyLayoutStillPresent(roiShot, shifted)) { LastFailure = "roi-moved"; return null; }
         var board = await ReadCellsAsync(roiShot, shifted, ct).ConfigureAwait(false);
         if (board == null) return null;
@@ -333,6 +339,57 @@ internal static class VisualTileReader
         if (nonZero < 2) { LastFailure = $"few-tiles({nonZero})"; return null; }
         LastFailure = "";
         return board;
+    }
+
+    // Ultra-fast (~0.03 ms) 16-cell rim color reader using the exact strict <=8 RGB cache once board colors are learned.
+    // Returns null immediately on any uncached color or mid-slide disagreement so full ReadCellsAsync handles it safely.
+    static int[] TryReadCellsFastFromColors(Bitmap shot, GridLayout layout)
+    {
+        lock (CacheGate) { if (ColorCache.Count < 2) return null; }
+        try
+        {
+            var roi = Rectangle.Intersect(
+                new Rectangle(layout.FrameX, layout.FrameY, layout.FrameW, layout.FrameH),
+                new Rectangle(0, 0, shot.Width, shot.Height));
+            if (roi.Width < 32 || roi.Height < 32) return null;
+            var board = new int[16];
+            int nonZero = 0;
+            var bd = shot.LockBits(roi, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int stride = bd.Stride;
+                int bytes = stride * roi.Height;
+                byte[] px = new byte[bytes];
+                System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, px, 0, bytes);
+                for (int i = 0; i < 16; i++)
+                {
+                    var c = layout.Cells[i];
+                    int x0 = c.X - roi.X, y0 = c.Y - roi.Y;
+                    int x1 = Math.Clamp(x0 + c.Width / 5, 0, roi.Width - 1);
+                    int x2 = Math.Clamp(x0 + (c.Width * 4) / 5, 0, roi.Width - 1);
+                    int xc = Math.Clamp(x0 + c.Width / 2, 0, roi.Width - 1);
+                    int y1 = Math.Clamp(y0 + c.Height / 5, 0, roi.Height - 1);
+                    int yc = Math.Clamp(y0 + c.Height / 2, 0, roi.Height - 1);
+                    int o1 = yc * stride + x1 * 4, o2 = yc * stride + x2 * 4, o3 = y1 * stride + xc * 4;
+                    int r1 = px[o1 + 2], g1 = px[o1 + 1], b1 = px[o1];
+                    int r2 = px[o2 + 2], g2 = px[o2 + 1], b2 = px[o2];
+                    int r3 = px[o3 + 2], g3 = px[o3 + 1], b3 = px[o3];
+                    if ((r1 - r2) * (r1 - r2) + (g1 - g2) * (g1 - g2) + (b1 - b2) * (b1 - b2) > 8 * 8 ||
+                        (r1 - r3) * (r1 - r3) + (g1 - g3) * (g1 - g3) + (b1 - b3) * (b1 - b3) > 8 * 8)
+                        return null; // Mid-slide or text edge — fall back to full ReadCellsAsync.
+                    int r = (r1 + r2 + r3) / 3, g = (g1 + g2 + g3) / 3, b = (b1 + b2 + b3) / 3;
+                    int dbg = (r - layout.BgR) * (r - layout.BgR) + (g - layout.BgG) * (g - layout.BgG) + (b - layout.BgB) * (b - layout.BgB);
+                    if (dbg <= 14 * 14) { board[i] = 0; continue; }
+                    int v = LookupColor(r, g, b);
+                    if (v == 0) return null; // Unseen tile value (e.g. new 512) — learn via OCR.
+                    board[i] = v;
+                    nonZero++;
+                }
+            }
+            finally { shot.UnlockBits(bd); }
+            return nonZero >= 2 ? board : null;
+        }
+        catch { return null; }
     }
 
     static async Task<int[]> ReadCellsAsync(Bitmap shot, GridLayout layout, CancellationToken ct)
@@ -418,8 +475,16 @@ internal static class VisualTileReader
                     if (!ValidTiles.Contains(val))
                     {
                         var it = unknowns[u];
-                        LastFailure = $"bad-val({val} c={it.Index} rgb={it.R},{it.G},{it.B} fg={it.Fg:0.00} box={it.Bw}x{it.Bh} raw='{rawWords}')";
-                        return null;
+                        int pal = MatchClassicTileColor(it.R, it.G, it.B);
+                        if (pal > 0)
+                        {
+                            val = pal;
+                        }
+                        else
+                        {
+                            LastFailure = $"bad-val({val} c={it.Index} rgb={it.R},{it.G},{it.B} fg={it.Fg:0.00} box={it.Bw}x{it.Bh} raw='{rawWords}')";
+                            return null;
+                        }
                     }
                     board[unknowns[u].Index] = val;
                     RememberColor(unknowns[u].R, unknowns[u].G, unknowns[u].B, val);
@@ -431,6 +496,25 @@ internal static class VisualTileReader
         {
             foreach (var u in unknowns) u.Glyph?.Dispose();
         }
+    }
+
+    static readonly (int R, int G, int B, int Val)[] Classic2048Palette =
+    [
+        (238, 228, 218, 2), (237, 224, 200, 4), (242, 177, 121, 8), (245, 149, 99, 16),
+        (246, 124, 95, 32), (246, 94, 59, 64), (237, 207, 114, 128), (237, 204, 97, 256),
+        (237, 200, 80, 512), (237, 197, 63, 1024), (237, 194, 46, 2048),
+    ];
+
+    internal static int MatchClassicTileColor(int r, int g, int b)
+    {
+        int bestVal = 0, bestD2 = 12 * 12 + 1;
+        foreach (var (pr, pg, pb, pv) in Classic2048Palette)
+        {
+            int dr = r - pr, dg = g - pg, db = b - pb;
+            int d2 = dr * dr + dg * dg + db * db;
+            if (d2 < bestD2) { bestD2 = d2; bestVal = pv; }
+        }
+        return bestVal;
     }
 
     static (int R, int G, int B) SampleRingMedian(byte[] pixels, int stride, int w, int h, Rectangle cell)

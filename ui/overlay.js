@@ -25,7 +25,7 @@ function cornerLight(){
       const pool=Math.exp(-3.6*(u*u+v*v));
       const alpha=(47*edge+12*pool)*(1-u**4)*(1-v**4);
       const dust=(rand()+rand()-1)*3.7*Math.min(1,alpha*.3);
-      pixels[i]=255; pixels[i+1]=191+22*edge; pixels[i+2]=101+31*edge;
+      pixels[i]=Math.round(92+163*u); pixels[i+1]=Math.round(212-72*u+26*edge); pixels[i+2]=Math.round(255-125*u+18*v);
       pixels[i+3]=Math.floor(alpha+dust+rand());
     }
   }
@@ -40,7 +40,7 @@ function play(target,frames,ms){
   if(!reduced()&&frames.length)target.animate(frames,{duration:ms,easing:'cubic-bezier(.23,.68,.24,1)'});
 }
 function currentLabel(){
-  return model.action||(model.lightning&&model.state==='listening'?'Lightning':profiles[model.state][0]);
+  return model.action||(model.lightning&&model.state==='listening'?'Ultrafast':profiles[model.state][0]);
 }
 function setSpeedMode(enabled){
   const fast=Boolean(enabled);
@@ -49,6 +49,7 @@ function setSpeedMode(enabled){
   body.classList.toggle('gold',fast);
   statusLabel.textContent=currentLabel();
   layout();
+  wakeMotion();
   play($('pulse'),fast?[{opacity:0,scale:.5},{opacity:.85,scale:1.1,offset:.34},{opacity:0,scale:1.65}]:[],780);
   play($('sun'),fast?[{opacity:0},{opacity:.98,offset:.46},{opacity:.67}]:[],1180);
   play(orb,fast?[{scale:1},{scale:.95,offset:.14},{scale:1.1,offset:.44},{scale:1}]:[],560);
@@ -58,8 +59,8 @@ function setSpeedMode(enabled){
 function setTranscript(text,isFinal=true){
   if(!isFinal)return;
   const s=String(text??'').toLowerCase().replace(/[’']/g,'').replace(/[^a-z0-9]+/g,' ').trim();
-  const slower=/\b(?:slow (?:it )?down|go slow(?:er)?|normal (?:mode|speed)|standard (?:mode|speed)|regular speed|(?:turn |switch )?(?:off|disable|stop|cancel|exit|end) lightning|lightning(?: mode)? off|back to normal|no more lightning)\b/;
-  const faster=/\b(?:go (?:even )?(?:faster|fastest|lightning|fast)|(?:do|make|run|work|move) (?:it |this )?(?:even )?faster|as fast as (?:you can|possible)|speed (?:it )?up|lightning (?:mode|on)|(?:enable|activate|turn on) lightning|fastest mode)\b|^(?:faster|fastest|lightning)(?: please)?$/;
+  const slower=/\b(?:slow (?:it )?down|go slow(?:er)?|normal (?:mode|speed)|standard (?:mode|speed)|regular speed|(?:turn |switch )?(?:off|disable|stop|cancel|exit|end) (?:lightning|ultrafast|ultra fast)|(?:lightning|ultrafast|ultra fast)(?: mode)? off|back to normal|no more (?:lightning|ultrafast|ultra fast))\b/;
+  const faster=/\b(?:go (?:even )?(?:faster|fastest|lightning|ultrafast|ultra fast|fast)|(?:do|make|run|work|move) (?:it |this )?(?:even )?faster|as fast as (?:you can|possible)|speed (?:it )?up|(?:lightning|ultrafast|ultra fast) (?:mode|on)|(?:enable|activate|turn on) (?:lightning|ultrafast|ultra fast)|fastest mode)\b|^(?:faster|fastest|lightning|ultrafast|ultra fast)(?: please)?$/;
   let choice;
   for(const part of s.split(/\b(?:then|actually|instead|but)\b/)){
     if(/\b(?:dont|never|do not|not)\b/.test(part))continue;
@@ -69,7 +70,7 @@ function setTranscript(text,isFinal=true){
   if(choice!==undefined)setSpeedMode(choice);
   return choice;
 }
-function setAudioLevel(level){model.level=clamp(Number(level)||0)}
+function setAudioLevel(level){model.level=clamp(Number(level)||0);if(model.level>0.01)wakeMotion();}
 const ruler=document.createElement('canvas').getContext('2d');
 ruler.font='600 12.25px "Segoe UI Semibold","Segoe UI",system-ui,sans-serif';
 let position={x:.5,y:.5},width=172;
@@ -98,6 +99,7 @@ function setState(value){
   statusLabel.textContent=currentLabel();
   if(resting){setAudioLevel(0);closeEntry()}
   layout();
+  wakeMotion();
   if(changed){
     play(statusLabel,[{opacity:.28,transform:'translateY(2px)'},{opacity:1,transform:'translateY(0)'}],180);
     if(state==='interrupted')play(orb,[{scale:.92},{scale:1}],155);

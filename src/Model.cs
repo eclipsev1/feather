@@ -13,7 +13,8 @@ public static class Model
     static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(25) };
     static readonly HttpClient ExtHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
-        { Timeout = TimeSpan.FromSeconds(10) };
+        { Timeout = TimeSpan.FromSeconds(22) };
+    internal readonly record struct ChatTurn(string User, string Assistant);
     const string DefaultNvidiaUrl = "https://integrate.api.nvidia.com/v1/chat/completions";
     const string DefaultNvidiaModel = "nvidia/nemotron-3.5-super-vl-120b-a12b";
     static long externalCooldownUntil;
@@ -118,10 +119,11 @@ public static class Model
         if (!Online || string.IsNullOrEmpty(VisionModel)) return null;
         var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
         int W = Math.Max(1, vs.Width), H = Math.Max(1, vs.Height);
-        // Stage 1: coarse locate at 1280 px (much sharper small text than 896 px).
+        // Stage 1: coarse locate at 1280 px (reuses ClickPrewarm KV-warmed JPEG bytes for ~17-50 ms prefix hit).
+        byte[] stage1Jpeg = ClickPrewarm.GetMatchingWarmJpeg(screen) ?? LiveContext.EncodeJpeg(screen, 1280, 78);
         var coarse = await QueryPointAsync(
             $"Locate the center of \"{target}\" on this screen. Return JSON: {{\"point\": [x, y]}} using 0-1000 normalized coordinates.",
-            LiveContext.EncodeJpeg(screen, 1280, 78), target, ct).ConfigureAwait(false);
+            stage1Jpeg, target, ct).ConfigureAwait(false);
         if (coarse == null) return null;
         int px = vs.Left + (int)Math.Round(coarse.Value.nx * W / 1000.0);
         int py = vs.Top + (int)Math.Round(coarse.Value.ny * H / 1000.0);
@@ -189,6 +191,20 @@ public static class Model
         catch { return null; }
     }
 
+    /// <summary>Evicts loaded Ollama vision model from VRAM when an external CLI planner is primary.</summary>
+    public static async Task UnloadVisionAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            if (!Online || string.IsNullOrEmpty(VisionModel)) return;
+            var body = new { model = VisionModel, keep_alive = 0, messages = Array.Empty<object>() };
+            using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+            using var resp = await Http.PostAsync(Base + "/api/chat", content, ct).ConfigureAwait(false);
+            Program.Log($"Model evicted idle Ollama VRAM ({VisionModel}) status={(int)resp.StatusCode}");
+        }
+        catch { }
+    }
+
     /// <summary>Loads the local vision/text model into memory so the first live question is warm.</summary>
     public static async Task PrewarmAsync(CancellationToken ct = default)
     {
@@ -217,22 +233,26 @@ public static class Model
     }
 
     internal static bool HasExternalCli => ClaudeClient.IsEnabled || AgyClient.IsEnabled || CodexClient.IsEnabled;
+    internal static bool HasExternalApiKey => ResolveExternalPlanner().url.Length > 0;
 
     internal static string[] ExternalBackendOrder()
     {
         string pref = (Environment.GetEnvironmentVariable("FEATHER_BACKEND") ?? "").Trim().ToLowerInvariant();
         return pref switch
         {
-            "claude" => ["claude", "agy", "codex"],
-            "agy" => ["agy", "claude", "codex"],
-            "codex" => ["codex", "claude", "agy"],
+            "api" => ["api", "codex", "claude", "agy"],
+            "claude" => ["claude", "agy", "codex", "api"],
+            "agy" => ["agy", "claude", "codex", "api"],
+            "codex" => ["codex", "claude", "agy", "api"],
             "ollama" => [],
-            _ => ["claude", "agy", "codex"],
+            _ => ["claude", "agy", "codex", "api"],
         };
     }
 
     internal static async Task<(string text, long prefill, long decode, double ms)> StreamChatAsync(
-        string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct, string modelOverride = null, bool jsonFormat = false, bool allowExternal = true)
+        string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct,
+        string modelOverride = null, bool jsonFormat = false, bool allowExternal = true,
+        IReadOnlyList<ChatTurn> history = null, bool highDetail = false, string reasoningOverride = null)
     {
         ct.ThrowIfCancellationRequested();
         var chatHook = ChatOverride;
@@ -241,7 +261,11 @@ public static class Model
             var r = await chatHook(system, user, jpeg, ct).ConfigureAwait(false);
             return (r.text, 0, 0, r.ms);
         }
-        if (allowExternal && (jsonFormat || Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_LIVE") == "1"))
+        bool liveExternalOk = Environment.GetEnvironmentVariable("FEATHER_EXTERNAL_LIVE") == "1"
+            || (string.Equals(Environment.GetEnvironmentVariable("FEATHER_BACKEND"), "api", StringComparison.OrdinalIgnoreCase) && HasExternalApiKey)
+            || (Environment.GetEnvironmentVariable("FEATHER_PREFER_FIREWORKS") == "1" && HasExternalApiKey)
+            || (Environment.GetEnvironmentVariable("FEATHER_PREFER_OPENROUTER") == "1" && HasExternalApiKey);
+        if (allowExternal && (jsonFormat || liveExternalOk))
         {
             foreach (string backend in ExternalBackendOrder())
             {
@@ -260,12 +284,23 @@ public static class Model
                     var cdx = await CodexClient.TryChatAsync(system, user, jpeg, ct, jsonFormat, onDelta).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(cdx.text)) return (cdx.text, 0, 0, cdx.ms);
                 }
+                else if (backend == "api")
+                {
+                    var extApi = await TryExternalChatAsync(system, user, jpeg, jsonFormat, onDelta, ct, history, highDetail, reasoningOverride).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(extApi.text))
+                        return (extApi.text, 0, 0, extApi.ms);
+                    if (!jsonFormat && SwoopletClient.IsAvailable)
+                    {
+                        var (swAns, swMs) = await SwoopletClient.AnswerQuestionAsync(user, jpeg, ct).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(swAns)) { onDelta?.Invoke(swAns); return (swAns, 0, 0, swMs); }
+                    }
+                }
             }
-            var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, ct).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(ext.text))
+            if (!ExternalBackendOrder().Contains("api"))
             {
-                onDelta?.Invoke(ext.text);
-                return (ext.text, 0, 0, ext.ms);
+                var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, onDelta, ct, history, highDetail, reasoningOverride).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(ext.text))
+                    return (ext.text, 0, 0, ext.ms);
             }
         }
         if (!Online) await ProbeAsync(ct).ConfigureAwait(false);
@@ -364,119 +399,299 @@ public static class Model
         return ("", totalPrefill, totalDecode, sw.Elapsed.TotalMilliseconds);
     }
 
+    const string DefaultFireworksUrl = "https://api.fireworks.ai/inference/v1/chat/completions";
+    const string DefaultFireworksModel = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+
     static (string url, string model, string key) ResolveExternalPlanner()
     {
         string envKey = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_KEY") ?? "").Trim();
+        string fwKey = (Environment.GetEnvironmentVariable("FIREWORKS_API_KEY") ?? "").Trim();
+        string orKey = (Environment.GetEnvironmentVariable("OPENROUTER_API_KEY") ?? "").Trim();
+        string cbKey = (Environment.GetEnvironmentVariable("CEREBRAS_API_KEY") ?? "").Trim();
         string nvKey = (Environment.GetEnvironmentVariable("NVIDIA_API_KEY") ?? "").Trim();
-        string key = envKey.Length > 0 ? envKey : nvKey;
+        bool preferFw = Environment.GetEnvironmentVariable("FEATHER_PREFER_FIREWORKS") == "1" && fwKey.Length > 0;
+        bool preferOr = !preferFw && Environment.GetEnvironmentVariable("FEATHER_PREFER_OPENROUTER") == "1" && orKey.Length > 0;
+        string key = envKey.Length > 0 ? envKey : (preferFw ? fwKey : (preferOr ? orKey : (cbKey.Length > 0 ? cbKey : nvKey)));
+        bool fromFireworks = (envKey.Length == 0 && preferFw) || key.StartsWith("fw_", StringComparison.OrdinalIgnoreCase);
+        bool fromOpenRouter = !fromFireworks && ((envKey.Length == 0 && preferOr) || key.StartsWith("sk-or-", StringComparison.OrdinalIgnoreCase));
+        bool fromCerebras = !fromFireworks && !fromOpenRouter && envKey.Length == 0 && cbKey.Length > 0;
         string keyDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lightning");
         if (key.Length == 0)
         {
-            foreach (string name in new[] { "planner.key", "nvidia.key" })
+            foreach (string name in new[] { "planner.key", "fireworks.key", "cerebras.key", "nvidia.key" })
             {
                 string f = Path.Combine(keyDir, name);
                 if (File.Exists(f))
                 {
                     try { key = File.ReadAllText(f).Trim(); } catch { }
-                    if (key.Length > 0) break;
+                    if (key.Length > 0)
+                    {
+                        if (name == "fireworks.key" || key.StartsWith("fw_", StringComparison.OrdinalIgnoreCase)) fromFireworks = true;
+                        else if (name == "cerebras.key") fromCerebras = true;
+                        else if (key.StartsWith("sk-or-", StringComparison.OrdinalIgnoreCase)) fromOpenRouter = true;
+                        break;
+                    }
                 }
             }
         }
         if (key.Length == 0) return ("", "", "");
+        if (key.StartsWith("csk-", StringComparison.OrdinalIgnoreCase)) fromCerebras = true;
         string url = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_URL") ?? "").Trim();
-        if (url.Length == 0) url = DefaultNvidiaUrl;
+        if (url.Length == 0)
+            url = fromFireworks ? DefaultFireworksUrl
+                : fromOpenRouter ? "https://openrouter.ai/api/v1/chat/completions"
+                : fromCerebras ? "https://api.cerebras.ai/v1/chat/completions" : DefaultNvidiaUrl;
         string model = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_API_MODEL") ?? "").Trim();
-        if (model.Length == 0) model = url.Contains("nvidia.com", StringComparison.OrdinalIgnoreCase) ? DefaultNvidiaModel : "";
+        if (model.Length == 0)
+        {
+            if (url.Contains("fireworks.ai", StringComparison.OrdinalIgnoreCase)) model = DefaultFireworksModel;
+            else if (url.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase)) model = "anthropic/claude-haiku-5.5";
+            else if (url.Contains("cerebras.ai", StringComparison.OrdinalIgnoreCase)) model = "qwen-3.8-27b";
+            else if (url.Contains("nvidia.com", StringComparison.OrdinalIgnoreCase)) model = DefaultNvidiaModel;
+        }
         return model.Length > 0 ? (url, model, key) : ("", "", "");
     }
 
+    internal static Dictionary<string, object> BuildExternalPayload(
+        string url, string model, string system, string user, byte[] jpeg, bool jsonFormat,
+        IReadOnlyList<ChatTurn> history = null, bool stream = false, bool highDetail = false, string reasoningOverride = null)
+    {
+        bool noImg = Environment.GetEnvironmentVariable("FEATHER_PLANNER_NO_IMAGE") == "1";
+        bool isFireworks = url.Contains("fireworks.ai", StringComparison.OrdinalIgnoreCase);
+        bool isOpenRouter = url.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase);
+        bool isAnthropic = model.Contains("anthropic/", StringComparison.OrdinalIgnoreCase) ||
+                           model.Contains("claude", StringComparison.OrdinalIgnoreCase);
+        object systemMsg = isOpenRouter && isAnthropic
+            ? new
+            {
+                role = "system",
+                content = new object[]
+                {
+                    new { type = "text", text = system, cache_control = new { type = "ephemeral" } },
+                },
+            }
+            : new { role = "system", content = system };
+
+        var messages = new List<object>(2 + (history?.Count ?? 0) * 2) { systemMsg };
+        if (history != null && history.Count > 0)
+        {
+            int start = Math.Max(0, history.Count - 4);
+            for (int i = start; i < history.Count; i++)
+            {
+                var turn = history[i];
+                if (string.IsNullOrWhiteSpace(turn.User) || string.IsNullOrWhiteSpace(turn.Assistant)) continue;
+                bool isLastHistory = i == history.Count - 1;
+                messages.Add(new { role = "user", content = turn.User });
+                // Mark the final prior assistant turn ephemeral so Anthropic caches the whole multi-turn prefix!
+                if (isOpenRouter && isAnthropic && isLastHistory)
+                {
+                    messages.Add(new
+                    {
+                        role = "assistant",
+                        content = new object[]
+                        {
+                            new { type = "text", text = turn.Assistant, cache_control = new { type = "ephemeral" } },
+                        },
+                    });
+                }
+                else
+                {
+                    messages.Add(new { role = "assistant", content = turn.Assistant });
+                }
+            }
+        }
+
+        string imgDetail = highDetail ? "high" : "auto";
+        object userContent = jpeg == null || noImg
+            ? user
+            : new object[]
+            {
+                new { type = "text", text = user },
+                new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg), detail = imgDetail } },
+            };
+        messages.Add(new { role = "user", content = userContent });
+
+        string reasoningEffort = !string.IsNullOrWhiteSpace(reasoningOverride)
+            ? reasoningOverride.Trim().ToLowerInvariant()
+            : (Environment.GetEnvironmentVariable("FEATHER_PLANNER_REASONING") ?? (isFireworks ? "none" : "none")).Trim().ToLowerInvariant();
+        bool fwNoThink = isFireworks && reasoningEffort is "off" or "none";
+        var dict = new Dictionary<string, object>
+        {
+            ["model"] = model,
+            ["stream"] = stream,
+            ["temperature"] = jsonFormat ? 0 : 0.2,
+            ["max_tokens"] = isFireworks ? (fwNoThink ? 512 : 2048) : (jsonFormat ? 320 : 260),
+            ["messages"] = messages.ToArray(),
+        };
+        if (stream && (isOpenRouter || isFireworks))
+            dict["stream_options"] = new { include_usage = true };
+        if (isFireworks && reasoningEffort.Length > 0 && reasoningEffort != "default")
+            dict["reasoning_effort"] = reasoningEffort is "off" or "none" ? "none" : reasoningEffort;
+        if (jsonFormat)
+        {
+            // Anthropic models on OpenRouter and reasoning DeepSeek on Fireworks follow JSON prompts cleanly without strict response_format errors.
+            if (!(isOpenRouter && isAnthropic) && !isFireworks)
+                dict["response_format"] = new { type = "json_object" };
+            if (!isOpenRouter && !isFireworks && reasoningEffort.Length > 0 && reasoningEffort != "default")
+                dict["reasoning_effort"] = reasoningEffort;
+        }
+        else if (url.Contains("cerebras.ai", StringComparison.OrdinalIgnoreCase) && reasoningEffort.Length > 0 && reasoningEffort != "default")
+        {
+            dict["reasoning_effort"] = reasoningEffort;
+        }
+        return dict;
+    }
+
     static async Task<(string text, double ms)> TryExternalChatAsync(
-        string system, string user, byte[] jpeg, bool jsonFormat, CancellationToken ct)
+        string system, string user, byte[] jpeg, bool jsonFormat, Action<string> onDelta, CancellationToken ct,
+        IReadOnlyList<ChatTurn> history = null, bool highDetail = false, string reasoningOverride = null)
     {
         if (Environment.TickCount64 < Interlocked.Read(ref externalCooldownUntil))
             return ("", 0);
         var (url, model, key) = ResolveExternalPlanner();
         if (url.Length == 0) return ("", 0);
 
+        bool useStream = onDelta != null && Environment.GetEnvironmentVariable("FEATHER_PLANNER_NO_STREAM") != "1";
         var sw = System.Diagnostics.Stopwatch.StartNew();
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(9));
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(18));
         try
         {
-            bool noImg = Environment.GetEnvironmentVariable("FEATHER_PLANNER_NO_IMAGE") == "1";
-            object userContent = jpeg == null || noImg
-                ? user
-                : new object[]
-                {
-                    new { type = "text", text = user },
-                    new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg), detail = "low" } },
-                };
-            string reasoningEffort = (Environment.GetEnvironmentVariable("FEATHER_PLANNER_REASONING") ?? "none").Trim().ToLowerInvariant();
-            object body;
-            if (jsonFormat)
+            var body = BuildExternalPayload(url, model, system, user, jpeg, jsonFormat, history, stream: useStream, highDetail: highDetail, reasoningOverride: reasoningOverride);
+            string effLog = body.TryGetValue("reasoning_effort", out var reObj) ? reObj?.ToString() ?? "" : "";
+            HttpResponseMessage resp = null;
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                var dict = new Dictionary<string, object>
+                using var req = new HttpRequestMessage(HttpMethod.Post, url)
                 {
-                    ["model"] = model,
-                    ["stream"] = false,
-                    ["temperature"] = 0,
-                    ["max_tokens"] = 120,
-                    ["response_format"] = new { type = "json_object" },
-                    ["messages"] = new object[]
-                    {
-                        new { role = "system", content = system },
-                        new { role = "user", content = userContent },
-                    },
+                    Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
                 };
-                if (reasoningEffort.Length > 0 && reasoningEffort != "default")
-                    dict["reasoning_effort"] = reasoningEffort;
-                body = dict;
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+                if (url.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase))
+                {
+                    req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://feather.local");
+                    req.Headers.TryAddWithoutValidation("X-Title", "Feather");
+                }
+                resp = await ExtHttp.SendAsync(req, useStream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, timeoutCts.Token).ConfigureAwait(false);
+                int status = (int)resp.StatusCode;
+                if (attempt == 0 && status is 502 or 503 or 504)
+                {
+                    resp.Dispose();
+                    await Task.Delay(260, timeoutCts.Token).ConfigureAwait(false);
+                    continue;
+                }
+                break;
             }
-            else
+            using var finalResp = resp;
+            if (!finalResp.IsSuccessStatusCode)
             {
-                body = new
+                int code = (int)finalResp.StatusCode;
+                if (code == 402 || code == 429 || code >= 500)
                 {
-                    model,
-                    temperature = 0.2,
-                    max_tokens = 220,
-                    messages = new object[]
-                    {
-                        new { role = "system", content = system },
-                        new { role = "user", content = userContent },
-                    },
-                };
-            }
-            using var req = new HttpRequestMessage(HttpMethod.Post, url)
-            {
-                Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
-            };
-            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
-            using var resp = await ExtHttp.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
-            {
-                int code = (int)resp.StatusCode;
-                if (code == 429 || code >= 500)
-                    Interlocked.Exchange(ref externalCooldownUntil, Environment.TickCount64 + 30_000);
-                Program.Log($"external planner HTTP {code} ({model}) — falling back to local");
+                    long cooldownMs = code == 402 ? 15_000 : 8_000;
+                    if (code == 429 && finalResp.Headers.RetryAfter?.Delta is TimeSpan ra)
+                        cooldownMs = Math.Clamp((long)ra.TotalMilliseconds, 2_000, 20_000);
+                    Interlocked.Exchange(ref externalCooldownUntil, Environment.TickCount64 + cooldownMs);
+                }
+                Program.Log($"external planner HTTP {code} ({model}) — falling back");
                 return ("", sw.Elapsed.TotalMilliseconds);
             }
-            string raw = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (useStream)
+            {
+                await using var stream = await finalResp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
+                using var reader = new StreamReader(stream);
+                var sb = new StringBuilder();
+                int inTok = 0, cachedTok = 0, outTok = 0, reasonChars = 0;
+                double firstTokMs = 0;
+                while (true)
+                {
+                    timeoutCts.Token.ThrowIfCancellationRequested();
+                    string line = await reader.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false);
+                    if (line == null) break;
+                    if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                    string payload = line.Length > 5 ? line[5..].Trim() : "";
+                    if (payload.Length == 0 || payload == "[DONE]") continue;
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(payload);
+                        var root = doc.RootElement;
+                        if (root.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object)
+                            (inTok, cachedTok, outTok) = ExtractUsageObject(u);
+                        if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
+                        {
+                            var ch = choices[0];
+                            if (ch.TryGetProperty("delta", out var dObj) && dObj.ValueKind == JsonValueKind.Object)
+                            {
+                                if (dObj.TryGetProperty("reasoning_content", out var rcEl) && rcEl.ValueKind == JsonValueKind.String)
+                                    reasonChars += (rcEl.GetString() ?? "").Length;
+                                if (dObj.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String)
+                                {
+                                    string chunk = cEl.GetString() ?? "";
+                                    if (chunk.Length > 0)
+                                    {
+                                        if (firstTokMs == 0) firstTokMs = sw.Elapsed.TotalMilliseconds;
+                                        sb.Append(chunk);
+                                        onDelta?.Invoke(chunk);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                string streamed = sb.ToString().Trim();
+                if (streamed.Length > 0)
+                {
+                    Program.Log($"external planner stream ({model}, effort={effLog}, rchars={reasonChars}, ttft={firstTokMs:0}ms, total={sw.Elapsed.TotalMilliseconds:0}ms, in={inTok}, cached={cachedTok}, out={outTok}, turns={history?.Count ?? 0})");
+                    return (streamed, sw.Elapsed.TotalMilliseconds);
+                }
+                Program.Log($"external planner stream empty ({model}) — falling back to local");
+                return ("", sw.Elapsed.TotalMilliseconds);
+            }
+            string raw = await finalResp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             string text = ParseOpenAiContent(raw);
             if (text.Length == 0)
             {
                 Program.Log($"external planner empty ({model}) — falling back to local");
                 return ("", sw.Elapsed.TotalMilliseconds);
             }
-            Program.Log($"external planner ({model}, {sw.Elapsed.TotalMilliseconds:0} ms)");
+            onDelta?.Invoke(text);
+            var (pTok, chTok, oTok) = ParseOpenAiUsage(raw);
+            Program.Log($"external planner ({model}, {sw.Elapsed.TotalMilliseconds:0} ms, in={pTok}, cached={chTok}, out={oTok}, turns={history?.Count ?? 0})");
             return (text, sw.Elapsed.TotalMilliseconds);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            Interlocked.Exchange(ref externalCooldownUntil, Environment.TickCount64 + 30_000);
             Program.Log($"external planner fallback ({model}): {ex.Message}");
             return ("", sw.Elapsed.TotalMilliseconds);
         }
+    }
+
+    static (int prompt, int cached, int completion) ExtractUsageObject(JsonElement u)
+    {
+        int p = u.TryGetProperty("prompt_tokens", out var pv) && pv.TryGetInt32(out int pi) ? pi : 0;
+        int c = u.TryGetProperty("completion_tokens", out var cv) && cv.TryGetInt32(out int ci) ? ci : 0;
+        int ch = 0;
+        if (u.TryGetProperty("prompt_tokens_details", out var pd) && pd.ValueKind == JsonValueKind.Object &&
+            pd.TryGetProperty("cached_tokens", out var chv) && chv.TryGetInt32(out int chi))
+            ch = chi;
+        else if (u.TryGetProperty("cache_read_input_tokens", out var cr) && cr.TryGetInt32(out int cri))
+            ch = cri;
+        return (p, ch, c);
+    }
+
+    static (int prompt, int cached, int completion) ParseOpenAiUsage(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return (0, 0, 0);
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("usage", out var u) || u.ValueKind != JsonValueKind.Object)
+                return (0, 0, 0);
+            return ExtractUsageObject(u);
+        }
+        catch { return (0, 0, 0); }
     }
 
     internal static string ParseOpenAiContent(string json)

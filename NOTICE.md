@@ -11,10 +11,18 @@ Runtime packages and assets used by the Windows app:
 - sherpa-onnx and its .NET runtime packages — Apache-2.0
 - Feather UI artwork and cursor/icon assets — created for this project
 
-Local models fetched separately (see `scripts/fetch-models.ps1`):
+Local models fetched separately (see `scripts/fetch-models.ps1`, never bundled in this repo):
 
 - `qwen3-vl:4b-instruct` (or compatible Ollama VLM) — see upstream model license
 - `whisper.cpp` / `ggml-large-v3-turbo-q5_0.bin` (optional) — MIT / Whisper upstream license
+- `Earlybird-29M` (optional, MIT) — fine-tuned Moonshine Tiny weights
 - `Dexter-1-0.8B-ONNX` (optional) — see upstream model license
+- `Swooplet-Omni-2B` GGUF weights (optional) — LFM Open License v1.0 (`SwoopletClient.cs` talks to `llama-server.exe` over HTTP; zero code copied from the PolyForm Noncommercial app repo)
+- `echo-vision-1` weights (optional) — research / non-commercial; never bundle publicly
 - `sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06` — reported CC-BY-SA by Banafo; check the upstream model card before redistribution or commercial use
 - `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8` / `v3-int8` (optional) — NVIDIA Parakeet is reported CC-BY-4.0
+
+Third-party MIT source adaptations (code only):
+
+- `deegolol/echo` (MIT) — cursor physics, loop breaker, pre-warm diff helpers, orb motion
+- `kenveroworks/benson` (MIT) — privacy policy, power policy, browser URL/CDP helpers, streaming scanners, timing/wait policies, Earlybird C# inference port, MCP server skeleton

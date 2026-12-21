@@ -29,6 +29,5 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="ui\**" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="models\sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06\encoder.onnx;models\sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06\decoder.onnx;models\sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06\joiner.onnx;models\sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06\tokens.txt" Condition="Exists('models\sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06\encoder.onnx')" Link="models\sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

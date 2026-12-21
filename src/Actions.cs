@@ -56,6 +56,7 @@ public static class Actions
         TypeTextOverride = null;
         ForegroundWindowOverride = null;
         PressKeyOverride = null;
+        ClipboardTextOverride = null;
     }
 
     static INPUT[] KeyInput(ushort vk, bool up)
@@ -265,12 +266,26 @@ public static class Actions
         catch { Mute(); return true; }
     }
 
+    internal static string ForegroundProcessName(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return "";
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0) return "";
+            using var p = Process.GetProcessById((int)pid);
+            return p.ProcessName ?? "";
+        }
+        catch { return ""; }
+    }
+
     public static bool SetAppAudio(string appQuery, int? percent, bool? muted)
     {
         if (SetAppAudioOverride != null) return SetAppAudioOverride(appQuery ?? "", percent, muted);
         try
         {
             string q = (appQuery ?? "").Trim().ToLowerInvariant();
+            q = System.Text.RegularExpressions.Regex.Replace(q, @"\s+(?:video|tab|audio|sound|music|song|stream|player|page)$", "").Trim();
             bool targetFg = q.Length == 0 || q is "this app" or "this" or "active app" or "this window" or "current app" or "it" or "the app";
             uint fgPid = 0;
             string fgProcName = "";
@@ -283,44 +298,76 @@ public static class Actions
                     try { using var fp = Process.GetProcessById((int)fgPid); fgProcName = fp.ProcessName; } catch { }
                 }
             }
+            // Match a site/tab name (e.g. "youtube") to the owning browser window's process name when no session literally says "youtube".
+            string fallbackProcName = "";
+            if (!targetFg && q.Length >= 3)
+            {
+                EnumWindows((h, _) =>
+                {
+                    if (!IsWindowVisible(h) || !IsBrowserWindow(h)) return true;
+                    string wt = WindowTitle(h);
+                    if (wt.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        GetWindowThreadProcessId(h, out uint bpid);
+                        if (bpid > 0)
+                        {
+                            try { using var bp = Process.GetProcessById((int)bpid); fallbackProcName = bp.ProcessName; } catch { }
+                            return false;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
             using var enumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
             using var dev = enumerator.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
             var sessions = dev.AudioSessionManager.Sessions;
             int hits = 0;
-            for (int i = 0; i < sessions.Count; i++)
+            for (int pass = 0; pass < 2 && hits == 0; pass++)
             {
-                var s = sessions[i];
-                uint pid = s.GetProcessID;
-                bool match = false;
-                if (targetFg)
+                string matchProc = pass == 1 ? fallbackProcName : "";
+                if (pass == 1 && matchProc.Length == 0) break;
+                for (int i = 0; i < sessions.Count; i++)
                 {
-                    if (fgPid > 0 && pid == fgPid) match = true;
-                    else if (fgProcName.Length > 0 && pid > 0)
+                    var s = sessions[i];
+                    uint pid = s.GetProcessID;
+                    bool match = false;
+                    if (targetFg)
                     {
-                        try { using var sp = Process.GetProcessById((int)pid); match = sp.ProcessName.Equals(fgProcName, StringComparison.OrdinalIgnoreCase); } catch { }
-                    }
-                }
-                else
-                {
-                    string display = s.DisplayName ?? "";
-                    if (display.Contains(q, StringComparison.OrdinalIgnoreCase)) match = true;
-                    else if (pid > 0)
-                    {
-                        try
+                        if (fgPid > 0 && pid == fgPid) match = true;
+                        else if (fgProcName.Length > 0 && pid > 0)
                         {
-                            using var sp = Process.GetProcessById((int)pid);
-                            match = sp.ProcessName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                                    (sp.MainWindowTitle ?? "").Contains(q, StringComparison.OrdinalIgnoreCase);
+                            try { using var sp = Process.GetProcessById((int)pid); match = sp.ProcessName.Equals(fgProcName, StringComparison.OrdinalIgnoreCase); } catch { }
                         }
-                        catch { }
                     }
+                    else if (pass == 1)
+                    {
+                        if (pid > 0)
+                        {
+                            try { using var sp = Process.GetProcessById((int)pid); match = sp.ProcessName.Equals(matchProc, StringComparison.OrdinalIgnoreCase); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        string display = s.DisplayName ?? "";
+                        if (display.Contains(q, StringComparison.OrdinalIgnoreCase)) match = true;
+                        else if (pid > 0)
+                        {
+                            try
+                            {
+                                using var sp = Process.GetProcessById((int)pid);
+                                match = sp.ProcessName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                                        (sp.MainWindowTitle ?? "").Contains(q, StringComparison.OrdinalIgnoreCase);
+                            }
+                            catch { }
+                        }
+                    }
+                    if (!match) continue;
+                    if (percent.HasValue) s.SimpleAudioVolume.Volume = Math.Clamp(percent.Value, 0, 100) / 100f;
+                    if (muted.HasValue) s.SimpleAudioVolume.Mute = muted.Value;
+                    hits++;
                 }
-                if (!match) continue;
-                if (percent.HasValue) s.SimpleAudioVolume.Volume = Math.Clamp(percent.Value, 0, 100) / 100f;
-                if (muted.HasValue) s.SimpleAudioVolume.Mute = muted.Value;
-                hits++;
             }
-            Program.Log($"SetAppAudio target='{(targetFg ? fgProcName : q)}' pct={percent} mute={muted} hits={hits}");
+            Program.Log($"SetAppAudio target='{(targetFg ? fgProcName : (fallbackProcName.Length > 0 && hits > 0 ? $"{q}->{fallbackProcName}" : q))}' pct={percent} mute={muted} hits={hits}");
             return hits > 0;
         }
         catch (Exception ex) { Program.Log("SetAppAudio error: " + ex.Message); return false; }
@@ -537,6 +584,31 @@ public static class Actions
         return sb.ToString();
     }
 
+    static string VowelFoldedSkeleton(string compact)
+    {
+        if (string.IsNullOrEmpty(compact)) return "";
+        string s = compact
+            .Replace("ph", "f").Replace("ck", "k").Replace("dg", "j")
+            .Replace("qu", "kw").Replace("c", "k").Replace("q", "k").Replace("z", "s");
+        var sb = new StringBuilder(s.Length);
+        char prev = '\0';
+        for (int i = 0; i < s.Length; i++)
+        {
+            char ch = s[i];
+            if (i == 0 && ch is 'a' or 'e' or 'i' or 'o' or 'u')
+            {
+                sb.Append('V');
+                prev = 'V';
+                continue;
+            }
+            if (ch is 'a' or 'e' or 'i' or 'o' or 'u' or 'y' or 'h' or 'w') continue;
+            if (ch == prev) continue;
+            sb.Append(ch);
+            prev = ch;
+        }
+        return sb.ToString();
+    }
+
     static int SharedPrefixLen(string a, string b)
     {
         int n = Math.Min(a.Length, b.Length), i = 0;
@@ -575,6 +647,8 @@ public static class Actions
     internal static string ResolveDynamicAppFuzzy(string phrase, IEnumerable<string> candidatesOverride = null)
     {
         string raw = (phrase ?? "").Trim().ToLowerInvariant();
+        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"^(?:the|my)\s+", "");
+        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"\s+(?:app|application)$", "").Trim();
         if (raw.Length < 4 || raw.Length > 36) return null;
         if (raw.Contains('.')) return null;
         if (System.Text.RegularExpressions.Regex.IsMatch(raw, @"\b(?:video|launch|latest|stream|email|inbox|post|page|channel|tab|website|site|url|search|music|movie|song|tutorial|article|how|what|why|when|where)\b"))
@@ -582,6 +656,7 @@ public static class Actions
         string want = CompactAlnum(raw);
         if (want.Length < 4 || want.Length > 30 || FuzzyStopWords.Contains(want)) return null;
         string wantSkel = ConsonantSkeleton(want);
+        string wantVSkel = VowelFoldedSkeleton(want);
         bool multiWord = raw.Contains(' ') || raw.Contains('-');
         IEnumerable<string> pool = candidatesOverride;
         if (pool == null)
@@ -619,6 +694,16 @@ public static class Actions
                 int sd = FuzzyCommands.Distance(wantSkel, cSkel);
                 if (sd <= 2 && sim >= 0.55 && Math.Abs(wantSkel.Length - cSkel.Length) <= 2)
                     score = 64 + (2 - sd) * 8;
+            }
+            else if (wantVSkel.Length >= 5 && maxLen >= 7 && lenDiff <= 2 && sim >= 0.50)
+            {
+                // Initial-vowel ASR slip (e.g. "integrity" -> "antigravity").
+                string cVSkel = VowelFoldedSkeleton(c);
+                if (cVSkel.Length >= 5 && Math.Abs(wantVSkel.Length - cVSkel.Length) <= 1)
+                {
+                    int vsd = FuzzyCommands.Distance(wantVSkel, cVSkel);
+                    if (vsd <= 1) score = 63 + (1 - vsd) * 8;
+                }
             }
             if (score <= 0) continue;
             if (score > bestScore) { bestScore = score; best = rawCand; tie = false; }
@@ -693,7 +778,12 @@ public static class Actions
         var handler = OpenTargetOverride;
         if (handler != null) return handler(matchedName);
 
-        string want = CleanName(matchedName);
+        string want = CleanName(System.Text.RegularExpressions.Regex.Replace(
+            System.Text.RegularExpressions.Regex.Replace(matchedName, @"^(?:the|my|a|an)\s+", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase),
+            @"\s+(?:app|application)$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+        if (want.Length < 2 || want is "new" or "tab" or "page" or "site" or "video" or "game" or "app" or "open" or "add")
+            return false;
+        bool userAskedUtility = System.Text.RegularExpressions.Regex.IsMatch(want, @"\b(?:add|install|uninstall|remove|update|repair)\b");
         if (want.Length == 0) return false;
 
         // Generic "browser" -> focus any already-running browser window instead of alphabetically launching Opera.
@@ -722,12 +812,18 @@ public static class Actions
         {
             string norm = CleanName(app.Name);
             if (norm.Length == 0) continue;
+            if (!userAskedUtility &&
+                (norm.StartsWith("add a ", StringComparison.Ordinal) ||
+                 norm.StartsWith("uninstall ", StringComparison.Ordinal) ||
+                 norm.StartsWith("install ", StringComparison.Ordinal) ||
+                 norm.StartsWith("remove ", StringComparison.Ordinal)))
+                continue;
             string normCompact = CompactAlnum(norm);
             int score = 0;
             if (norm == want) score = 100;
             else if (wantCompact.Length >= 4 && normCompact == wantCompact) score = 96;
             else if (norm.StartsWith(want + " ", StringComparison.Ordinal) || norm.EndsWith(" " + want, StringComparison.Ordinal)) score = 88;
-            else if (want.Length >= 4 && norm.Contains(want, StringComparison.Ordinal)) score = 76;
+            else if (want.Length >= 5 && !want.StartsWith("new ", StringComparison.Ordinal) && norm.Contains(want, StringComparison.Ordinal)) score = 76;
             else if (norm.Length >= 4 && want.Contains(norm, StringComparison.Ordinal)) score = 70;
             else if (want.Length >= 4 && Math.Abs(norm.Length - want.Length) <= 2 && FuzzyCommands.Distance(want, norm) <= (want.Length <= 5 ? 1 : 2)) score = 62;
             if (score > bestScore) { bestScore = score; best = app; }
@@ -915,6 +1011,12 @@ public static class Actions
         if (!ScreenConsent.IsAllowed)
             return new Bitmap(16, 16, PixelFormat.Format32bppArgb);
         var vs = VirtualScreen;
+        if (Actions.CaptureScreenOverride == null)
+        {
+            var (dxBmp, fellBack) = DxgiCapture.TryCapture(vs, skipIfUnchanged: false);
+            if (!fellBack && dxBmp != null) return dxBmp;
+            dxBmp?.Dispose();
+        }
         var bmp = new Bitmap(vs.Width, vs.Height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
             g.CopyFromScreen(vs.Left, vs.Top, 0, 0, vs.Size, CopyPixelOperation.SourceCopy);
@@ -937,6 +1039,12 @@ public static class Actions
                 new Rectangle(0, 0, full.Width, full.Height));
             if (rel.Width < 16 || rel.Height < 16) return full.Clone(new Rectangle(0, 0, full.Width, full.Height), full.PixelFormat);
             return full.Clone(rel, PixelFormat.Format32bppArgb);
+        }
+        if (handler == null)
+        {
+            var (dxBmp, fellBack) = DxgiCapture.TryCapture(clamped, skipIfUnchanged: false);
+            if (!fellBack && dxBmp != null) return dxBmp;
+            dxBmp?.Dispose();
         }
         var bmp = new Bitmap(clamped.Width, clamped.Height, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
@@ -965,6 +1073,51 @@ public static class Actions
         catch { return false; }
     }
 
+    public static bool IsElectronOrBrowser(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return false;
+        string proc = ForegroundProcessName(h);
+        if (proc.Length == 0) return false;
+        return proc is "chrome" or "msedge" or "brave" or "firefox" or "helium" or "opera" or "vivaldi" or "arc" or "chromium" or "waterfox" or "librewolf"
+            or "spotify" or "discord" or "code" or "slack" or "notion" or "figma" or "electron" or "cursor" or "antigravity" or "windsurf" or "obsidian";
+    }
+
+    internal static Func<string> ClipboardTextOverride;
+
+    public static string TryGetClipboardText()
+    {
+        var hook = ClipboardTextOverride;
+        if (hook != null) return hook() ?? "";
+        if (ForegroundWindowOverride != null) return "";
+        string result = "";
+        try
+        {
+            var t = new Thread(() =>
+            {
+                try
+                {
+                    if (Clipboard.ContainsText()) result = Clipboard.GetText() ?? "";
+                }
+                catch { }
+            })
+            { IsBackground = true, Name = "Feather.ClipboardRead" };
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            t.Join(120);
+        }
+        catch { }
+        return result ?? "";
+    }
+
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint uPeriod);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint uPeriod);
+
+    internal static double EaseInOutCubic(double rawT)
+    {
+        double u = Math.Clamp(rawT, 0.0, 1.0);
+        return u < 0.5 ? 4.0 * u * u * u : 1.0 - Math.Pow(-2.0 * u + 2.0, 3.0) / 2.0;
+    }
+
     public static void GlideTo(int x, int y, int durationMs, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -987,22 +1140,31 @@ public static class Actions
         double ctrlX = (from.X + x) * 0.5 + (-dy * inv) * bow;
         double ctrlY = (from.Y + y) * 0.5 + (dx * inv) * bow;
 
-        var sw = Stopwatch.StartNew();
-        while (true)
+        bool hiRes = timeBeginPeriod(1) == 0;
+        FeatherCursor.NotifyFlight(from.X, from.Y, x, y, targetMs);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            double rawT = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / targetMs);
-            // Smooth cubic-bezier ease-out-quart feel with gentle start acceleration.
-            double t = rawT < 0.5 ? 2.0 * rawT * rawT : 1.0 - Math.Pow(-2.0 * rawT + 2.0, 3.0) / 4.0;
-            double omt = 1.0 - t;
-            int px = (int)Math.Round(omt * omt * from.X + 2.0 * omt * t * ctrlX + t * t * x);
-            int py = (int)Math.Round(omt * omt * from.Y + 2.0 * omt * t * ctrlY + t * t * y);
-            MouseMove(px, py);
-            if (rawT >= 1.0) break;
-            if (ct.CanBeCanceled) { if (ct.WaitHandle.WaitOne(8)) throw new OperationCanceledException(ct); }
-            else Thread.Sleep(8);
+            var sw = Stopwatch.StartNew();
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                double rawT = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / targetMs);
+                // Continuous C1 cubic ease-in-out (fixes the 0.50 -> 0.75 mid-glide jump).
+                double t = EaseInOutCubic(rawT);
+                double omt = 1.0 - t;
+                int px = (int)Math.Round(omt * omt * from.X + 2.0 * omt * t * ctrlX + t * t * x);
+                int py = (int)Math.Round(omt * omt * from.Y + 2.0 * omt * t * ctrlY + t * t * y);
+                MouseMove(px, py);
+                if (rawT >= 1.0) break;
+                if (ct.CanBeCanceled) { if (ct.WaitHandle.WaitOne(7)) throw new OperationCanceledException(ct); }
+                else Thread.Sleep(7);
+            }
+            MouseMove(x, y);
         }
-        MouseMove(x, y);
+        finally
+        {
+            if (hiRes) timeEndPeriod(1);
+        }
     }
 
     public static string WindowTitle(IntPtr h)

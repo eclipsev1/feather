@@ -27,13 +27,20 @@ public sealed class SherpaAsr : IDisposable
 
     static readonly HttpClient GroqHttp = new(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
         { Timeout = TimeSpan.FromSeconds(6) };
+    static long groqCooldownUntil;
 
     const string GroqUrl = "https://api.groq.com/openai/v1/audio/transcriptions";
     const string GroqModel = "whisper-large-v3-turbo";
-    const string DefaultGroqPrompt = "Feather, browser, Notepad, Calculator, File Explorer, Settings, Terminal, click, open, kill, close, type, point, drag, hover, scroll, new tab, refresh, confirm, cancel, lightning mode.";
-    static string GroqPrompt => string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT"))
-        ? DefaultGroqPrompt
-        : Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT").Trim();
+    // Empty default prompt prevents Whisper from echoing prompt words ("Brows, Notepad, Calculator") on quiet room noise.
+    const string DefaultGroqPrompt = "";
+    static string GroqPrompt
+    {
+        get
+        {
+            string custom = Environment.GetEnvironmentVariable("FEATHER_ASR_PROMPT");
+            return !string.IsNullOrWhiteSpace(custom) ? custom.Trim() : DefaultGroqPrompt;
+        }
+    }
 
     public const int SampleRate = 16000;
     public const string DefaultModelFolderName = "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06";
@@ -45,8 +52,8 @@ public sealed class SherpaAsr : IDisposable
     const int SileroWindowSamples = 512;         // 32 ms at 16 kHz (required by Silero VAD)
     const int PreRollCapacity = 7200;            // 450 ms fallback energy-VAD pre-roll
     const int MinSpeechSamples = 2240;           // 140 ms voiced minimum
-    const int ShortCommandSilenceSamples = 6400; // 400 ms silence endpoint for crisp short commands
-    const int EndpointSilenceSamples = 8640;     // 540 ms silence endpoint for quiet/longer speech
+    const int ShortCommandSilenceSamples = 5760; // 360 ms silence endpoint (matches Echo adaptive complete cutoff)
+    const int EndpointSilenceSamples = 7680;     // 480 ms silence endpoint for quiet/longer speech
     const int PartialIntervalSamples = 7200;     // ~450 ms progressive partial cadence while speaking
     const int MinPartialSpeechSamples = 5120;    // 320 ms before first partial
     const int MaxUtteranceSamples = 10 * SampleRate;
@@ -73,6 +80,8 @@ public sealed class SherpaAsr : IDisposable
     OnlineStream onlineStream;
     VoiceActivityDetector sileroVad;
     long generation;
+    long groqSeq;
+    CancellationTokenSource groqCts;
     volatile bool disposed;
     string partial = "";
     int samplesSinceDecode;
@@ -84,8 +93,8 @@ public sealed class SherpaAsr : IDisposable
     readonly List<float> activeSpeech = new(SampleRate * 4);
     readonly List<float> pendingTurn = new(SampleRate * 4);
     int pendingSilenceSamples;
-    const int SmartTurnHoldSamples = 11520; // 720 ms extra wait when Smart Turn says speaker paused mid-sentence
-    const int SmartTurnMaxMergeSamples = SampleRate * 13 / 2; // 6.5 s max merged hold
+    const int SmartTurnHoldSamples = 7680; // 480 ms max extra wait when Smart Turn says speaker paused mid-sentence
+    const int SmartTurnMaxMergeSamples = SampleRate * 4; // 4.0 s max merged hold (prevents 6+ s stalls)
     const float SmartTurnEndThreshold = 0.50F;
     int sileroSamplesSincePartial;
     bool partialEmittedForUtterance;
@@ -186,6 +195,9 @@ public sealed class SherpaAsr : IDisposable
     public bool UsingSileroVad => sileroVad != null;
     public bool UsingDenoiser => denoiser != null;
     public bool UsingGroq => !string.IsNullOrEmpty(ResolveGroqApiKey());
+    public bool UsingEarlybird { get; }
+    bool earlybirdStreamActive;
+    string earlybirdLastPartial = "";
     public bool IsAvailable { get; private set; }
     public string LoadError { get; private set; } = "";
 
@@ -216,9 +228,21 @@ public sealed class SherpaAsr : IDisposable
             bool wantGtcrn = Environment.GetEnvironmentVariable("FEATHER_GTCRN") == "1";
             denoiser = wantGtcrn ? GetOrCreateDenoiser() : null;
             sileroVad = wantSilero ? CreateSileroVad() : null;
+            UsingEarlybird = Environment.GetEnvironmentVariable("FEATHER_EARLYBIRD") == "1" && Earlybird.EarlybirdLocalStt.IsAvailableOnDisk();
+            if (UsingEarlybird)
+            {
+                Earlybird.EarlybirdLocalStt.Shared.SetCommandActive(true);
+                _ = Task.Run(async () =>
+                {
+                    var swEb = Stopwatch.StartNew();
+                    bool okEb = await Earlybird.EarlybirdLocalStt.Shared.WarmLoadAsync().ConfigureAwait(false);
+                    Program.Log($"Earlybird-29M loaded={okEb} in {swEb.ElapsedMilliseconds} ms from {Earlybird.EarlybirdLocalStt.ResolveModelDirectory()}");
+                });
+            }
             EngineName = baseName
                 + (sileroVad != null ? "+silero" : "")
                 + (denoiser != null ? "+gtcrn" : "")
+                + (UsingEarlybird ? "+earlybird" : "")
                 + (WhisperServer.IsAvailable ? "+whisper-local" : "")
                 + (Environment.GetEnvironmentVariable("FEATHER_GROQ") == "1" && UsingGroq ? "+groq" : "");
             IsAvailable = true;
@@ -284,12 +308,15 @@ public sealed class SherpaAsr : IDisposable
         try
         {
             var cfg = new VadModelConfig();
+            float vadThreshold = 0.58F;
+            if (float.TryParse(Environment.GetEnvironmentVariable("FEATHER_VAD_THRESHOLD"), out float customThr))
+                vadThreshold = Math.Clamp(customThr, 0.30F, 0.85F);
             cfg.SileroVad.Model = path;
-            cfg.SileroVad.Threshold = 0.45F;
-            cfg.SileroVad.MinSilenceDuration = SmartTurnGate.IsAvailable ? 0.28F : 0.38F;
+            cfg.SileroVad.Threshold = vadThreshold;
+            cfg.SileroVad.MinSilenceDuration = SmartTurnGate.IsAvailable ? 0.25F : 0.34F;
             cfg.SileroVad.MinSpeechDuration = 0.14F;
             cfg.SileroVad.WindowSize = SileroWindowSamples;
-            cfg.SileroVad.MaxSpeechDuration = 8.0F;
+            cfg.SileroVad.MaxSpeechDuration = 4.0F;
             cfg.SampleRate = SampleRate;
             cfg.NumThreads = 1;
             cfg.Provider = "cpu";
@@ -430,6 +457,11 @@ public sealed class SherpaAsr : IDisposable
     public static string ResolveModelDirectory(string modelDirectory = null)
     {
         if (!string.IsNullOrWhiteSpace(modelDirectory)) return Path.GetFullPath(modelDirectory);
+        if (Environment.GetEnvironmentVariable("FEATHER_PARAKEET_V3") == "1")
+        {
+            string v3Forced = FindModelsSubdir(ParakeetModelRelativePath);
+            if (v3Forced != null) return v3Forced;
+        }
         string parakeetV2 = FindModelsSubdir(ParakeetV2RelativePath);
         if (parakeetV2 != null) return parakeetV2;
         string parakeetV3 = FindModelsSubdir(ParakeetModelRelativePath);
@@ -685,6 +717,22 @@ public sealed class SherpaAsr : IDisposable
                     sileroSamplesSincePartial = 0;
                     partial = "";
                     partialEmittedForUtterance = false;
+                    earlybirdLastPartial = "";
+                    if (UsingEarlybird && Earlybird.EarlybirdLocalStt.Shared.IsLoadedInRam)
+                    {
+                        earlybirdStreamActive = Earlybird.EarlybirdLocalStt.Shared.StartStream(
+                            (ulong)Math.Max(1, Interlocked.Read(ref generation)),
+                            upd =>
+                            {
+                                string ebTxt = (upd?.Text ?? "").Trim();
+                                if (ebTxt.Length == 0 || ebTxt == earlybirdLastPartial || disposed) return;
+                                earlybirdLastPartial = ebTxt;
+                                partial = ebTxt;
+                                partialEmittedForUtterance = true;
+                                Raise(PartialTextChanged, new Result(ebTxt, -1, -1));
+                            });
+                    }
+                    else earlybirdStreamActive = false;
                     lock (stateGate)
                     {
                         firstSpeechTimestamp = chunkStart;
@@ -693,6 +741,7 @@ public sealed class SherpaAsr : IDisposable
                     }
                 }
                 AppendSamples(activeSpeech, vadFrame);
+                if (earlybirdStreamActive) Earlybird.EarlybirdLocalStt.Shared.FeedFloat16k(vadFrame);
                 sileroSamplesSincePartial += SileroWindowSamples;
                 lock (stateGate)
                 {
@@ -704,7 +753,12 @@ public sealed class SherpaAsr : IDisposable
                     activeSpeech.Count <= SampleRate * 9 / 2)
                 {
                     sileroSamplesSincePartial = 0;
-                    string draft = DecodeFinalOrPartial(activeSpeech.ToArray(), allowCloud: false);
+                    float[] partialBuf = activeSpeech.ToArray();
+                    if (!HasSpeechEnergy(partialBuf, out _, out _)) continue;
+                    // Speculatively warm WorldState + UIA + Swooplet once real speech reaches >= 240 ms.
+                    if (partialBuf.Length >= SampleRate * 6 / 25) SpeculativeCache.TriggerWarmSnapshot();
+                    if (earlybirdStreamActive) continue;
+                    string draft = DecodeFinalOrPartial(partialBuf, allowCloud: false);
                     if (draft.Length > 0 && draft != partial)
                     {
                         long now = Stopwatch.GetTimestamp();
@@ -727,6 +781,11 @@ public sealed class SherpaAsr : IDisposable
             }
             else
             {
+                lock (stateGate)
+                {
+                    float frameRms = Rms(vadFrame);
+                    if (frameRms < 0.015F) AdaptNoiseFloorLocked(frameRms);
+                }
                 PushPreRoll(vadFrame);
                 if (pendingTurn.Count > 0 && !sileroWasSpeaking)
                 {
@@ -766,10 +825,24 @@ public sealed class SherpaAsr : IDisposable
                     combined = merged;
                 }
 
+                // Drop ultra-quiet noise pops BEFORE SmartTurn / Parakeet / Whisper (kills idle CPU + hallucinated holds).
+                float segAvg = 0F, segPeak = 0F;
+                if (combined == null || combined.Length < MinSpeechSamples || !HasSpeechEnergy(combined, out segAvg, out segPeak))
+                {
+                    if (combined != null && combined.Length >= MinSpeechSamples)
+                        Program.Log($"SNR skipped quiet seg rms={segAvg:0.0000} peak={segPeak:0.0000} floor={noiseFloorRms:0.0000}");
+                    if (earlybirdStreamActive) { earlybirdStreamActive = false; earlybirdLastPartial = ""; try { Earlybird.EarlybirdLocalStt.Shared.ResetStream(); } catch { } }
+                    sileroWasSpeaking = false;
+                    activeSpeech.Clear();
+                    sileroSamplesSincePartial = 0;
+                    partial = "";
+                    partialEmittedForUtterance = false;
+                    continue;
+                }
+
                 // Smart Turn v3.2 semantic endpoint check (~12-16 ms CPU):
                 // Hold mid-sentence pauses up to 720 ms instead of cutting users off.
                 bool canHold = SmartTurnGate.IsAvailable &&
-                               combined != null &&
                                combined.Length >= SampleRate / 2 &&
                                combined.Length < SmartTurnMaxMergeSamples &&
                                !(!string.IsNullOrWhiteSpace(partial) && IsInstantExactCommand(partial, Actions.MatchesKnownAppName));
@@ -801,6 +874,26 @@ public sealed class SherpaAsr : IDisposable
 
     void EmitFinalizedSegment(float[] segmentSamples, string parakeetDraft, List<Result> partials, List<Result> finals)
     {
+        if (segmentSamples != null && segmentSamples.Length >= MinSpeechSamples && UsingEarlybird && !WhisperServer.IsAvailable)
+        {
+            if (TryDispatchEarlybirdHybrid(segmentSamples, parakeetDraft, partialEmittedForUtterance))
+            {
+                earlybirdStreamActive = false;
+                partialEmittedForUtterance = false;
+                return;
+            }
+        }
+        earlybirdStreamActive = false;
+        if (segmentSamples != null && segmentSamples.Length >= MinSpeechSamples &&
+            !WhisperServer.IsAvailable && Environment.GetEnvironmentVariable("FEATHER_GROQ") == "1" &&
+            !string.IsNullOrEmpty(ResolveGroqApiKey()))
+        {
+            if (TryDispatchGroqAsync(segmentSamples, parakeetDraft, partialEmittedForUtterance))
+            {
+                partialEmittedForUtterance = false;
+                return;
+            }
+        }
         string finalText = segmentSamples != null && segmentSamples.Length >= MinSpeechSamples
             ? DecodeFinalOrPartial(segmentSamples, allowCloud: true, lastParakeet: parakeetDraft)
             : "";
@@ -834,6 +927,10 @@ public sealed class SherpaAsr : IDisposable
 
         if (finalText.Length > 0)
         {
+            int wc = finalText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+            StageTimingRecorder.Shared.BeginTurn("voice", wc);
+            StageTimingRecorder.Shared.Mark(TimingStage.Commit);
+            StageTimingRecorder.Shared.Mark(TimingStage.SttDone, WhisperServer.IsAvailable ? "whisper-local" : "parakeet", wc);
             if (!partialEmittedForUtterance)
                 partials.Add(new Result(finalText, finalFirstMs, -1));
             finals.Add(new Result(finalText, finalFirstMs, finalLatencyMs));
@@ -841,11 +938,258 @@ public sealed class SherpaAsr : IDisposable
         partialEmittedForUtterance = false;
     }
 
+    bool TryDispatchGroqAsync(float[] rawSamples, string parakeetDraft, bool partialAlreadyEmitted)
+    {
+        if (!HasSpeechEnergy(rawSamples, out float rawAvgGate, out float rawPeakGate))
+        {
+            Program.Log($"SNR skipped final rms={rawAvgGate:0.0000} peak={rawPeakGate:0.0000} floor={noiseFloorRms:0.0000}");
+            return true;
+        }
+        bool hasWakeOverride = !string.IsNullOrWhiteSpace(parakeetDraft) &&
+            System.Text.RegularExpressions.Regex.IsMatch(parakeetDraft, @"\b(?:feather|lightning|stop|pause|mute|quiet|shut\s+up|volume|cancel)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!SpeakerGate.IsEnrolled && !hasWakeOverride &&
+            EchoMonitor.IsLikelyAcousticBleed(rawSamples, rawAvgGate, rawPeakGate, Environment.TickCount64))
+            return true;
+        if (rawSamples.Length >= SampleRate)
+            LastUtteranceAudio = (float[])rawSamples.Clone();
+        if (SpeakerGate.IsEnrolled && !SpeakerGate.ShouldAccept(rawSamples))
+            return true;
+        float[] prepared = PrepareAudio(rawSamples);
+        if (prepared == null) return true;
+
+        // Instant 0 ms Parakeet fast path for crisp known commands.
+        if (!string.IsNullOrWhiteSpace(parakeetDraft) && rawAvgGate >= 0.008F &&
+            IsInstantExactCommand(parakeetDraft, Actions.MatchesKnownAppName))
+        {
+            string fast = parakeetDraft.Trim();
+            lastParakeetCorroborated = true;
+            Program.Log($"Parakeet fast (0 ms): '{fast}' rms={rawAvgGate:0.0000}");
+            EmitAsyncFinal(fast, "parakeet-fast", partialAlreadyEmitted, firstSpeechTimestamp, lastSpeechTimestamp, firstPartialReported, currentFirstPartialMs);
+            ResetTurnTimestamps();
+            return true;
+        }
+
+        float floorSnap = noiseFloorRms;
+        float adaptiveQuiet = Math.Clamp(Math.Max(0.0028F, floorSnap * 4.0F), 0.0028F, 0.010F);
+        if (rawAvgGate < adaptiveQuiet && string.IsNullOrWhiteSpace(parakeetDraft))
+        {
+            Program.Log($"Groq Whisper skipped quiet uncorroborated rms={rawAvgGate:0.0000} floor={floorSnap:0.0000}");
+            lock (stateGate) emptyEndpointCount++;
+            ResetTurnTimestamps();
+            return true;
+        }
+
+        string groqKey = ResolveGroqApiKey();
+        if (string.IsNullOrEmpty(groqKey)) return false;
+
+        long gen = Interlocked.Read(ref generation);
+        long seq = Interlocked.Increment(ref groqSeq);
+        long firstTs = firstSpeechTimestamp, lastTs = lastSpeechTimestamp;
+        bool firstRep = firstPartialReported;
+        double firstMsSnap = currentFirstPartialMs;
+        ResetTurnTimestamps();
+
+        CancellationTokenSource oldCts;
+        CancellationTokenSource reqCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        lock (stateGate)
+        {
+            oldCts = groqCts;
+            groqCts = reqCts;
+        }
+        try { oldCts?.Cancel(); oldCts?.Dispose(); } catch { }
+
+        _ = Task.Run(async () =>
+        {
+            long sw0 = Stopwatch.GetTimestamp();
+            string backend = "groq";
+            try
+            {
+                StageTimingRecorder.Shared.BeginTurn("voice", 0);
+                StageTimingRecorder.Shared.Mark(TimingStage.Commit);
+                // Overlap CPU Parakeet corroboration with Groq HTTP when no live partial was captured (0 ms extra latency).
+                Task<string> pTask = string.IsNullOrWhiteSpace(parakeetDraft) && offlineRecognizer != null
+                    ? Task.Run(() => DecodeOfflineParakeet(prepared))
+                    : Task.FromResult(parakeetDraft ?? "");
+                string cloudText = await TryTranscribeGroqAsync(prepared, groqKey, reqCts.Token).ConfigureAwait(false);
+                if (reqCts.IsCancellationRequested || gen != Interlocked.Read(ref generation) || seq != Volatile.Read(ref groqSeq))
+                    return;
+                string pText = await pTask.ConfigureAwait(false);
+                if (reqCts.IsCancellationRequested || gen != Interlocked.Read(ref generation) || seq != Volatile.Read(ref groqSeq))
+                    return;
+
+                string finalText;
+                if (!string.IsNullOrEmpty(cloudText))
+                {
+                    double ms = ElapsedMs(sw0, Stopwatch.GetTimestamp());
+                    lock (stateGate)
+                    {
+                        decodeIterations++;
+                        lastDecodeMs = ms;
+                        if (ms > maxDecodeMs) maxDecodeMs = ms;
+                    }
+                    lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText) && TranscriptsAgree(cloudText, pText);
+                    bool quietUncorroborated = rawAvgGate < 0.0085F && string.IsNullOrWhiteSpace(pText);
+                    finalText = quietUncorroborated ? "" : FuseTranscripts(cloudText, pText, Actions.MatchesKnownAppName);
+                    Program.Log($"Groq Whisper ({ms:0} ms): '{cloudText}' | parakeet='{pText}' rms={rawAvgGate:0.0000} -> '{finalText}'");
+                }
+                else
+                {
+                    backend = "parakeet-fallback";
+                    finalText = pText ?? "";
+                }
+                EmitAsyncFinal(finalText, backend, partialAlreadyEmitted, firstTs, lastTs, firstRep, firstMsSnap);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Program.Log("Groq async fallback: " + ex.Message);
+            }
+        });
+        return true;
+    }
+
+    void ResetTurnTimestamps()
+    {
+        lock (stateGate)
+        {
+            endpointCount++;
+            firstSpeechTimestamp = -1;
+            lastSpeechTimestamp = -1;
+            firstPartialReported = false;
+            currentFirstPartialMs = -1;
+        }
+    }
+
+    void EmitAsyncFinal(string finalText, string backend, bool partialAlreadyEmitted, long firstTs, long lastTs, bool firstRep, double firstMsSnap)
+    {
+        long endNow = Stopwatch.GetTimestamp();
+        double finalLatencyMs = lastTs >= 0 ? ElapsedMs(lastTs, endNow) : -1;
+        double finalFirstMs = firstMsSnap;
+        lock (stateGate)
+        {
+            if (finalText.Length > 0)
+            {
+                if (!firstRep)
+                {
+                    finalFirstMs = firstTs >= 0 ? ElapsedMs(firstTs, endNow) : -1;
+                    lastFirstPartialMs = finalFirstMs;
+                }
+                lastFinalMs = finalLatencyMs;
+            }
+            else emptyEndpointCount++;
+        }
+        if (finalText.Length == 0) return;
+        int wc = finalText.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        StageTimingRecorder.Shared.Mark(TimingStage.SttDone, backend, wc);
+        if (!partialAlreadyEmitted) Raise(PartialTextChanged, new Result(finalText, finalFirstMs, -1));
+        Raise(UtteranceFinalized, new Result(finalText, finalFirstMs, finalLatencyMs));
+    }
+
+    bool TryDispatchEarlybirdHybrid(float[] rawSamples, string draft, bool partialAlreadyEmitted)
+    {
+        if (!HasSpeechEnergy(rawSamples, out float rawAvgGate, out float rawPeakGate))
+        {
+            if (earlybirdStreamActive) Earlybird.EarlybirdLocalStt.Shared.ResetStream();
+            Program.Log($"SNR skipped final rms={rawAvgGate:0.0000} peak={rawPeakGate:0.0000} floor={noiseFloorRms:0.0000}");
+            return true;
+        }
+        bool hasWakeOverride = !string.IsNullOrWhiteSpace(draft) &&
+            System.Text.RegularExpressions.Regex.IsMatch(draft, @"\b(?:feather|lightning|stop|pause|mute|quiet|shut\s+up|volume|cancel)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!SpeakerGate.IsEnrolled && !hasWakeOverride &&
+            EchoMonitor.IsLikelyAcousticBleed(rawSamples, rawAvgGate, rawPeakGate, Environment.TickCount64))
+        {
+            if (earlybirdStreamActive) Earlybird.EarlybirdLocalStt.Shared.ResetStream();
+            return true;
+        }
+        if (rawSamples.Length >= SampleRate)
+            LastUtteranceAudio = (float[])rawSamples.Clone();
+        if (SpeakerGate.IsEnrolled && !SpeakerGate.ShouldAccept(rawSamples))
+        {
+            if (earlybirdStreamActive) Earlybird.EarlybirdLocalStt.Shared.ResetStream();
+            return true;
+        }
+        float[] prepared = PrepareAudio(rawSamples);
+        if (prepared == null)
+        {
+            if (earlybirdStreamActive) Earlybird.EarlybirdLocalStt.Shared.ResetStream();
+            return true;
+        }
+
+        long gen = Interlocked.Read(ref generation);
+        long firstTs = firstSpeechTimestamp, lastTs = lastSpeechTimestamp;
+        bool firstRep = firstPartialReported;
+        double firstMsSnap = currentFirstPartialMs;
+        bool hadStream = earlybirdStreamActive;
+        string ebPartialSnap = earlybirdLastPartial;
+        earlybirdLastPartial = "";
+        ResetTurnTimestamps();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                long sw0 = Stopwatch.GetTimestamp();
+                string ebText = ebPartialSnap;
+                float ebConf = 0f;
+                if (hadStream && Earlybird.EarlybirdLocalStt.Shared.IsLoadedInRam)
+                {
+                    using var ebCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                    ebCts.CancelAfter(1200);
+                    var upd = await Earlybird.EarlybirdLocalStt.Shared.FinishCurrentUtteranceAsync(ebCts.Token).ConfigureAwait(false);
+                    if (upd != null && !string.IsNullOrWhiteSpace(upd.Text))
+                    {
+                        ebText = CleanTranscript(upd.Text);
+                        ebConf = upd.MinWordConfidence;
+                    }
+                }
+                double ebMs = ElapsedMs(sw0, Stopwatch.GetTimestamp());
+                if (gen != Interlocked.Read(ref generation)) return;
+
+                // Ultra-fast Earlybird-only path for exact trivial commands when near-certain (>= 0.96).
+                if (ebText.Length > 0 && ebConf >= Earlybird.EarlybirdLocalStt.HighConfidenceThreshold &&
+                    IsInstantExactCommand(ebText, Actions.MatchesKnownAppName))
+                {
+                    Program.Log($"Earlybird fast ({ebMs:0} ms, conf={ebConf:0.00}): '{ebText}' rms={rawAvgGate:0.0000}");
+                    EmitAsyncFinal(ebText, "earlybird-fast", partialAlreadyEmitted, firstTs, lastTs, firstRep, firstMsSnap);
+                    return;
+                }
+
+                // Refine with English-only Parakeet TDT v2 for high accuracy; fall back to confident Earlybird if Parakeet misses.
+                long p0 = Stopwatch.GetTimestamp();
+                string pText = DecodeOfflineParakeet(prepared);
+                double pMs = ElapsedMs(p0, Stopwatch.GetTimestamp());
+                if (gen != Interlocked.Read(ref generation)) return;
+
+                string finalText = pText.Length > 0 ? pText : (ebConf >= 0.80f ? ebText : "");
+                if (rawAvgGate < 0.0030F && rawPeakGate < 0.015F && ebConf < 0.85f) finalText = "";
+                Program.Log($"Earlybird ({ebMs:0} ms, conf={ebConf:0.00}): '{ebText}' | parakeet-v2 ({pMs:0} ms): '{pText}' rms={rawAvgGate:0.0000} -> '{finalText}'");
+                EmitAsyncFinal(finalText, pText.Length > 0 ? "earlybird+parakeet-v2" : "earlybird", partialAlreadyEmitted, firstTs, lastTs, firstRep, firstMsSnap);
+            }
+            catch (Exception ex)
+            {
+                Program.Log("Earlybird hybrid fallback: " + ex.Message);
+            }
+        });
+        return true;
+    }
+
     internal static float[] LastUtteranceAudio { get; private set; }
 
     string DecodeFinalOrPartial(float[] rawSamples, bool allowCloud, string lastParakeet = "")
     {
         if (rawSamples == null || rawSamples.Length < MinSpeechSamples) return "";
+        if (!HasSpeechEnergy(rawSamples, out float rawAvgGate, out float rawPeakGate))
+        {
+            if (allowCloud) Program.Log($"SNR skipped final rms={rawAvgGate:0.0000} peak={rawPeakGate:0.0000} floor={noiseFloorRms:0.0000}");
+            return "";
+        }
+        // Always-on time-aligned loopback envelope bleed guard (runs across SmartTurn's trailing silence lag).
+        // Explicit wake/stop/mute phrases pass through so users can shout commands over loud video playback.
+        bool hasWakeOverride = !string.IsNullOrWhiteSpace(lastParakeet) &&
+            System.Text.RegularExpressions.Regex.IsMatch(lastParakeet, @"\b(?:feather|lightning|stop|pause|mute|quiet|shut\s+up|volume|cancel)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (allowCloud && !SpeakerGate.IsEnrolled && !hasWakeOverride &&
+            EchoMonitor.IsLikelyAcousticBleed(rawSamples, rawAvgGate, rawPeakGate, Environment.TickCount64))
+            return "";
         if (allowCloud && rawSamples.Length >= SampleRate)
             LastUtteranceAudio = (float[])rawSamples.Clone();
         // Zero-VRAM CAM++ speaker verification: silent no-op until user enrolls a voiceprint ("enroll my voice").
@@ -856,21 +1200,31 @@ public sealed class SherpaAsr : IDisposable
         if (prepared == null) return "";
 
         // Option A0: zero-latency Parakeet-first fast path for exact, unambiguous local commands already decoded
-        // during speech (saves the entire 132-165 ms Whisper call). Whisper remains default for free-form speech.
-        if (allowCloud && !string.IsNullOrWhiteSpace(lastParakeet) && Rms(rawSamples) >= 0.008F &&
+        // during speech (saves the entire Whisper call). Whisper remains default for free-form speech.
+        if (allowCloud && !string.IsNullOrWhiteSpace(lastParakeet) && rawAvgGate >= 0.008F &&
             IsInstantExactCommand(lastParakeet, Actions.MatchesKnownAppName))
         {
             string fast = lastParakeet.Trim();
             lastParakeetCorroborated = true;
-            Program.Log($"Parakeet fast (0 ms): '{fast}' rms={Rms(rawSamples):0.0000}");
+            Program.Log($"Parakeet fast (0 ms): '{fast}' rms={rawAvgGate:0.0000}");
             return fast;
         }
 
         // Option A (primary): 100% local GPU whisper.cpp large-v3-turbo-q5_0 (unlimited, greedy -bs 1, prompted, zero 429).
         if (allowCloud && WhisperServer.IsAvailable)
         {
+            // Adaptive quiet-mic gate: catches soft speech on quiet mics (floor=0.0005 -> 0.0028) while blocking idle hiss.
+            float adaptiveQuiet = Math.Clamp(Math.Max(0.0028F, noiseFloorRms * 4.0F), 0.0028F, 0.010F);
+            if (rawAvgGate < adaptiveQuiet && string.IsNullOrWhiteSpace(lastParakeet))
+            {
+                Program.Log($"Whisper skipped quiet uncorroborated rms={rawAvgGate:0.0000} floor={noiseFloorRms:0.0000}");
+                return "";
+            }
+            float[] whisperInput = prepared.Length > SampleRate * 6
+                ? prepared[(prepared.Length - SampleRate * 6)..]
+                : prepared;
             long sw0 = Stopwatch.GetTimestamp();
-            string localWhisper = WhisperServer.TryTranscribe(EncodeWav16k(prepared));
+            string localWhisper = WhisperServer.TryTranscribe(EncodeWav16k(whisperInput));
             if (!string.IsNullOrEmpty(localWhisper))
             {
                 double ms = ElapsedMs(sw0, Stopwatch.GetTimestamp());
@@ -883,24 +1237,32 @@ public sealed class SherpaAsr : IDisposable
                 string pText = lastParakeet ?? "";
                 bool cliche = IsShortCliche(localWhisper);
                 bool nonAscii = HasNonAsciiLetter(localWhisper);
-                float rawAvg = Rms(rawSamples);
-                bool ultraQuiet = rawAvg < 0.0018F;
+                bool ultraQuiet = rawAvgGate < 0.0018F;
                 if (string.IsNullOrWhiteSpace(pText) && (cliche || nonAscii || ultraQuiet) && offlineRecognizer != null)
                     pText = DecodeOfflineParakeet(prepared);
                 lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText) && TranscriptsAgree(localWhisper, pText);
-                // Any ultra-quiet room noise where Parakeet hears nothing is a Whisper hallucination.
-                string fused = ultraQuiet && string.IsNullOrWhiteSpace(pText) ? "" : FuseTranscripts(localWhisper, pText, Actions.MatchesKnownAppName);
-                Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' rms={rawAvg:0.0000} -> '{fused}'");
+                bool quietUncorroborated = rawAvgGate < 0.0080F && string.IsNullOrWhiteSpace(pText);
+                bool quietDisagree = rawAvgGate < 0.0032F && !string.IsNullOrWhiteSpace(pText) && !TranscriptsAgree(localWhisper, pText);
+                // Any quiet room noise where Parakeet hears nothing (or completely disagrees) is a Whisper hallucination.
+                string fused = ((ultraQuiet || quietUncorroborated) && string.IsNullOrWhiteSpace(pText)) || quietDisagree
+                    ? "" : FuseTranscripts(localWhisper, pText, Actions.MatchesKnownAppName);
+                Program.Log($"Whisper Local ({ms:0} ms): '{localWhisper}' | parakeet='{pText}' rms={rawAvgGate:0.0000} -> '{fused}'");
                 return fused;
             }
         }
 
-        // Option B (opt-in via FEATHER_GROQ=1): Groq Whisper-large-v3-turbo fallback.
+        // Option B (opt-in via FEATHER_GROQ=1): Groq Whisper-large-v3-turbo, fused with local Parakeet so non-ASCII/loop/outro hallucinations never win.
         if (allowCloud && Environment.GetEnvironmentVariable("FEATHER_GROQ") == "1")
         {
             string groqKey = ResolveGroqApiKey();
             if (!string.IsNullOrEmpty(groqKey))
             {
+                float adaptiveQuiet = Math.Clamp(Math.Max(0.0028F, noiseFloorRms * 4.0F), 0.0028F, 0.010F);
+                if (rawAvgGate < adaptiveQuiet && string.IsNullOrWhiteSpace(lastParakeet))
+                {
+                    Program.Log($"Groq Whisper skipped quiet uncorroborated rms={rawAvgGate:0.0000} floor={noiseFloorRms:0.0000}");
+                    return "";
+                }
                 long sw0 = Stopwatch.GetTimestamp();
                 string cloudText = TryTranscribeGroq(prepared, groqKey);
                 if (!string.IsNullOrEmpty(cloudText))
@@ -912,8 +1274,18 @@ public sealed class SherpaAsr : IDisposable
                         lastDecodeMs = ms;
                         if (ms > maxDecodeMs) maxDecodeMs = ms;
                     }
-                    Program.Log($"Groq Whisper ({ms:0} ms): {cloudText}");
-                    return cloudText;
+                    string pText = lastParakeet ?? "";
+                    bool nonAscii = HasNonAsciiLetter(cloudText);
+                    bool cliche = IsShortCliche(cloudText);
+                    bool outro = IsOutroGhost(cloudText);
+                    bool repeated = HasRepeatedPhrase(cloudText);
+                    if (string.IsNullOrWhiteSpace(pText) && (rawAvgGate < 0.012F || nonAscii || cliche || outro || repeated) && offlineRecognizer != null)
+                        pText = DecodeOfflineParakeet(prepared);
+                    lastParakeetCorroborated = !string.IsNullOrWhiteSpace(pText) && TranscriptsAgree(cloudText, pText);
+                    bool quietUncorroborated = rawAvgGate < 0.0085F && string.IsNullOrWhiteSpace(pText);
+                    string fused = quietUncorroborated ? "" : FuseTranscripts(cloudText, pText, Actions.MatchesKnownAppName);
+                    Program.Log($"Groq Whisper ({ms:0} ms): '{cloudText}' | parakeet='{pText}' rms={rawAvgGate:0.0000} -> '{fused}'");
+                    return fused;
                 }
             }
         }
@@ -1004,8 +1376,13 @@ public sealed class SherpaAsr : IDisposable
         return "";
     }
 
-    static string TryTranscribeGroq(float[] samples, string apiKey)
+    static string TryTranscribeGroq(float[] samples, string apiKey) =>
+        TryTranscribeGroqAsync(samples, apiKey, CancellationToken.None).GetAwaiter().GetResult();
+
+    static async Task<string> TryTranscribeGroqAsync(float[] samples, string apiKey, CancellationToken ct)
     {
+        if (Environment.TickCount64 < Interlocked.Read(ref groqCooldownUntil))
+            return "";
         try
         {
             byte[] wav = EncodeWav16k(samples);
@@ -1017,21 +1394,31 @@ public sealed class SherpaAsr : IDisposable
             form.Add(new StringContent("en"), "language");
             form.Add(new StringContent("0"), "temperature");
             form.Add(new StringContent("json"), "response_format");
-            form.Add(new StringContent(GroqPrompt), "prompt");
+            string prompt = GroqPrompt;
+            if (prompt.Length > 0) form.Add(new StringContent(prompt), "prompt");
 
             using var req = new HttpRequestMessage(HttpMethod.Post, GroqUrl) { Content = form };
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            using var resp = GroqHttp.Send(req);
+            using var resp = await GroqHttp.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
-                Program.Log($"Groq Whisper HTTP {(int)resp.StatusCode} — falling back to local Parakeet");
+                int code = (int)resp.StatusCode;
+                if (code == 429)
+                {
+                    long waitMs = 30_000;
+                    if (resp.Headers.RetryAfter?.Delta is TimeSpan ra)
+                        waitMs = Math.Clamp((long)ra.TotalMilliseconds, 5_000, 60_000);
+                    Interlocked.Exchange(ref groqCooldownUntil, Environment.TickCount64 + waitMs);
+                }
+                Program.Log($"Groq Whisper HTTP {code} — falling back to local Parakeet" + (code == 429 ? " (30s cooldown)" : ""));
                 return "";
             }
-            string json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("text", out var txt))
                 return CleanTranscript(txt.GetString() ?? "");
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
             Program.Log("Groq Whisper fallback: " + ex.Message);
@@ -1156,6 +1543,8 @@ public sealed class SherpaAsr : IDisposable
         int neededSilence = uttMaxRms >= 0.025F && voicedSamples >= 4800 && utterance.Count <= SampleRate * 3
             ? ShortCommandSilenceSamples
             : EndpointSilenceSamples;
+        if (VoiceSmartHelpers.HasTrailingContinuationWord(partial))
+            neededSilence = Math.Max(neededSilence, (int)(SampleRate * 0.90F));
         bool hitEndpoint = silenceSamples >= neededSilence;
 
         if (!hitEndpoint && !hitMax && !steadyNoiseLoop)
@@ -1322,13 +1711,18 @@ public sealed class SherpaAsr : IDisposable
             return "";
         if ((cliche || nonAscii) && (p.Length == 0 || (cliche && IsBackchannelOrFiller(p)))) return "";
         string wBare = StripPunctLower(w);
+        if (wBare.Length == 1 && wBare != "i" && !TranscriptsAgree(w, p)) return "";
         if ((wBare is "thank you" or "thanks" or "bye" or "goodbye" || IsRepeatedCliche(w)) && !TranscriptsAgree(w, p)) return "";
         if (cliche && !TranscriptsAgree(w, p) && p.Length <= 12) return "";
         if (HasRepeatedPhrase(w) && !HasRepeatedPhrase(p)) return IsBackchannelOrFiller(p) ? "" : p;
         if (wBare == "you" && StripPunctLower(p) != "you") return "";
         if (p.Length == 0 && (w.Contains('\n') || w.Contains('\r'))) return "";
+        // Repair single-utterance Whisper phonetic slips even when Parakeet missed the word.
         if (p.Length == 0)
-            return wBare is "im" or "i" or "ive" or "id" or "ill" or "youre" or "thats" or "its" or "and" or "but" or "so" or "the" ? "" : w;
+        {
+            if (wBare is "im" or "i" or "ive" or "id" or "ill" or "youre" or "thats" or "its" or "and" or "but" or "so" or "the") return "";
+            return RepairCommandPhonetics(w);
+        }
 
         // If Parakeet heard a crisp directed request while Whisper drifted into self-monologue on the same tail
         // (e.g. "Can you actually go to Brave Browser and open YouTube?" vs "I think I should go to Brave browser..."), keep Parakeet.
@@ -1342,8 +1736,9 @@ public sealed class SherpaAsr : IDisposable
         // (repairing the leading verb when Parakeet dropped it).
         if (matchesKnownApp != null)
         {
-            bool pHasAction = System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:open|close|kill|focus|switch\s+to|launch|click(?:\s+on)?)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            var wVerb = System.Text.RegularExpressions.Regex.Match(w, @"^(open|launch|focus|switch\s+to|click(?:\s+on)?)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            // Only substitute known app names on app-launch/focus verbs — NEVER on "click on" (prevents "Click on the Jades." -> "Click on Clock").
+            bool pHasAction = System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(?:open|close|kill|focus|switch\s+to|launch)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var wVerb = System.Text.RegularExpressions.Regex.Match(w, @"^(open|launch|focus|switch\s+to)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             if (pHasAction || wVerb.Success)
             {
                 foreach (System.Text.RegularExpressions.Match tok in System.Text.RegularExpressions.Regex.Matches(p, @"\b[A-Za-z][A-Za-z0-9\-]{3,}\b"))
@@ -1396,13 +1791,69 @@ public sealed class SherpaAsr : IDisposable
                     w = System.Text.RegularExpressions.Regex.Replace(w, rxSplit, digits);
             }
         }
-        // Smart command-clarity comparison: when Whisper garbles a common command word (e.g. "open the Nintab?")
-        // while Parakeet hears clean English command phrasing ("open the new tab?"), prefer Parakeet.
+        // Keep Whisper's 4-digit numbers (e.g. "2048 game") instead of letting Parakeet truncate them to "240 game".
+        var w4 = System.Text.RegularExpressions.Regex.Match(w, @"\b\d{4}\b");
+        var pShort = System.Text.RegularExpressions.Regex.Match(p, @"\b\d{2,3}\b");
+        if (w4.Success && pShort.Success && !p.Contains(w4.Value, StringComparison.Ordinal) && TranscriptsAgree(w, p))
+            return RepairCommandPhonetics(w);
+        // Smart command-clarity comparison + phonetic repair for misheard UI nouns (e.g. "Nintab" / "new tub" / "new top").
         int wScore = ScoreCommandClarity(w, matchesKnownApp);
         int pScore = ScoreCommandClarity(p, matchesKnownApp);
         if ((TranscriptsAgree(w, p) && pScore > wScore) || pScore >= wScore + 3)
+            return RepairCommandPhonetics(p);
+        // Word-level splice: if Parakeet has a clean command bigram ("new tab") where Whisper garbled the tail word.
+        if (System.Text.RegularExpressions.Regex.IsMatch(p, @"\b(new|close|next|previous|prev|reopen)\s+tab\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+            !System.Text.RegularExpressions.Regex.IsMatch(w, @"\b(?:new|close|next|previous|prev|reopen)\s+tab\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+            System.Text.RegularExpressions.Regex.IsMatch(w, @"\b(?:open|close|next|previous|prev|reopen|new|nin|in\s+a)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            string spliced = RepairCommandPhonetics(w);
+            if (System.Text.RegularExpressions.Regex.IsMatch(spliced, @"\b(?:new|close|next|previous|prev|reopen)\s+tab\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                return spliced;
             return p;
-        return w;
+        }
+        return RepairCommandPhonetics(w);
+    }
+
+    internal static string RepairCommandPhonetics(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return text ?? "";
+        string s = text.Trim();
+        if (System.Text.RegularExpressions.Regex.IsMatch(s, @"^(?:please\s+)?(?:type|write|say|speak)\s+", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            return s;
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\b(open|reopen|close)\s+(?:the\s+|a\s+)?(?:nintab|newtab|new\s+(?:tub|top|tap|tag|cab|dub|sub|lab)|nude\s+tab)\b", "$1 a new tab", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\b(new|close|next|previous|prev|last|reopen|restore|this|that)\s+(?:tub|top|tap|tag|cab|dub|sub|tabe)\b", "$1 tab", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\b(?:nintab|newtab)\b", "new tab", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\b(open)\s+a\s+new\s+tab\b", "$1 a new tab", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\b(reopen|close)\s+a\s+new\s+tab\b", "$1 the tab", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return s;
+    }
+
+    internal bool HasSpeechEnergy(float[] samples, out float avgRms, out float peakRms)
+    {
+        avgRms = 0F;
+        peakRms = 0F;
+        if (samples == null || samples.Length == 0) return false;
+        double sumSq = 0;
+        for (int i = 0; i < samples.Length; i++)
+        {
+            float v = samples[i];
+            float a = MathF.Abs(v);
+            if (a > peakRms) peakRms = a;
+            sumSq += v * (double)v;
+        }
+        avgRms = (float)Math.Sqrt(sumSq / samples.Length);
+        float envMin = 0F;
+        if (float.TryParse(Environment.GetEnvironmentVariable("FEATHER_SNR_MIN_RMS"), out float customMin))
+            envMin = Math.Clamp(customMin, 0.001F, 0.05F);
+        float floor = Math.Clamp(noiseFloorRms, 0.0003F, 0.012F);
+        float minAvg = envMin > 0F ? envMin : Math.Clamp(Math.Max(0.0020F, floor * 2.8F), 0.0020F, 0.010F);
+        float minPeak = Math.Clamp(Math.Max(0.0060F, floor * 4.5F), 0.0060F, 0.025F);
+        // Quiet-mic speech rescue: real quiet speech on low-floor mics (floor ~0.0005-0.0008) often has
+        // rms=0.0012..0.0019 with strong syllable peaks (peak=0.04..0.13); flat room hiss stays peak <0.010.
+        if (envMin <= 0F && peakRms >= Math.Max(0.022F, floor * 14.0F) &&
+            avgRms >= Math.Clamp(Math.Max(0.0011F, floor * 2.0F), 0.0011F, 0.008F))
+            return true;
+        return peakRms >= minPeak && avgRms >= minAvg;
     }
 
     static readonly string[] CommonCommandPhrases =
@@ -1486,6 +1937,20 @@ public sealed class SherpaAsr : IDisposable
                     same = w[i + k] == w[i + n + k] && w[i + k] == w[i + n * 2 + k];
                 if (same) return true;
             }
+            if (n >= 2)
+            {
+                for (int i = 0; i + n * 2 <= w.Length; i++)
+                {
+                    bool same2 = true;
+                    for (int k = 0; k < n && same2; k++)
+                        same2 = w[i + k] == w[i + n + k];
+                    if (same2)
+                    {
+                        if (n == 2 && w[i] == w[i + 1]) continue; // allow "no no", "go go", "wait wait"
+                        return true;
+                    }
+                }
+            }
         }
         return false;
     }
@@ -1493,9 +1958,13 @@ public sealed class SherpaAsr : IDisposable
     internal static bool IsInstantExactCommand(string text, Func<string, bool> matchesKnownApp = null)
     {
         string t = StripPunctLower(text);
+        if (t.Length == 0 || t.Length > 64) return false;
+        // Strip polite / conversational lead-ins ("Okay, can you open a new tab?" -> "open a new tab")
+        // without stripping conditionals or negations ("don't", "if", "when", "unless").
+        t = StripPoliteLead(t);
         if (t.Length == 0 || t.Length > 36) return false;
         if (t is "scroll up" or "scroll down" or "scroll to top" or "scroll to the top" or "scroll to bottom" or "scroll to the bottom" or
-            "new tab" or "open new tab" or "open a new tab" or "reopen tab" or "reopen the tab" or "next tab" or "previous tab" or "prev tab" or
+            "new tab" or "open new tab" or "open a new tab" or "open the new tab" or "reopen tab" or "reopen the tab" or "next tab" or "previous tab" or "prev tab" or
             "go back" or "go forward" or "refresh" or "reload" or "find" or "zoom in" or "zoom out" or "reset zoom" or
             "full screen" or "fullscreen" or "undo" or "undo that" or "copy" or "paste" or "select all" or
             "enter" or "press enter" or "escape" or "esc" or
@@ -1504,10 +1973,10 @@ public sealed class SherpaAsr : IDisposable
             "turn off lightning mode" or "turn off lightning" or "turn lightning mode off" or "turn lightning off" or
             "normal speed" or "normal mode" or "go faster" or "go fastest" or "speed up" or "slow down" or
             "volume up" or "volume down" or "turn it up" or "turn it down" or "louder" or "quieter" or
-            "mute" or "unmute" or "mute this app" or "unmute this app" or "pause" or "resume" or
+            "mute" or "unmute" or "mute this app" or "unmute this app" or "mute youtube" or "mute the youtube video" or "unmute youtube" or "pause" or "resume" or
             "pause the video" or "pause the music" or "next track" or "next song" or "previous track" or "previous song" or
-            "skip halfway" or "skip halfway in the video" or "go halfway" or "take a screenshot" or "screenshot" or
-            "show desktop" or "switch window" or "alt tab" or "close tab" or "close the tab" or
+            "skip halfway" or "skip halfway through" or "skip exactly halfway" or "skip exactly halfway through" or "skip halfway in the video" or "go halfway" or "take a screenshot" or "screenshot" or
+            "show desktop" or "switch window" or "alt tab" or "close tab" or "close the tab" or "close video" or "close the video" or
             "stop" or "stop it" or "stop that" or "stop playing" or "cancel" or "cancel that" or
             "stop working" or "stop listening" or "pause listening" or "go to sleep")
             return true;
@@ -1519,6 +1988,23 @@ public sealed class SherpaAsr : IDisposable
             if (m.Success && matchesKnownApp(m.Groups[1].Value.Trim())) return true;
         }
         return false;
+    }
+
+    internal static string StripPoliteLead(string t)
+    {
+        if (string.IsNullOrEmpty(t)) return "";
+        string cur = t.Trim();
+        for (int i = 0; i < 4; i++)
+        {
+            string next = System.Text.RegularExpressions.Regex.Replace(
+                cur,
+                @"^(?:(?:hey|hi|yo)\s+feather|(?:okay|ok|alright|well|so|uh+|um+|yeah|yes|yep)|(?:can|could|would|will)\s+you|please|go\s+ahead\s+and)\s+",
+                "",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+            if (next == cur) break;
+            cur = next;
+        }
+        return cur;
     }
 
     static bool IsRepeatedCliche(string text)
@@ -1762,6 +2248,10 @@ public sealed class SherpaAsr : IDisposable
     {
         string failure = null;
         Interlocked.Increment(ref generation);
+        Interlocked.Increment(ref groqSeq);
+        CancellationTokenSource oldGroq;
+        lock (stateGate) { oldGroq = groqCts; groqCts = null; }
+        try { oldGroq?.Cancel(); oldGroq?.Dispose(); } catch { }
         lock (queueGate) { pending.Clear(); queuedChunks = 0; }
         lock (engineGate)
         {
@@ -1777,6 +2267,7 @@ public sealed class SherpaAsr : IDisposable
             preRollPos = 0;
             ResetOfflineUtteranceState();
             try { sileroVad?.Reset(); } catch { }
+            if (UsingEarlybird) { earlybirdStreamActive = false; earlybirdLastPartial = ""; try { Earlybird.EarlybirdLocalStt.Shared.ResetStream(); } catch { } }
             lock (stateGate)
             {
                 firstSpeechTimestamp = -1;
@@ -1803,6 +2294,10 @@ public sealed class SherpaAsr : IDisposable
             IsAvailable = false;
         }
         lifetime.Cancel();
+        Interlocked.Increment(ref groqSeq);
+        CancellationTokenSource oldGroq;
+        lock (stateGate) { oldGroq = groqCts; groqCts = null; }
+        try { oldGroq?.Cancel(); oldGroq?.Dispose(); } catch { }
         try { audioAvailable.Set(); } catch { }
 
         bool finished = true;

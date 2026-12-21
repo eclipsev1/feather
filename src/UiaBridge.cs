@@ -26,6 +26,30 @@ internal static class UiaBridge
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+    static bool IsDesktopPointUncovered(int x, int y)
+    {
+        try
+        {
+            IntPtr h = WindowFromPoint(new POINT { X = x, Y = y });
+            if (h == IntPtr.Zero) return false;
+            var sb = new System.Text.StringBuilder(64);
+            GetClassName(h, sb, sb.Capacity);
+            string cls = sb.ToString();
+            if (cls is "SysListView32" or "SHELLDLL_DefView" or "Progman" or "WorkerW") return true;
+            IntPtr root = GetAncestor(h, 2); // GA_ROOT
+            if (root == IntPtr.Zero) return false;
+            sb.Clear();
+            GetClassName(root, sb, sb.Capacity);
+            string rcls = sb.ToString();
+            return rcls is "Progman" or "WorkerW";
+        }
+        catch { return false; }
+    }
 
     static T OnMta<T>(Func<T> work, int timeoutMs, CancellationToken ct)
     {
@@ -53,14 +77,36 @@ internal static class UiaBridge
         return upper.Contains("SIGN IN") || upper.Contains("LOG IN") || upper.Contains("LOGIN");
     }
 
-    internal static async Task<List<ElementInfo>> ListAsync(IntPtr foreground, int max = 36, CancellationToken ct = default)
+    internal static async Task<List<ElementInfo>> ListAsync(IntPtr foreground, int max = 40, string goalHint = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        return await Task.Run(() => OnMta(() => ListCore(foreground, max), 260, ct), ct).ConfigureAwait(false)
+        return await Task.Run(() => OnMta(() => ListCore(foreground, max, goalHint), 320, ct), ct).ConfigureAwait(false)
             ?? new List<ElementInfo>();
     }
 
-    static List<ElementInfo> ListCore(IntPtr foreground, int max)
+    internal static async Task<List<ElementInfo>> ListAsync(IntPtr foreground, int max, CancellationToken ct)
+        => await ListAsync(foreground, max, null, ct).ConfigureAwait(false);
+
+    static readonly HashSet<string> GoalStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "this", "that", "and", "for", "with", "into", "from", "your", "please", "can", "you", "could",
+        "click", "press", "tap", "button", "icon", "open", "just", "here", "there", "now", "one", "my", "to", "in", "on", "of"
+    };
+
+    static string[] ExtractGoalTokens(string goal)
+    {
+        if (string.IsNullOrWhiteSpace(goal)) return Array.Empty<string>();
+        var list = new List<string>(8);
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(goal.ToLowerInvariant(), @"[a-z0-9]{2,}"))
+        {
+            string tok = m.Value;
+            if (!GoalStopWords.Contains(tok) && !list.Contains(tok)) list.Add(tok);
+            if (list.Count >= 10) break;
+        }
+        return list.ToArray();
+    }
+
+    static List<ElementInfo> ListCore(IntPtr foreground, int max, string goalHint)
     {
         var list = new List<ElementInfo>();
         if (foreground == IntPtr.Zero) return list;
@@ -98,12 +144,15 @@ internal static class UiaBridge
             try { all = root.FindAll(TreeScope.Descendants, filter); }
             catch { all = root.FindAll(TreeScope.Descendants, Condition.TrueCondition); }
         }
-        int count = Math.Min(all.Count, 300);
+        int count = Math.Min(all.Count, 650);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var vs = Actions.VirtualScreen;
-        var primary = new List<ElementInfo>(max);
-        var secondary = new List<ElementInfo>(max);
-        for (int i = 0; i < count && (primary.Count < max || secondary.Count < max); i++)
+        Actions.WindowRect(foreground, out var wr);
+        int chromeBottomY = wr.Bottom > wr.Top + 200 ? wr.Top + 135 : vs.Top + 135;
+        string[] goalTokens = ExtractGoalTokens(goalHint);
+        bool wantsCopy = !string.IsNullOrWhiteSpace(goalHint) && goalHint.Contains("copy", StringComparison.OrdinalIgnoreCase);
+        var scored = new List<(ElementInfo info, int score)>(Math.Min(count, 200));
+        for (int i = 0; i < count; i++)
         {
             AutomationElement e;
             try { e = all[i]; } catch { continue; }
@@ -133,19 +182,35 @@ internal static class UiaBridge
                     Enabled = true,
                     RuntimeId = rid
                 };
-                // Prioritize actionable chrome (inputs, buttons, tabs, links) ahead of long ListItem/MenuItem lists.
-                if (type == ControlType.Edit || type == ControlType.ComboBox || type == ControlType.Button ||
-                    type == ControlType.TabItem || type == ControlType.Hyperlink || type == ControlType.CheckBox ||
-                    type == ControlType.RadioButton)
+                int score = type == ControlType.Edit || type == ControlType.ComboBox ? 45
+                    : type == ControlType.Button || type == ControlType.MenuItem ? 35
+                    : type == ControlType.Hyperlink || type == ControlType.CheckBox || type == ControlType.RadioButton ? 28
+                    : type == ControlType.TabItem ? 14 : 18;
+                // Prioritize in-page content controls over browser tabs / window chrome (top ~135px).
+                if (cy >= chromeBottomY) score += 32;
+                string lowName = name.ToLowerInvariant();
+                if (wantsCopy && lowName.Contains("copy", StringComparison.Ordinal)) score += 160;
+                foreach (string tok in goalTokens)
                 {
-                    if (primary.Count < max) primary.Add(info);
+                    if (lowName.Contains(tok, StringComparison.Ordinal)) { score += 110; break; }
                 }
-                else if (secondary.Count < max) secondary.Add(info);
+                if (lowName is "minimize" or "maximize" or "restore" or "close" or "back" or "forward" or "reload")
+                    score -= 18;
+                scored.Add((info, score));
             }
             catch { }
         }
-        list.AddRange(primary);
-        for (int i = 0; i < secondary.Count && list.Count < max; i++) list.Add(secondary[i]);
+        scored.Sort((a, b) =>
+        {
+            int c = b.score.CompareTo(a.score);
+            if (c != 0) return c;
+            c = a.info.Y.CompareTo(b.info.Y);
+            return c != 0 ? c : a.info.X.CompareTo(b.info.X);
+        });
+        int take = Math.Min(max, scored.Count);
+        for (int i = 0; i < take; i++) list.Add(scored[i].info);
+        // Re-order selected shortlist top-to-bottom so [1]..[N] tags read cleanly down the screen.
+        list.Sort((a, b) => { int c = a.Y.CompareTo(b.Y); return c != 0 ? c : a.X.CompareTo(b.X); });
         return list;
     }
 
@@ -283,17 +348,23 @@ internal static class UiaBridge
             }
             catch { }
         }
-        if (best == null) return false;
-        if (IsHighRisk(best.Current.Name ?? "")) return false;
-        try
+        if (best == null || bestScore < 55) return false;
+        string bestName = best.Current.Name ?? "";
+        if (IsHighRisk(bestName)) return false;
+        Program.Log($"UiaBridge click '{bestName}' for target='{target}' score={bestScore}");
+        // Skip silent no-op InvokePattern on Electron/Chromium web views; physical click fires React/DOM handlers reliably.
+        if (!Actions.IsElectronOrBrowser(foreground))
         {
-            if (best.TryGetCurrentPattern(InvokePattern.Pattern, out object pattern))
+            try
             {
-                ((InvokePattern)pattern).Invoke();
-                return true;
+                if (best.TryGetCurrentPattern(InvokePattern.Pattern, out object pattern))
+                {
+                    ((InvokePattern)pattern).Invoke();
+                    return true;
+                }
             }
+            catch { }
         }
-        catch { }
         try
         {
             System.Windows.Rect r = best.Current.BoundingRectangle;
@@ -404,14 +475,47 @@ internal static class UiaBridge
         return hit != null && bestScore >= 60;
     }
 
+    internal static int MatchShellLabelScore(string rawShellName, string normalized)
+    {
+        if (string.IsNullOrWhiteSpace(rawShellName) || string.IsNullOrWhiteSpace(normalized)) return 0;
+        string cleaned = System.Text.RegularExpressions.Regex.Replace(
+            rawShellName.Trim(),
+            @"\s*(?:-\s*\d+\s+running\s+windows?(?:\s+pinned)?|\bpinned\b)\s*$",
+            "",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+        string normClean = Normalize(cleaned);
+        if (normClean.Length == 0) return 0;
+        if (normClean == normalized) return 100;
+        string[] rawWant = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string[] want = rawWant.Where(w => w is not ("app" or "window" or "browser")).ToArray();
+        if (want.Length == 0) want = rawWant;
+        string[] have = normClean.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (want.Length == 0 || have.Length == 0) return 0;
+        if (string.Join(' ', want) == normClean) return 100;
+        // Reject taskbar buttons with 2+ unrelated extra words (e.g. "Antigravity Quota Watcher" when user said "Antigravity").
+        if (want.All(w => have.Any(h => h == w)) && have.Length - want.Length <= 1)
+            return 88 - (have.Length - want.Length) * 8;
+        return 0;
+    }
+
+    static readonly HashSet<string> UnrequestedActionVerbs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "install", "uninstall", "download", "setup", "update", "reset", "restart",
+        "remove", "bookmark", "share", "extension", "store"
+    };
+
     internal static int MatchLabelScore(string label, string normalized)
     {
         if (label.Length == 0 || normalized.Length == 0) return 0;
         if (label == normalized) return 100;
-        if (label.Contains(normalized) || (label.Length >= 4 && normalized.Contains(label) && label.Length * 2 >= normalized.Length)) return 65;
         string[] wantTokens = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string[] labelTokens = label.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (wantTokens.Length == 0 || labelTokens.Length == 0) return 0;
+        // Never let a generic target ("2048 board", "spotify") click an unrequested Install/Download/Uninstall/Reset button.
+        foreach (string lt in labelTokens)
+            if (UnrequestedActionVerbs.Contains(lt) && !wantTokens.Contains(lt, StringComparer.OrdinalIgnoreCase))
+                return 0;
+        if (label.Contains(normalized) || (label.Length >= 4 && normalized.Contains(label) && label.Length * 2 >= normalized.Length)) return 65;
         int matched = 0, significant = 0;
         bool fuzzyUsed = false;
         foreach (string w in wantTokens)
@@ -522,13 +626,15 @@ internal static class UiaBridge
                 if (type != ControlType.Button && type != ControlType.ListItem && type != ControlType.MenuItem && type != ControlType.Hyperlink)
                     continue;
                 string rawName = (e.Current.Name ?? "").Trim();
-                string label = Normalize(rawName);
-                int score = MatchLabelScore(label, normalized);
+                int score = isDesktop
+                    ? MatchLabelScore(Normalize(rawName), normalized)
+                    : MatchShellLabelScore(rawName, normalized);
                 if (score == 0) continue;
                 System.Windows.Rect r = e.Current.BoundingRectangle;
                 if (double.IsNaN(r.Width) || double.IsInfinity(r.Width) || r.Width < 4 || r.Height < 4) continue;
                 int cx = (int)Math.Round(r.X + r.Width / 2), cy = (int)Math.Round(r.Y + r.Height / 2);
                 if (cx < 0 || cy < 0 || cx > Actions.VirtualScreen.Right || cy > Actions.VirtualScreen.Bottom) continue;
+                if (isDesktop && !IsDesktopPointUncovered(cx, cy)) continue;
                 if (!isDesktop && type == ControlType.Button) score += 12;
                 if (score > bestScore)
                 {

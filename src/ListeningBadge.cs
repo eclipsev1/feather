@@ -1,17 +1,20 @@
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
 using System.Text.Json;
 
 namespace Lightning;
 
 public enum MicState { Starting, Listening, Paused, Unavailable }
 
+/// <summary>
+/// Native layered-window fallback pill with Echo's 7-puff organic breathing cloud orb
+/// adapted to Feather's sky-blue / muted-slate / lightning-gold palette (zero slow frames).
+/// </summary>
 internal sealed class ListeningBadge : IDisposable
 {
     internal const int Size = 164;
     const int Center = Size / 2;
-    const int PillW = 152, PillH = 40, PillTop = 18;
-    const int OrbDrawSize = 28;
+    const int PillW = 156, PillH = 42, PillTop = 17;
+    const int EdgeN = 72;
 
     internal sealed record Timing(int Attack, int Release, int Breath, int FastBreath,
         int Pulse, int Ring, int Caption);
@@ -25,43 +28,64 @@ internal sealed class ListeningBadge : IDisposable
     internal static readonly Timing Motion = Read<Timing>("motion");
     static readonly float PillY = PillTop + PillH / 2f;
     static readonly float ButtonX = Center + PillW / 2f - 18f;
-    static readonly ImageAttributes AmberTint = BuildAmberTint();
-    readonly Bitmap orbArt = LoadFeatherArt();
+
+    // 7-puff cloud geometry (MIT Echo bar.rs:294-334)
+    static readonly (float Px, float Py, float R)[] Puffs = BuildPuffs();
+    static readonly float[] ThCos = BuildCos();
+    static readonly float[] ThSin = BuildSin();
+
+    readonly float[] bestBuf = new float[EdgeN];
+    readonly float[] smoothBuf = new float[EdgeN];
+    readonly PointF[] cloudPts = new PointF[EdgeN];
+
     readonly Font font = new("Segoe UI Semibold", 12f, GraphicsUnit.Pixel);
     readonly SolidBrush ink = new(Color.FromArgb(241, 245, 249));
+    readonly SolidBrush goldInk = new(Color.FromArgb(255, 249, 232));
+    readonly Pen cloudRim = new(Color.FromArgb(95, 255, 255, 255), 1.1f);
+    readonly SolidBrush cloudGloss = new(Color.FromArgb(145, 255, 255, 255));
     readonly StringFormat leftFmt = new(StringFormat.GenericDefault)
     {
         Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center,
         Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap
     };
 
+    static (float Px, float Py, float R)[] BuildPuffs()
+    {
+        (float ang, float dist, float r)[] raw =
+        {
+            (0f, 0f, 0.60f),
+            (-100f, 0.40f, 0.46f),
+            (-38f, 0.44f, 0.42f),
+            (22f, 0.43f, 0.45f),
+            (84f, 0.42f, 0.44f),
+            (146f, 0.45f, 0.40f),
+            (205f, 0.43f, 0.46f),
+        };
+        var res = new (float, float, float)[raw.Length];
+        for (int i = 0; i < raw.Length; i++)
+        {
+            float rad = raw[i].ang * MathF.PI / 180f;
+            res[i] = (raw[i].dist * MathF.Cos(rad), raw[i].dist * MathF.Sin(rad), raw[i].r);
+        }
+        return res;
+    }
+
+    static float[] BuildCos()
+    {
+        var arr = new float[EdgeN];
+        for (int i = 0; i < EdgeN; i++) arr[i] = MathF.Cos(-MathF.PI + i * MathF.Tau / EdgeN);
+        return arr;
+    }
+
+    static float[] BuildSin()
+    {
+        var arr = new float[EdgeN];
+        for (int i = 0; i < EdgeN; i++) arr[i] = MathF.Sin(-MathF.PI + i * MathF.Tau / EdgeN);
+        return arr;
+    }
+
     internal static bool OnButton(float x, float y) =>
         Math.Abs(x - ButtonX) <= 15 && Math.Abs(y - PillY) <= 15;
-
-    static Bitmap LoadFeatherArt()
-    {
-        try
-        {
-            string file = Path.Combine(AppContext.BaseDirectory, "ui", "assets", "App.png");
-            return File.Exists(file) ? new Bitmap(file) : null;
-        }
-        catch { return null; }
-    }
-
-    static ImageAttributes BuildAmberTint()
-    {
-        var attrs = new ImageAttributes();
-        var matrix = new ColorMatrix(new[]
-        {
-            new[] { 1.15f, 0.28f, 0.05f, 0f, 0f },
-            new[] { 0.45f, 0.78f, 0.12f, 0f, 0f },
-            new[] { 0.08f, 0.16f, 0.22f, 0f, 0f },
-            new[] { 0f,    0f,    0f,    1f, 0f },
-            new[] { 0.12f, 0.05f, 0f,    0f, 1f },
-        });
-        attrs.SetColorMatrix(matrix);
-        return attrs;
-    }
 
     internal void Draw(Graphics g, float scale, string label, bool resume, bool fast,
         float phase, float level, float pulse, bool hover, bool pressed)
@@ -75,38 +99,23 @@ internal sealed class ListeningBadge : IDisposable
             fast ? Color.FromArgb(250, 138, 98, 22) : Color.FromArgb(245, 56, 57, 62),
             fast ? Color.FromArgb(252, 66, 44, 8) : Color.FromArgb(248, 40, 41, 45),
             LinearGradientMode.Vertical))
-        using (var rim = new Pen(Color.FromArgb(fast ? 215 : 20, fast ? accent.R : 255, fast ? accent.G : 255, fast ? accent.B : 255), fast ? 1.5f : 1f))
+        using (var rim = new Pen(Color.FromArgb(fast ? 215 : 28, fast ? accent.R : 255, fast ? accent.G : 255, fast ? accent.B : 255), fast ? 1.5f : 1f))
         {
             g.FillPath(bg, path);
             g.DrawPath(rim, path);
         }
 
-        // Left rotating Feather arc emblem
-        var state = g.Save();
-        float orbX = px + 6f + OrbDrawSize / 2f;
-        float swell = 1 + 0.015f * MathF.Sin(phase) + 0.04f * level + 0.03f * pulse;
-        g.TranslateTransform(orbX, PillY);
-        g.RotateTransform(fast ? phase * 18f : phase * 4f);
-        g.ScaleTransform(swell, swell);
-        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        var dest = new Rectangle(-OrbDrawSize / 2, -OrbDrawSize / 2, OrbDrawSize, OrbDrawSize);
-        if (orbArt != null)
-        {
-            if (fast) g.DrawImage(orbArt, dest, 0, 0, orbArt.Width, orbArt.Height, GraphicsUnit.Pixel, AmberTint);
-            else g.DrawImage(orbArt, dest);
-        }
-        else
-        {
-            using var ring = new Pen(accent, 2f);
-            g.DrawEllipse(ring, -11, -11, 22, 22);
-        }
-        g.Restore(state);
+        // Left 7-puff breathing cloud orb
+        float orbX = px + 21f;
+        float vl = MathF.Sqrt(Math.Clamp(level, 0f, 1f));
+        float amp = resume ? 0f : (0.045f + 0.08f * vl);
+        float radius = 12.5f * (1f + (resume ? 0f : 0.02f * MathF.Sin(phase) + 0.14f * vl + 0.05f * pulse));
+        DrawCloudOrb(g, orbX, PillY, radius, phase, amp, fast, resume);
 
         // Status text
-        using var textBrush = fast ? new SolidBrush(Color.FromArgb(255, 249, 232)) : null;
-        g.DrawString(label, font, textBrush ?? ink, new RectangleF(px + 41f, PillTop, PillW - 74f, PillH), leftFmt);
+        g.DrawString(label, font, fast ? goldInk : ink, new RectangleF(px + 41f, PillTop, PillW - 76f, PillH), leftFmt);
 
-        // Stop / Resume micro button (gold disk in Lightning mode, crisp light disk otherwise)
+        // Stop / Resume micro button
         float r = 11f + (pressed ? -0.8f : hover ? 0.6f : 0f);
         using var btnFill = new SolidBrush(fast
             ? (hover ? Color.FromArgb(255, 244, 196) : Color.FromArgb(250, 214, 114))
@@ -124,6 +133,57 @@ internal sealed class ListeningBadge : IDisposable
         }
     }
 
+    void DrawCloudOrb(Graphics g, float cx, float cy, float r, float phase, float amp, bool fast, bool resume)
+    {
+        Array.Clear(bestBuf, 0, EdgeN);
+        for (int j = 0; j < Puffs.Length; j++)
+        {
+            var (px, py, r0) = Puffs[j];
+            float pr = amp > 0.0005f ? r0 * (1f + amp * MathF.Sin(phase + j * 1.7f)) : r0;
+            float p2mr2 = px * px + py * py - pr * pr;
+            for (int i = 0; i < EdgeN; i++)
+            {
+                float bd = px * ThCos[i] + py * ThSin[i];
+                float disc = bd * bd - p2mr2;
+                if (disc >= 0f)
+                {
+                    float d = bd + MathF.Sqrt(disc);
+                    if (d > bestBuf[i]) bestBuf[i] = d;
+                }
+            }
+        }
+        float maxE = 0.001f;
+        for (int i = 0; i < EdgeN; i++)
+        {
+            float sum = 0f;
+            for (int k = -2; k <= 2; k++) sum += bestBuf[(i + EdgeN + k) % EdgeN];
+            float avg = sum * 0.2f;
+            float v = MathF.Max(bestBuf[i] * 0.6f + avg * 0.4f, avg);
+            smoothBuf[i] = v;
+            if (v > maxE) maxE = v;
+        }
+        float scale = (r * 0.98f) / maxE;
+        for (int i = 0; i < EdgeN; i++)
+        {
+            float e = smoothBuf[i] * scale;
+            cloudPts[i] = new PointF(cx + ThCos[i] * e, cy + ThSin[i] * e);
+        }
+        using var path = new GraphicsPath();
+        path.AddClosedCurve(cloudPts, 0.2f);
+        using var fill = new PathGradientBrush(path)
+        {
+            CenterPoint = new PointF(cx - r * 0.28f, cy - r * 0.34f),
+            CenterColor = fast ? Color.FromArgb(255, 255, 245, 210) : resume ? Color.FromArgb(230, 215, 226, 238) : Color.FromArgb(255, 220, 248, 255),
+            SurroundColors = new[]
+            {
+                fast ? Color.FromArgb(255, 232, 154, 54) : resume ? Color.FromArgb(210, 126, 152, 184) : Color.FromArgb(255, 71, 136, 247)
+            }
+        };
+        g.FillPath(fill, path);
+        g.DrawPath(cloudRim, path);
+        g.FillEllipse(cloudGloss, cx - r * 0.42f, cy - r * 0.56f, r * 0.58f, r * 0.28f);
+    }
+
     static GraphicsPath RoundedRect(RectangleF r, float rad)
     {
         float d = Math.Min(rad * 2, Math.Min(r.Width, r.Height));
@@ -138,9 +198,11 @@ internal sealed class ListeningBadge : IDisposable
 
     public void Dispose()
     {
-        orbArt?.Dispose();
         font.Dispose();
         ink.Dispose();
+        goldInk.Dispose();
+        cloudRim.Dispose();
+        cloudGloss.Dispose();
         leftFmt.Dispose();
     }
 }

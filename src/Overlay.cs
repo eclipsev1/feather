@@ -11,6 +11,7 @@ public sealed class Overlay : LayerWindow
     readonly System.Windows.Forms.Timer timer = new() { Interval = 32 };
     readonly FeatherWidget widget;
     long last, flashAt = -10000;
+    internal long SlowFrames { get; private set; }
     int level;
     float amplitude, phase;
     string liveAction = "";
@@ -87,11 +88,14 @@ public sealed class Overlay : LayerWindow
         // SendInput / synthetic events deliver WM_INPUT with hDevice == IntPtr.Zero — never treat those as user takeover.
         if (hDevice == IntPtr.Zero) return false;
         if (dwType == 1) return true; // RIM_TYPEKEYBOARD (device ID only; never read or store keys)
-        if (dwType == 0) return buttonFlags != 0 || Math.Abs(lastX) + Math.Abs(lastY) >= 6; // ignore desk bumps / 1-5px jitter
+        // Mouse movement alone NEVER pauses or interrupts Feather (fixes annoying "Paused · say continue" on mouse touch).
+        // Only a deliberate physical mouse button press (left/right/middle down: 0x0001 | 0x0004 | 0x0010 = 0x0015) interrupts;
+        // Esc x 2 remains the instant hardware kill switch.
+        if (dwType == 0) return (buttonFlags & 0x0015u) != 0;
         return false;
     }
 
-    static bool TryIsPhysicalRawInput(IntPtr lParam)
+    bool TryIsPhysicalRawInput(IntPtr lParam)
     {
         uint headerSize = (uint)(IntPtr.Size == 8 ? 24 : 16);
         uint size = 64;
@@ -102,6 +106,7 @@ public sealed class Overlay : LayerWindow
         IntPtr hDevice = IntPtr.Size == 8 ? (IntPtr)BitConverter.ToInt64(buf, 8) : (IntPtr)BitConverter.ToInt32(buf, 8);
         if (dwType == 0 && ret >= headerSize + 20)
         {
+            if (hDevice == IntPtr.Zero) return false;
             ushort btn = BitConverter.ToUInt16(buf, (int)headerSize + 4);
             int lx = BitConverter.ToInt32(buf, (int)headerSize + 12);
             int ly = BitConverter.ToInt32(buf, (int)headerSize + 16);
@@ -124,12 +129,22 @@ public sealed class Overlay : LayerWindow
         try { BeginInvoke(action); } catch (InvalidOperationException) { }
     }
 
+    void WakeTimer()
+    {
+        if (Visible && !IsDisposed && !timer.Enabled)
+        {
+            last = Environment.TickCount64;
+            timer.Start();
+        }
+    }
+
     public void SetLiveAction(string text, int holdMs = 3500) => Ui(() =>
     {
         string clean = (text ?? "").ReplaceLineEndings(" ").Trim();
         if (clean.Length > 28) clean = clean[..27] + "…";
         liveAction = clean;
         liveActionUntil = clean.Length > 0 ? Environment.TickCount64 + Math.Clamp(holdMs, 600, 15000) : 0;
+        WakeTimer();
         if (Visible) Render();
     });
 
@@ -137,19 +152,23 @@ public sealed class Overlay : LayerWindow
     {
         liveAction = "";
         liveActionUntil = 0;
+        WakeTimer();
         if (Visible) Render();
     });
 
     public void Heard(string text, bool final) => Ui(() =>
     {
         if (Visible && mic == MicState.Listening && !string.IsNullOrWhiteSpace(text))
+        {
+            WakeTimer();
             effects.Caption(text, final ? 1150 : Motion.Caption, false);
+        }
     });
 
     public void Log(string text, double ms, bool ok) => Ui(() =>
     {
         Result?.Invoke(text);
-        if (Visible) effects.Caption(text, ok ? Motion.Caption : 4400, !ok);
+        if (Visible) { WakeTimer(); effects.Caption(text, ok ? Motion.Caption : 4400, !ok); }
     });
 
     public void SetSpeed(bool on) => Ui(() =>
@@ -157,15 +176,17 @@ public sealed class Overlay : LayerWindow
         fast = on;
         if (widgetActive) widget.PushSpeed(on);
         AnnotationBoard.I?.RepositionIfAnchored();
+        WakeTimer();
         Flash();
     });
-    public void Flash() => Ui(() => flashAt = Environment.TickCount64);
+    public void Flash() => Ui(() => { flashAt = Environment.TickCount64; WakeTimer(); });
     public void ClearLog() => Ui(effects.ClearCaption);
-    public void Annotate(int x, int y) => Ui(() => { if (Visible) effects.Mark(new Point(x, y)); });
+    public void Annotate(int x, int y) => Ui(() => { if (Visible) { WakeTimer(); effects.Mark(new Point(x, y)); } });
     public void SetLevel(int value)
     {
         int clamped = Math.Clamp(value, 0, 100);
         Volatile.Write(ref level, clamped);
+        if (clamped > 2) Ui(WakeTimer);
         // The page only hears real microphone levels while actually listening; never simulated input.
         if (widgetActive && mic == MicState.Listening) widget.PushLevel(clamped / 100f);
     }
@@ -174,12 +195,14 @@ public sealed class Overlay : LayerWindow
         mic = state;
         sharing = screen;
         if (state != MicState.Listening) { amplitude = 0; SetLevel(0); effects.ClearCaption(); }
+        WakeTimer();
         if (Visible) Render();
     }
 
     void Render()
     {
         if (placement.IsEmpty || !Visible) return;
+        var frameSw = System.Diagnostics.Stopwatch.StartNew();
         long now = Environment.TickCount64;
         long dt = Math.Clamp(now - last, 0, 100);
         last = now;
@@ -191,7 +214,7 @@ public sealed class Overlay : LayerWindow
             MicState.Paused => "Paused",
             MicState.Unavailable => "Mic off",
             MicState.Starting => "Starting",
-            _ => fast ? "Lightning" : sharing ? "Sharing" : "Listening"
+            _ => fast ? "Ultrafast" : sharing ? "Sharing" : "Listening"
         };
         string hint = $"Feather: {label}. {(resume ? "Resume" : "Stop")} or open launcher";
         if (AccessibleName != hint) AccessibleName = hint;
@@ -230,6 +253,11 @@ public sealed class Overlay : LayerWindow
             badgeDrawn = true;
         }
         effects.Update(now, fast, working, motion ? pulse : 0, MathF.Sin(phase), motion);
+        frameSw.Stop();
+        if (frameSw.ElapsedMilliseconds > 30) SlowFrames++;
+        // Stop animation timer completely when paused/calm and no HUD effects are animating.
+        if (resume && !effects.HasActiveAnimation && amplitude < 0.01f && pulse < 0.01f && liveAction.Length == 0)
+            timer.Stop();
     }
 
     bool ButtonAt(Point point) => OnButton(point.X * 96f / DeviceDpi, point.Y * 96f / DeviceDpi);

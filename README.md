@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="reference/screens/banner.png" width="100%" alt="Feather — Local-first Windows desktop agent with Listening and golden Lightning modes" />
+  <img src="reference/screens/banner.png" width="100%" alt="Feather — Local-first Windows desktop agent with Listening and gradient Ultrafast modes" />
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="#install"><b>Install</b></a> &nbsp;·&nbsp;
-  <a href="#lightning-mode"><b>Lightning Mode</b></a> &nbsp;·&nbsp;
+  <a href="#ultrafast-mode"><b>Ultrafast Mode</b></a> &nbsp;·&nbsp;
   <a href="#how-it-works"><b>How It Works</b></a> &nbsp;·&nbsp;
   <a href="#things-to-try"><b>Examples</b></a> &nbsp;·&nbsp;
   <a href="#controls--safety"><b>Safety</b></a> &nbsp;·&nbsp;
@@ -39,14 +39,14 @@ Feather sits quietly at the top of your screen as a sleek floating bar. Instead 
 
 ---
 
-## Lightning Mode
+## Ultrafast Mode
 
-Say **"turn on lightning mode"**, **"lightning mode"**, or **"as fast as you can"** — even in the middle of an active task — and Feather flips golden (`bar`, `droplet`, `meter`, `card`, and `cursor`) while cutting local pacing across every loop:
+Say **"turn on ultrafast mode"**, **"ultrafast mode"**, or **"as fast as you can"** *(legacy `"lightning mode"` voice triggers still work as aliases)* — even in the middle of an active task — and Feather shifts into an animated cyan → violet → gold gradient (`bar`, `border`, `droplet`, `meter`, `card`, and `corner aura`) while cutting local pacing across every loop:
 
 | Mode | Visual Bar | Sliding-Grid Bursts | Action & Key Delays | Vision Frames |
 | :--- | :--- | :--- | :--- | :--- |
 | **Normal** | Pearl-blue on charcoal (`Listening`) | Up to `20` moves (`6` conditional), `[48, 72, 96] ms` poll | `45–85 ms` settle, `60–120 ms` glide | `1024 px q=78` (`512 q=60` arrows) |
-| **Lightning** | Burnished gold (`Lightning`) + sheen | Up to **`90`** moves (`16` conditional), **`[10, 18, 28] ms`** poll | **`10–22 ms`** settle, **`18–35 ms`** glide | **`768 px q=66`** (`480 q=54` arrows) |
+| **Ultrafast** | Animated cyan → violet → gold gradient (`Ultrafast`) + shimmer | Up to **`90`** moves (`16` conditional), **`[10, 18, 28] ms`** poll | **`10–22 ms`** settle, **`18–35 ms`** glide | **`768 px q=66`** (`480 q=54` arrows) |
 
 <sub>Cloud planner round-trips (when opted in) still set the external TTFT floor, while local reflexes, Parakeet `0 ms` fast-paths, and grid bursts run dramatically faster.</sub>
 
@@ -65,7 +65,7 @@ Speak normally or click the Feather droplet to type quietly:
 | `"Skip halfway in the video"` | Seeks via progress bar or player shortcuts instead of refusing |
 | `"Play this game until score reaches 500, then stop"` | Runs fast local `Continuous` bursts and checks the visible goal |
 | `"What's on my screen right now?"` | Reads exact UI labels + a crisp screenshot and answers briefly |
-| `"Turn on lightning mode"` / `"Normal speed"` | Flips golden high-speed mode on or off without dropping your task |
+| `"Turn on ultrafast mode"` / `"Normal speed"` | Flips gradient high-speed mode on or off without dropping your task |
 
 ---
 
@@ -165,6 +165,13 @@ Default setup is **100% local Ollama + local ASR**. Override any component with 
 | `FEATHER_ASR_PROMPT` | Override the local ASR vocabulary hint |
 | `FEATHER_DEXTER=0` / `FEATHER_DEXTER_VARIANT=q8\|fp16` | Toggle or select the optional Dexter-1 closed-loop pointer worker |
 | `FEATHER_GROQ=1` | Opt-in Groq Whisper fallback (`GROQ_API_KEY` or `%LOCALAPPDATA%\Lightning\groq.key`) |
+| `FEATHER_EARLYBIRD=1` | Opt-in MIT `Earlybird-29M` streaming local STT hybrid (`models/earlybird`) |
+| `FEATHER_SWOOPLET=1` | Opt-in local GPU `Swooplet-Omni-2B` HTTP client via `llama-server.exe` (`FEATHER_SWOOPLET_WARM`, `ROUTE`, `CLOSEUP`, `ONLY`) |
+| `FEATHER_ECHO=1` | Opt-in local `EchoVisionClient` HTTP bridge (weights not bundled) |
+| `FEATHER_CDP=1` | Opt-in Chrome DevTools Protocol browser control (`127.0.0.1:9222`) |
+| `FEATHER_PREFER_FIREWORKS=1` / `FEATHER_PREFER_OPENROUTER=1` | Opt-in external planner routing (env-provided API keys only) |
+| `FEATHER_PARAKEET_V3=1` | Switch from English-only `parakeet-tdt-v2` to 25-language `v3` |
+| `--mcp` | Launch Feather's stdio MCP server (`FeatherMcpServer.cs`) |
 
 </details>
 
@@ -189,7 +196,9 @@ Default setup is **100% local Ollama + local ASR**. Override any component with 
 | `src/UiaBridge.cs`, `src/TargetResolver.cs`, `src/PrivacyRedactor.cs` | UI Automation indexing, late-bound label/anchor resolver, secret/PII redaction |
 | `src/VisualTileReader.cs`, `src/TilePlayer.cs`, `src/DexterClient.cs` | Generic 4×4 board reader, expectimax burst engine, optional Dexter-1 worker |
 | `src/Live.cs`, `src/FastStatus.cs`, `src/Model.cs`, `src/CodexClient.cs` | Live screen Q&A, OCR shortcut, Ollama & opt-in external planner bridges |
-| `src/FeatherWidget.cs`, `src/ListeningBadge.cs`, `src/AnnotationBoard.cs` | Floating capsule bar, native fallback, minimal text-only card, golden Lightning visuals |
+| `src/FeatherWidget.cs`, `src/ListeningBadge.cs`, `src/AnnotationBoard.cs` | Floating capsule bar, native fallback, minimal text-only card, gradient Ultrafast visuals |
+| `src/PrivacyAppPolicy.cs`, `src/CdpBrowserClient.cs`, `src/FeatherMcpServer.cs` | Cloud privacy shield, opt-in CDP browser control, stdio MCP server |
+| `src/SwoopletClient.cs`, `src/EchoVisionClient.cs`, `src/Earlybird/` | Opt-in local GPU HTTP vision clients & MIT Earlybird streaming STT |
 | `src/Memory.cs`, `src/MemorySkill.cs` | Local episodic, semantic, and prospective memory |
 | `scripts/`, `ui/` | Model fetch script, Dexter-1 worker, Feather SVG/PNG/ICO assets & WebView2 overlay |
 

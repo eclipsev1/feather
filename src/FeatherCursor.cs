@@ -1,53 +1,224 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
 
 namespace Lightning;
 
 /// <summary>
-/// Click-through, capture-excluded floating Feather cursor + Skydive-style pill tag
-/// using ui/assets/Cursor.png (upper-right hotspot 105/128, 13/128).
-/// 60 fps physics: smooth fade-in/out, velocity-driven feather banking tilt, tactile click squish,
-/// concentric hotspot landing ripples, soft drop shadow, spring-width action pill, and subtle idle float.
-/// Never mutates Windows system cursors.
+/// High-refresh click-through, capture-excluded companion cursor adapting Echo's MIT animation system
+/// (deegolol/echo overlay.rs, MIT License) in Feather's sleek black/white/gold palette:
+/// - Damped spring companion, quadratic arc flights, tangent-aligned banking tilt, 12-dot comet trail
+/// - Dual concentric landing ripple, completion green burst ring, dampened error shake, resting breath
+/// - Glossy gradient body + dark outer hairline + diagonal bevel + sweeping Thinking shimmer band
+/// - 40 playful rotating Thinking words ("Connecting dots…", "Mapping it out…") with 0.28s alpha crossfade + text shimmer
+/// - Typewriter speech bubble beside the cursor (22 ms/char, capped 0.9 s, edge-flip, lift fade, question persistence)
+/// - Single clean bubble-or-pill rule; scoped timeBeginPeriod(1) at ~120 Hz + unconditional SPI_SETCURSORS restore.
 /// </summary>
 internal static class FeatherCursor
 {
-    const float HotXNorm = 105f / 128f;
-    const float HotYNorm = 13f / 128f;
-    const int FadeInMs = 140;
-    const int FadeOutMs = 300;
-    const int ClickAnimMs = 360;
+    const uint SPI_SETCURSORS = 0x0057;
+    // Hide ALL 16 standard Windows cursor IDs while Feather's companion cursor is visible so hover/link/resize pointers never double up.
+    static readonly uint[] HiddenCursorIds =
+    {
+        32512, 32513, 32514, 32515, 32516,
+        32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651, 32652, 32653
+    };
+    static readonly byte[] BlankAndMask = Enumerable.Repeat((byte)0xFF, 128).ToArray();
+    static readonly byte[] BlankXorMask = new byte[128];
+
+    [DllImport("user32.dll")]
+    static extern IntPtr CreateCursor(IntPtr hInst, int xHotSpot, int yHotSpot, int nWidth, int nHeight, byte[] pvANDPlane, byte[] pvXORPlane);
+
+    [DllImport("user32.dll")]
+    static extern bool SetSystemCursor(IntPtr hcur, uint id);
+
+    [DllImport("user32.dll")]
+    static extern bool DestroyCursor(IntPtr hCursor);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
+
+    [DllImport("winmm.dll")]
+    static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    static extern uint timeEndPeriod(uint uPeriod);
+
+    internal static readonly string[] ThinkingWords =
+    {
+        "Thinking…", "Pondering…", "Scheming…", "Tinkering…", "Plotting…",
+        "Brewing…", "Noodling…", "Figuring…", "Mapping it out…", "Connecting dots…",
+        "Sketching…", "Untangling…", "Cooking…", "Wrangling…", "Calibrating…",
+        "Crunching…", "Assembling…", "Hatching a plan…", "Sleuthing…", "Mulling…",
+        "Conjuring…", "Orchestrating…", "Juggling…", "Decoding…", "Weaving…",
+        "Puzzling…", "Polishing…", "Charting…", "Spinning up…", "Lining up shots…",
+        "Sifting clues…", "Checking angles…", "Tracing paths…", "Connecting wires…", "Tuning gears…",
+        "Reading the room…", "Sorting pieces…", "Focusing in…", "Drafting moves…", "Setting the stage…",
+    };
+
+    enum CursorState { Idle, Thinking, Working, Waiting, Done, Error }
+
+    internal readonly record struct FlightData(PointF Start, PointF Control, PointF End, double DurationS, double StartS)
+    {
+        internal static FlightData Plan(PointF start, PointF end, double nowS, double durationS, double dpiScale)
+        {
+            double dx = end.X - start.X, dy = end.Y - start.Y;
+            double dist = Math.Max(0.001, Math.Sqrt(dx * dx + dy * dy));
+            double midX = (start.X + end.X) * 0.5, midY = (start.Y + end.Y) * 0.5;
+            double nx = -dy / dist, ny = dx / dist;
+            if (ny > 0 || (ny == 0 && nx > 0)) { nx = -nx; ny = -ny; }
+            double pts = dist / Math.Max(0.5, dpiScale);
+            double lift = Math.Min(pts * 0.22, 95.0) * dpiScale;
+            return new FlightData(
+                start,
+                new PointF((float)(midX + nx * lift), (float)(midY + ny * lift)),
+                end,
+                Math.Max(0.09, durationS),
+                nowS);
+        }
+
+        internal double Progress(double tS) => Math.Clamp((tS - StartS) / DurationS, 0.0, 1.0);
+        internal bool Finished(double tS) => tS >= StartS + DurationS;
+
+        internal PointF PointAt(double e)
+        {
+            double omt = 1.0 - e;
+            return new PointF(
+                (float)(omt * omt * Start.X + 2.0 * omt * e * Control.X + e * e * End.X),
+                (float)(omt * omt * Start.Y + 2.0 * omt * e * Control.Y + e * e * End.Y));
+        }
+
+        internal (float tx, float ty) TangentAt(double e) =>
+            ((float)(2.0 * (1.0 - e) * (Control.X - Start.X) + 2.0 * e * (End.X - Control.X)),
+             (float)(2.0 * (1.0 - e) * (Control.Y - Start.Y) + 2.0 * e * (End.Y - Control.Y)));
+
+        internal List<(PointF pt, float size, float alpha)> Trail(double tS)
+        {
+            var dots = new List<(PointF, float, float)>(12);
+            if (Finished(tS)) return dots;
+            const int n = 12;
+            for (int i = 1; i <= n; i++)
+            {
+                double at = tS - i * 0.022;
+                if (at <= StartS) break;
+                double k = (i - 1) / (double)(n - 1);
+                dots.Add((PointAt(Actions.EaseInOutCubic(Progress(at))), (float)(7.5 - 6.2 * k), (float)(0.52 * (1.0 - k))));
+            }
+            return dots;
+        }
+    }
+
+    const int FadeInMs = 110;
+    const int FadeOutMs = 280;
+    const int ClickAnimMs = 560;
+    const double ThinkCycleS = 1.8;
+    const double ThinkFadeS = 0.28;
+
+    static int systemCursorHidden;
+    static int exitHooksRegistered;
+    static bool hiResTimerActive;
 
     static readonly object Gate = new();
-    static readonly ImageAttributes ShadowAttrs = BuildShadowAttrs();
+    static readonly System.Diagnostics.Stopwatch Clock = System.Diagnostics.Stopwatch.StartNew();
     static Control marshal;
     static System.Windows.Forms.Timer timer;
     static LayerWindow window;
-    static Bitmap cursorArt;
     static bool initialized;
     static bool disposed;
     static bool active;
     static bool speedMode;
-    static string label = "";
+    static CursorState state = CursorState.Idle;
+    static string statusLabel = "";
     static long showStartAt;
     static long holdUntil;
-    static long clickAt = -10000;
+    static double stateChangedS;
+    static double thinkStartedS;
+    static ulong thinkSeed = 0x9E3779B97F4A7C15UL;
+
+    static FlightData? flight;
+    static double clickAtS = -10;
     static bool clickRight;
-    static Point clickOrigin;
+    static PointF clickOrigin;
+    static double burstAtS = -10;
+    static double errorAtS = -10;
 
-    // 60 fps smoothed physics state (UI thread only).
-    static long lastTickAt;
-    static PointF prevCursor = new(float.NaN, float.NaN);
+    static string bubbleText = "";
+    static double bubbleStartS;
+    static double bubbleExpireS = double.PositiveInfinity;
+    static bool bubblePersistent;
+
+    // UI-thread physics state.
+    static double lastTickS;
+    static PointF springTip = new(float.NaN, float.NaN);
+    static PointF springVel;
     static float tiltDeg;
-    static float smoothPillW;
-    static Point lastRenderedPos = new(int.MinValue, int.MinValue);
-    static string lastRenderedLabel = "";
-    static bool lastRenderedSpeed;
-    static byte lastRenderedAlpha;
-    static bool wasVisible;
+    static float arrowScale = 1f;
+    static Font pillFont;
+    static Font bubbleFont;
 
-    internal static bool Active { get { lock (Gate) return active || Environment.TickCount64 < holdUntil; } }
+    internal static bool Active
+    {
+        get
+        {
+            lock (Gate)
+                return active || Environment.TickCount64 < holdUntil || (bubbleText.Length > 0 && (bubblePersistent || Clock.Elapsed.TotalSeconds < bubbleExpireS + 0.45));
+        }
+    }
+
+    internal static int ThinkingWordIndex(ulong seed, int slot, int len)
+    {
+        if (len <= 1) return 0;
+        ulong h = seed + (ulong)slot * 0x9E3779B97F4A7C15UL;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9UL;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBUL;
+        h ^= h >> 31;
+        int idx = (int)(h % (ulong)len);
+        if (slot > 0 && idx == ThinkingWordIndex(seed, slot - 1, len))
+            idx = (idx + 1) % len;
+        return idx;
+    }
+
+    internal static bool SameWords(string a, string b)
+    {
+        string Norm(string s) => new string((s ?? "").ToLowerInvariant().Where(c => char.IsLetterOrDigit(c) || c == ' ').ToArray()).Trim();
+        string na = Norm(a), nb = Norm(b);
+        return na.Length > 0 && nb.Length > 0 && (na == nb || na.StartsWith(nb) || nb.StartsWith(na));
+    }
+
+    internal static (float x, float y, bool flipped) PlaceBubble(
+        float gx, float gy, float bw, float bh, float gap, float tail, float margin, Rectangle work)
+    {
+        float minX = work.Left + margin;
+        float maxX = Math.Max(minX, work.Right - margin - bw);
+        float minY = work.Top + margin;
+        float maxY = Math.Max(minY, work.Bottom - margin - bh);
+        float rightX = gx + gap + tail;
+        float leftX = gx - gap - tail - bw;
+        bool flip = rightX + bw > work.Right - margin && leftX >= minX;
+        float bx = Math.Clamp(flip ? leftX : rightX, minX, maxX);
+        float cy = gy - bh * 0.5f;
+        float rawY = cy + bh > work.Bottom - margin ? Math.Min(gy - bh - gap * 0.5f, maxY)
+            : cy < minY ? Math.Max(gy + gap * 0.5f, minY) : cy;
+        float by = Math.Clamp(rawY, minY, maxY);
+        return (bx, by, flip || bx + bw * 0.5f < gx);
+    }
+
+    static (float x, float y) PlacePill(float gx, float gy, float pw, float ph, float belowDy, float aboveDy, float margin, Rectangle work)
+    {
+        float minX = work.Left + margin;
+        float maxX = Math.Max(minX, work.Right - margin - pw);
+        float minY = work.Top + margin;
+        float maxY = Math.Max(minY, work.Bottom - margin - ph);
+        float px = Math.Clamp(gx - pw * 0.5f, minX, maxX);
+        float belowY = gy + belowDy - ph * 0.5f;
+        float py = belowY + ph > work.Bottom - margin
+            ? Math.Clamp(gy - aboveDy - ph * 0.5f, minY, maxY)
+            : Math.Clamp(belowY, minY, maxY);
+        return (px, py);
+    }
 
     internal static void Initialize()
     {
@@ -58,56 +229,22 @@ internal static class FeatherCursor
         }
         try
         {
+            try { SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch { }
+            if (Interlocked.CompareExchange(ref exitHooksRegistered, 1, 0) == 0)
+            {
+                AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreSystemCursor();
+                AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreSystemCursor();
+                Application.ApplicationExit += (_, _) => RestoreSystemCursor();
+            }
             marshal = new Control();
             marshal.CreateControl();
-            timer = new System.Windows.Forms.Timer { Interval = 16 };
+            timer = new System.Windows.Forms.Timer { Interval = 8 };
             timer.Tick += (_, _) => TickUi();
-            LoadArtwork();
         }
         catch (Exception ex)
         {
             Program.Log("FeatherCursor init: " + ex.Message);
         }
-    }
-
-    static ImageAttributes BuildShadowAttrs()
-    {
-        var attrs = new ImageAttributes();
-        attrs.SetColorMatrix(new ColorMatrix(
-        [
-            [0f, 0f, 0f, 0f, 0f],
-            [0f, 0f, 0f, 0f, 0f],
-            [0f, 0f, 0f, 0f, 0f],
-            [0f, 0f, 0f, 0.38f, 0f],
-            [0f, 0f, 0f, 0f, 1f]
-        ]));
-        return attrs;
-    }
-
-    static void LoadArtwork()
-    {
-        if (cursorArt != null) return;
-        string[] candidates =
-        {
-            Path.Combine(AppContext.BaseDirectory, "ui", "assets", "Cursor.png"),
-            Path.Combine(AppContext.BaseDirectory, "ui", "assets", "Feather.png"),
-        };
-        foreach (string path in candidates)
-        {
-            if (!File.Exists(path)) continue;
-            try
-            {
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                using var img = Image.FromStream(fs);
-                cursorArt = new Bitmap(img);
-                return;
-            }
-            catch (Exception ex)
-            {
-                Program.Log("FeatherCursor art load failed: " + ex.Message);
-            }
-        }
-        Program.Log("FeatherCursor: Cursor.png asset missing");
     }
 
     static void PostUi(Action action)
@@ -124,43 +261,117 @@ internal static class FeatherCursor
         catch (InvalidOperationException) { }
     }
 
+    static void HideSystemCursor()
+    {
+        if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        if (Interlocked.CompareExchange(ref systemCursorHidden, 1, 0) != 0) return;
+        bool anySet = false;
+        foreach (uint id in HiddenCursorIds)
+        {
+            IntPtr h = CreateCursor(IntPtr.Zero, 0, 0, 32, 32, BlankAndMask, BlankXorMask);
+            if (h == IntPtr.Zero) continue;
+            if (SetSystemCursor(h, id)) anySet = true;
+            else DestroyCursor(h);
+        }
+        if (!anySet) Interlocked.Exchange(ref systemCursorHidden, 0);
+    }
+
+    internal static void RestoreSystemCursor()
+    {
+        if (Interlocked.Exchange(ref systemCursorHidden, 0) != 1) return;
+        try { SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch { }
+    }
+
     internal static void SetActive(bool on, bool fast = false, string tag = null)
     {
         if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
         bool startNeeded = false;
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
         lock (Gate)
         {
             if (disposed) return;
             speedMode = fast;
-            if (tag != null) label = Clip(tag);
-            long now = Environment.TickCount64;
             if (on)
             {
-                if (!active && now >= holdUntil + FadeOutMs) showStartAt = now;
+                if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
                 active = true;
-                holdUntil = Math.Max(holdUntil, now + 700);
+                holdUntil = Math.Max(holdUntil, nowMs + 900);
+                if (!string.IsNullOrWhiteSpace(tag))
+                {
+                    SetStateLocked(CursorState.Working, tag.Trim(), nowS);
+                }
+                else if (state is CursorState.Idle or CursorState.Done or CursorState.Error)
+                {
+                    SetStateLocked(CursorState.Thinking, "", nowS);
+                }
                 startNeeded = true;
             }
             else if (active)
             {
                 active = false;
-                holdUntil = Math.Max(holdUntil, now + 420);
+                if (state is CursorState.Thinking or CursorState.Working)
+                    SetStateLocked(CursorState.Idle, "", nowS);
+                holdUntil = Math.Max(holdUntil, nowMs + (bubbleText.Length > 0 ? 450 : 600));
             }
         }
         if (startNeeded) PostUi(EnsureRunningUi);
+        // Never restore the OS cursor here while the companion arrow is still fading out / showing a bubble;
+        // HideUi() restores it cleanly the moment the companion window hides (and Restore() restores immediately on user takeover).
+    }
+
+    static void SetStateLocked(CursorState next, string label, double nowS)
+    {
+        if (next != state)
+        {
+            state = next;
+            stateChangedS = nowS;
+            if (next == CursorState.Thinking)
+            {
+                thinkStartedS = nowS;
+                thinkSeed = thinkSeed * 6364136223846793005UL + (1442695040888963407UL ^ (ulong)BitConverter.DoubleToInt64Bits(nowS));
+            }
+        }
+        statusLabel = label ?? "";
     }
 
     internal static void Pulse(string tag = null, int holdMs = 950, bool? fast = null)
     {
         if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
         lock (Gate)
         {
             if (disposed || !initialized) return;
-            long now = Environment.TickCount64;
-            if (!active && now >= holdUntil + FadeOutMs) showStartAt = now;
+            if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
             if (fast.HasValue) speedMode = fast.Value;
-            if (tag != null) label = Clip(tag);
-            holdUntil = Math.Max(holdUntil, now + Math.Clamp(holdMs, 260, 2600));
+            if (!string.IsNullOrWhiteSpace(tag))
+            {
+                bubbleText = "";
+                bubblePersistent = false;
+                bubbleExpireS = double.PositiveInfinity;
+                SetStateLocked(CursorState.Working, tag.Trim(), nowS);
+            }
+            holdUntil = Math.Max(holdUntil, nowMs + Math.Clamp(holdMs, 260, 2600));
+        }
+        PostUi(EnsureRunningUi);
+    }
+
+    internal static void NotifyFlight(int fromX, int fromY, int toX, int toY, int durationMs)
+    {
+        if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
+        lock (Gate)
+        {
+            if (disposed || !initialized) return;
+            if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
+            bubbleText = "";
+            bubblePersistent = false;
+            bubbleExpireS = double.PositiveInfinity;
+            float dpi = window != null && !window.IsDisposed ? Math.Clamp(window.DeviceDpi / 96f, 1f, 3f) : 1f;
+            flight = FlightData.Plan(new PointF(fromX, fromY), new PointF(toX, toY), nowS, Math.Max(0.11, durationMs / 1000.0), dpi);
+            holdUntil = Math.Max(holdUntil, nowMs + Math.Max(900, durationMs + 500));
         }
         PostUi(EnsureRunningUi);
     }
@@ -168,31 +379,105 @@ internal static class FeatherCursor
     internal static void NotifyClick(int x, int y, bool right = false)
     {
         if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
         lock (Gate)
         {
             if (disposed || !initialized) return;
-            long now = Environment.TickCount64;
-            if (!active && now >= holdUntil + FadeOutMs) showStartAt = now;
-            clickAt = now;
+            if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
+            clickAtS = nowS;
             clickRight = right;
-            clickOrigin = new Point(x, y);
-            holdUntil = Math.Max(holdUntil, now + 850);
+            clickOrigin = new PointF(x, y);
+            holdUntil = Math.Max(holdUntil, nowMs + 850);
+        }
+        PostUi(EnsureRunningUi);
+    }
+
+    /// <summary>Echo-style typewriter speech bubble beside the cursor. Persistent when ending with '?'.</summary>
+    internal static void Say(string text)
+    {
+        if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        string trimmed = (text ?? "").Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 260) return;
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
+        lock (Gate)
+        {
+            if (disposed || !initialized) return;
+            if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
+            bool isQ = trimmed.EndsWith('?') || trimmed.EndsWith('？');
+            if (bubbleText.Length > 0 && SameWords(bubbleText, trimmed))
+            {
+                if (trimmed.Length > bubbleText.Length) bubbleText = trimmed;
+            }
+            else
+            {
+                bubbleText = trimmed;
+                bubbleStartS = nowS;
+            }
+            bubblePersistent = isQ;
+            if (isQ)
+            {
+                SetStateLocked(CursorState.Waiting, "", nowS);
+                bubbleExpireS = double.PositiveInfinity;
+                holdUntil = Math.Max(holdUntil, nowMs + 12_000);
+            }
+            else
+            {
+                bubbleExpireS = nowS + 5.2;
+                if (state is CursorState.Idle or CursorState.Done or CursorState.Thinking)
+                    SetStateLocked(CursorState.Idle, "", nowS);
+                holdUntil = Math.Max(holdUntil, nowMs + 5600);
+            }
+        }
+        PostUi(EnsureRunningUi);
+    }
+
+    internal static void Finish(bool ok)
+    {
+        if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
+        lock (Gate)
+        {
+            if (disposed || !initialized) return;
+            if (bubblePersistent) return;
+            if (ok)
+            {
+                burstAtS = nowS;
+                if (bubbleText.Length == 0) SetStateLocked(CursorState.Done, "Done", nowS);
+                holdUntil = Math.Max(holdUntil, nowMs + (bubbleText.Length > 0 ? 5400 : 950));
+            }
+            else
+            {
+                errorAtS = nowS;
+                SetStateLocked(CursorState.Error, "Stopped", nowS);
+                holdUntil = Math.Max(holdUntil, nowMs + 1250);
+            }
         }
         PostUi(EnsureRunningUi);
     }
 
     internal static void Restore()
     {
+        RestoreSystemCursor();
         lock (Gate)
         {
             active = false;
             holdUntil = 0;
+            flight = null;
+            bubbleText = "";
+            bubblePersistent = false;
+            bubbleExpireS = double.PositiveInfinity;
+            state = CursorState.Idle;
+            statusLabel = "";
         }
         PostUi(HideUi);
     }
 
     internal static void Dispose()
     {
+        RestoreSystemCursor();
         lock (Gate)
         {
             if (disposed) return;
@@ -218,7 +503,8 @@ internal static class FeatherCursor
         if (disposed || timer == null) return;
         if (!timer.Enabled)
         {
-            lastTickAt = Environment.TickCount64;
+            if (!hiResTimerActive && timeBeginPeriod(1) == 0) hiResTimerActive = true;
+            lastTickS = Clock.Elapsed.TotalSeconds;
             timer.Start();
         }
         TickUi();
@@ -228,302 +514,484 @@ internal static class FeatherCursor
     {
         try
         {
+            RestoreSystemCursor();
             timer?.Stop();
+            if (hiResTimerActive) { timeEndPeriod(1); hiResTimerActive = false; }
             if (window != null && !window.IsDisposed && window.Visible) window.Hide();
-            lastRenderedAlpha = 0;
-            wasVisible = false;
             tiltDeg = 0;
-            prevCursor = new PointF(float.NaN, float.NaN);
+            arrowScale = 1f;
+            springTip = new PointF(float.NaN, float.NaN);
+            springVel = PointF.Empty;
         }
         catch { }
     }
 
     static void DisposeUi()
     {
+        if (hiResTimerActive) { try { timeEndPeriod(1); } catch { } hiResTimerActive = false; }
         try { timer?.Stop(); timer?.Dispose(); timer = null; } catch { }
         try { window?.Dispose(); window = null; } catch { }
-        try { cursorArt?.Dispose(); cursorArt = null; } catch { }
+        try { pillFont?.Dispose(); pillFont = null; } catch { }
+        try { bubbleFont?.Dispose(); bubbleFont = null; } catch { }
         try { marshal?.Dispose(); marshal = null; } catch { }
+    }
+
+    /// <summary>Builds the rounded boomerang pointer silhouette (tip at 0,0).</summary>
+    internal static GraphicsPath BuildPointerPath(float scale)
+    {
+        float s = scale;
+        var path = new GraphicsPath();
+        var tip = new PointF(0f, 0f);
+        var topWing = new PointF(21.5f * s, 9.2f * s);
+        var notch = new PointF(12.2f * s, 13.8f * s);
+        var botWing = new PointF(8.6f * s, 22.8f * s);
+
+        path.AddBezier(
+            new PointF(tip.X + 0.6f * s, tip.Y + 4.4f * s),
+            new PointF(tip.X - 0.8f * s, tip.Y - 0.6f * s),
+            new PointF(tip.X - 0.6f * s, tip.Y - 0.8f * s),
+            new PointF(tip.X + 4.4f * s, tip.Y + 1.4f * s));
+        path.AddLine(new PointF(tip.X + 4.4f * s, tip.Y + 1.4f * s), new PointF(topWing.X - 2.6f * s, topWing.Y - 1.1f * s));
+        path.AddBezier(
+            new PointF(topWing.X - 2.6f * s, topWing.Y - 1.1f * s),
+            new PointF(topWing.X + 2.2f * s, topWing.Y + 0.9f * s),
+            new PointF(topWing.X + 1.6f * s, topWing.Y + 3.0f * s),
+            new PointF(topWing.X - 2.6f * s, topWing.Y + 3.6f * s));
+        path.AddBezier(
+            new PointF(topWing.X - 2.6f * s, topWing.Y + 3.6f * s),
+            new PointF(notch.X + 2.0f * s, notch.Y - 0.6f * s),
+            new PointF(notch.X + 0.5f * s, notch.Y - 0.1f * s),
+            new PointF(notch.X - 0.5f * s, notch.Y + 1.8f * s));
+        path.AddBezier(
+            new PointF(notch.X - 0.5f * s, notch.Y + 1.8f * s),
+            new PointF(botWing.X + 2.4f * s, botWing.Y - 3.6f * s),
+            new PointF(botWing.X + 2.2f * s, botWing.Y + 1.4f * s),
+            new PointF(botWing.X - 1.6f * s, botWing.Y + 0.7f * s));
+        path.AddBezier(
+            new PointF(botWing.X - 1.6f * s, botWing.Y + 0.7f * s),
+            new PointF(botWing.X - 3.2f * s, botWing.Y + 0.3f * s),
+            new PointF(botWing.X - 4.0f * s, botWing.Y - 2.6f * s),
+            new PointF(tip.X + 0.6f * s, tip.Y + 4.4f * s));
+        path.CloseFigure();
+        return path;
+    }
+
+    static GraphicsPath RoundedRect(RectangleF r, float rad)
+    {
+        float d = Math.Min(rad * 2f, Math.Min(r.Width, r.Height));
+        var p = new GraphicsPath();
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
     }
 
     static void TickUi()
     {
         if (disposed) { HideUi(); return; }
-        bool isActive, fast, isRightClick;
-        string currentLabel;
-        long startAt, until, cAt;
-        Point cOrigin;
+        bool isActive, fast, isRightClick, bPersist;
+        CursorState st;
+        string sLabel, bText;
+        long startAt, until;
+        double stChS, thStartS, cAtS, bAtS, eAtS, bubStartS, bubExpS;
+        ulong thSeed;
+        PointF cOrigin;
+        FlightData? curFlight;
+
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
         lock (Gate)
         {
             isActive = active;
             fast = speedMode;
-            currentLabel = label;
+            st = state;
+            sLabel = statusLabel;
             startAt = showStartAt;
             until = holdUntil;
-            cAt = clickAt;
+            stChS = stateChangedS;
+            thStartS = thinkStartedS;
+            thSeed = thinkSeed;
+            cAtS = clickAtS;
             isRightClick = clickRight;
             cOrigin = clickOrigin;
+            bAtS = burstAtS;
+            eAtS = errorAtS;
+            curFlight = flight;
+            bText = bubbleText;
+            bubStartS = bubbleStartS;
+            bubExpS = bubbleExpireS;
+            bPersist = bubblePersistent;
+            if (!bPersist && bText.Length > 0 && nowS >= bubExpS + 0.4)
+            {
+                bubbleText = "";
+                bText = "";
+            }
         }
 
-        long now = Environment.TickCount64;
-        float dt = lastTickAt > 0 ? Math.Clamp((now - lastTickAt) / 1000f, 0.008f, 0.06f) : 0.016f;
-        lastTickAt = now;
+        float dt = lastTickS > 0 ? Math.Clamp((float)(nowS - lastTickS), 0.004f, 0.05f) : 0.008f;
+        lastTickS = nowS;
 
-        // Smooth cubic fade-in on appear and cubic fade-out on hide.
+        bool hasBubble = bText.Length > 0;
         byte alpha;
-        if (isActive || now < until)
+        if (isActive || hasBubble || nowMs < until)
         {
-            float inT = Math.Clamp((now - startAt) / (float)FadeInMs, 0f, 1f);
+            float inT = Math.Clamp((nowMs - startAt) / (float)FadeInMs, 0f, 1f);
             float easeIn = 1f - (1f - inT) * (1f - inT) * (1f - inT);
             alpha = (byte)Math.Clamp((int)Math.Round(255f * easeIn), 0, 255);
         }
         else
         {
-            long over = now - until;
-            if (over >= FadeOutMs)
-            {
-                HideUi();
-                return;
-            }
+            long over = nowMs - until;
+            if (over >= FadeOutMs) { HideUi(); return; }
             float outT = Math.Clamp(over / (float)FadeOutMs, 0f, 1f);
-            float easeOut = 1f - outT * outT;
-            alpha = (byte)Math.Clamp((int)Math.Round(255f * easeOut), 0, 255);
+            alpha = (byte)Math.Clamp((int)Math.Round(255f * (1f - outT * outT)), 0, 255);
             if (alpha == 0) { HideUi(); return; }
         }
 
-        var pt = Actions.Cursor();
-        var pos = new Point(pt.X, pt.Y);
-        float vx = float.IsNaN(prevCursor.X) ? 0f : (pos.X - prevCursor.X) / dt;
-        prevCursor = new PointF(pos.X, pos.Y);
-
-        // Velocity-driven feather banking tilt: leans subtly into travel and settles upright smoothly.
-        float targetTilt = Math.Clamp(vx * 0.0095f, -14f, 14f);
-        float tiltLerp = 1f - MathF.Exp(-dt * (Math.Abs(targetTilt) > Math.Abs(tiltDeg) ? 16f : 11f));
-        tiltDeg += (targetTilt - tiltDeg) * tiltLerp;
-        if (Math.Abs(tiltDeg) < 0.08f && Math.Abs(targetTilt) < 0.08f) tiltDeg = 0f;
-
-        // Tactile click squish (1.0 -> 0.84 -> 1.035 -> 1.0) + ripple timing.
-        float clickAge = now - cAt;
-        bool clicking = clickAge >= 0 && clickAge < ClickAnimMs;
-        float clickT = clicking ? clickAge / ClickAnimMs : 1f;
-        float pressScale = 1f;
-        if (clicking)
+        var rawPt = Actions.Cursor();
+        PointF tipPos;
+        List<(PointF pt, float size, float alpha)> trailDots = null;
+        if (curFlight is FlightData fl)
         {
-            if (clickT < 0.22f)
+            double u = fl.Progress(nowS);
+            double e = Actions.EaseInOutCubic(u);
+            tipPos = fl.PointAt(e);
+            var (tx, ty) = fl.TangentAt(e);
+            double deg = Math.Atan2(ty, tx) * (180.0 / Math.PI) + 135.0;
+            while (deg > 180.0) deg -= 360.0;
+            while (deg < -180.0) deg += 360.0;
+            double w = Math.Sin(Math.PI * u);
+            tiltDeg = (float)Math.Clamp(deg * w, -40.0, 40.0);
+            arrowScale = (float)(1.0 + 0.12 * w);
+            trailDots = fl.Trail(nowS);
+            springTip = tipPos;
+            springVel = PointF.Empty;
+            if (fl.Finished(nowS))
             {
-                float k = clickT / 0.22f;
-                pressScale = 1f - 0.16f * (1f - (1f - k) * (1f - k));
+                lock (Gate) { if (flight.HasValue && flight.Value.StartS == fl.StartS) flight = null; }
+                tiltDeg = 0f;
+                arrowScale = 1f;
+            }
+        }
+        else
+        {
+            if (float.IsNaN(springTip.X)) springTip = new PointF(rawPt.X, rawPt.Y);
+            if (isActive && st is CursorState.Working)
+            {
+                // Snap tightly while actively clicking/dragging so visual tip == real hotspot.
+                springTip = new PointF(rawPt.X, rawPt.Y);
+                springVel = PointF.Empty;
             }
             else
             {
-                float k = (clickT - 0.22f) / 0.78f;
-                pressScale = 0.84f + 0.16f * (1f - MathF.Exp(-5.5f * k) * MathF.Cos(7.5f * k));
+                // Damped spring companion following cursor smoothly.
+                const float k = 120f;
+                float damp = 2f * MathF.Sqrt(k) * 0.72f;
+                float ax = k * (rawPt.X - springTip.X) - damp * springVel.X;
+                float ay = k * (rawPt.Y - springTip.Y) - damp * springVel.Y;
+                springVel = new PointF(springVel.X + ax * dt, springVel.Y + ay * dt);
+                springTip = new PointF(springTip.X + springVel.X * dt, springTip.Y + springVel.Y * dt);
+            }
+            tipPos = springTip;
+            float targetTilt = Math.Clamp(springVel.X * 0.012f, -12f, 12f);
+            tiltDeg += (targetTilt - tiltDeg) * (1f - MathF.Exp(-dt * 14f));
+            arrowScale += (1f - arrowScale) * (1f - MathF.Exp(-dt * 16f));
+        }
+
+        // Tactile click squish & spring bounce.
+        double clickAge = nowS - cAtS;
+        bool clicking = clickAge >= 0 && clickAge < ClickAnimMs / 1000.0;
+        float pressScale = 1f;
+        if (clicking)
+        {
+            float ct = (float)(clickAge / (ClickAnimMs / 1000.0));
+            if (ct < 0.18f)
+            {
+                float k = ct / 0.18f;
+                pressScale = 1f - 0.15f * (1f - (1f - k) * (1f - k));
+            }
+            else
+            {
+                float k = (ct - 0.18f) / 0.82f;
+                pressScale = 0.85f + 0.15f * (1f - MathF.Exp(-5.5f * k) * MathF.Cos(7.5f * k));
             }
         }
 
-        bool idleAnimating = Math.Abs(tiltDeg) > 0.1f || clicking || alpha < 255 || !string.IsNullOrEmpty(currentLabel);
-        bool same = wasVisible && pos == lastRenderedPos && currentLabel == lastRenderedLabel &&
-                    fast == lastRenderedSpeed && alpha == lastRenderedAlpha && !idleAnimating;
-        if (same) return;
+        // Resting breath & error shake.
+        double restT = nowS - stChS - 1.6;
+        float breath = (curFlight == null && restT > 0) ? (float)((1.0 - Math.Cos(Math.PI * 2.0 * restT / 3.6)) * 0.5) : 0f;
+        double errAge = nowS - eAtS;
+        float shakeX = (errAge >= 0 && errAge < 0.4)
+            ? (float)(6.0 * Math.Sin(errAge / 0.4 * 3.0 * Math.PI * 2.0) * (1.0 - errAge / 0.4))
+            : 0f;
 
         try
         {
-            if (cursorArt == null) LoadArtwork();
             window ??= new LayerWindow(clickThrough: true);
+            float dpi = Math.Clamp(window.DeviceDpi / 96f, 1f, 3f);
+            pillFont ??= new Font("Segoe UI Semibold", 11.5f * dpi, GraphicsUnit.Pixel);
+            bubbleFont ??= new Font("Segoe UI", 12.8f * dpi, GraphicsUnit.Pixel);
 
-            float dpiScale = Math.Clamp(window.DeviceDpi / 96f, 1f, 3f);
-            bool hasTag = !string.IsNullOrWhiteSpace(currentLabel) &&
-                          !currentLabel.Equals("Feather", StringComparison.OrdinalIgnoreCase) &&
-                          !currentLabel.Equals("Feather working", StringComparison.OrdinalIgnoreCase);
+            bool hasTrail = trailDots != null && trailDots.Count > 0;
+            bool showPill = !hasBubble && st != CursorState.Idle;
+            bool wide = hasBubble || showPill || hasTrail;
+            int winW = (int)Math.Round((wide ? 540 : 120) * dpi);
+            int winH = (int)Math.Round((wide ? 300 : 120) * dpi);
+            int anchorX = (int)Math.Round(tipPos.X - winW * 0.5f);
+            int anchorY = (int)Math.Round(tipPos.Y - winH * 0.5f);
+            var bounds = new Rectangle(anchorX, anchorY, winW, winH);
+            var work = Screen.FromPoint(new Point((int)tipPos.X, (int)tipPos.Y)).WorkingArea;
 
-            int iconSize = (int)Math.Round(34 * dpiScale);
-            int hotX = (int)Math.Round(iconSize * HotXNorm);
-            int hotY = (int)Math.Round(iconSize * HotYNorm);
-
-            using var font = new Font("Segoe UI Semibold", 11.5f * dpiScale, FontStyle.Regular, GraphicsUnit.Pixel);
-            int targetPillW = 0;
-            int pillH = (int)Math.Round(24 * dpiScale);
-            int dot = (int)Math.Round(6 * dpiScale);
-            int padX = (int)Math.Round(10 * dpiScale);
-            if (hasTag)
-            {
-                Size textSize = TextRenderer.MeasureText(currentLabel, font);
-                targetPillW = Math.Clamp(textSize.Width + dot + padX * 2 + (int)(6 * dpiScale), (int)(66 * dpiScale), (int)(228 * dpiScale));
-            }
-            if (targetPillW > 0)
-            {
-                if (smoothPillW < 10f) smoothPillW = targetPillW;
-                else smoothPillW += (targetPillW - smoothPillW) * (1f - MathF.Exp(-dt * 18f));
-                if (Math.Abs(smoothPillW - targetPillW) < 0.7f) smoothPillW = targetPillW;
-            }
-            else smoothPillW = 0f;
-            int pillW = (int)Math.Round(smoothPillW);
-
-            // Generous transparent canvas around hotspot so banking tilt + double ripple never clip.
-            int pad = (int)Math.Round(34 * dpiScale);
-            int rightExt = Math.Max(pad, pillW + (int)(18 * dpiScale));
-            int bottomExt = Math.Max(pad, iconSize + pillH + (int)(14 * dpiScale));
-            int width = pad + rightExt;
-            int height = pad + bottomExt;
-
-            // Keep the cursor hotspot locked strictly at (pos.X, pos.Y) even during tilt/squish.
-            int winX = pos.X - pad;
-            int winY = pos.Y - pad;
-            var bounds = new Rectangle(winX, winY, width, height);
-
-            float floatY = (isActive && !clicking) ? MathF.Sin(now * 0.0042f) * 0.9f * dpiScale : 0f;
-            Color accent = fast ? Color.FromArgb(255, 218, 108) : Color.FromArgb(99, 212, 250);
-            Color rim = fast ? Color.FromArgb(228, 255, 224, 128) : Color.FromArgb(140, 255, 255, 255);
-            Color pillBg = fast ? Color.FromArgb(238, 48, 32, 9) : Color.FromArgb(232, 20, 21, 25);
+            Color accentA = fast ? Color.FromArgb(255, 232, 148) : Color.FromArgb(148, 224, 255);
+            Color accentB = fast ? Color.FromArgb(245, 178, 52) : Color.FromArgb(52, 172, 235);
+            Color accentDeep = fast ? Color.FromArgb(182, 112, 14) : Color.FromArgb(24, 112, 186);
+            Color rippleCol = isRightClick ? Color.FromArgb(165, 198, 255) : accentB;
 
             window.Present(bounds, g =>
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                // 1. Concentric click ripple right at hotspot (or click origin when cursor drifted slightly).
+                // 1) 12-dot gradient comet trail connecting flight path to cursor tip.
+                if (hasTrail)
+                {
+                    int n = trailDots.Count;
+                    for (int i = 0; i < n; i++)
+                    {
+                        var (pt, sz, a) = trailDots[i];
+                        float u = n > 1 ? i / (float)(n - 1) : 0f;
+                        int cr = (int)(accentA.R + (accentDeep.R - accentA.R) * u);
+                        int cg = (int)(accentA.G + (accentDeep.G - accentA.G) * u);
+                        int cb = (int)(accentA.B + (accentDeep.B - accentA.B) * u);
+                        float lx = pt.X - bounds.Left;
+                        float ly = pt.Y - bounds.Top;
+                        float r = sz * dpi * 0.5f;
+                        using var dotB = new SolidBrush(Color.FromArgb(Math.Clamp((int)(a * 255), 0, 255), cr, cg, cb));
+                        g.FillEllipse(dotB, lx - r, ly - r, r * 2f, r * 2f);
+                    }
+                }
+
+                // 2) Dual concentric landing ripple.
                 if (clicking)
                 {
-                    float rx = Math.Clamp(cOrigin.X - winX, 12 * dpiScale, width - 12 * dpiScale);
-                    float ry = Math.Clamp(cOrigin.Y - winY, 12 * dpiScale, height - 12 * dpiScale);
-                    float easeOut = 1f - MathF.Pow(1f - clickT, 3f);
-                    Color ringCol = isRightClick ? Color.FromArgb(165, 198, 255) : accent;
-
-                    // Outer soft wave
-                    float r1 = (5f + 26f * easeOut) * dpiScale;
-                    int a1 = (int)Math.Round(190f * (1f - clickT) * (1f - clickT));
+                    float q = Math.Clamp((float)(clickAge / (ClickAnimMs / 1000.0)), 0f, 1f);
+                    float rx = cOrigin.X - bounds.Left;
+                    float ry = cOrigin.Y - bounds.Top;
+                    float easeOut = 1f - MathF.Pow(1f - q, 3f);
+                    float r1 = (5f + 28f * easeOut) * dpi;
+                    int a1 = (int)Math.Round(205f * (1f - q) * (1f - q));
                     if (a1 > 2)
                     {
-                        using var p1 = new Pen(Color.FromArgb(a1, ringCol), Math.Max(1.1f, (2.2f - 1.1f * easeOut) * dpiScale));
+                        using var p1 = new Pen(Color.FromArgb(a1, rippleCol), Math.Max(1.2f, 2.3f * (1f - 0.5f * easeOut) * dpi));
                         g.DrawEllipse(p1, rx - r1, ry - r1, r1 * 2f, r1 * 2f);
                     }
-                    // Inner delayed crisp pulse
-                    if (clickT > 0.14f)
+                    if (q > 0.14f)
                     {
-                        float k2 = Math.Clamp((clickT - 0.14f) / 0.86f, 0f, 1f);
-                        float e2 = 1f - MathF.Pow(1f - k2, 3f);
-                        float r2 = (3f + 16f * e2) * dpiScale;
-                        int a2 = (int)Math.Round(160f * (1f - k2));
+                        float k2 = Math.Clamp((q - 0.14f) / 0.86f, 0f, 1f);
+                        float r2 = (3f + 16f * (1f - MathF.Pow(1f - k2, 3f))) * dpi;
+                        int a2 = (int)Math.Round(155f * (1f - k2));
                         if (a2 > 2)
                         {
-                            using var p2 = new Pen(Color.FromArgb(a2, Color.White), Math.Max(1f, 1.3f * dpiScale));
+                            using var p2 = new Pen(Color.FromArgb(a2, Color.White), Math.Max(1f, 1.3f * dpi));
                             g.DrawEllipse(p2, rx - r2, ry - r2, r2 * 2f, r2 * 2f);
                         }
                     }
                 }
 
-                // 2. Soft feathered ambient glow + shadow centered behind the Feather icon.
-                float drawIconX = pad - hotX;
-                float drawIconY = pad - hotY + floatY;
-                using (var gp = new GraphicsPath())
+                // 3) Completion green burst ring.
+                double burstAge = nowS - bAtS;
+                if (burstAge >= 0 && burstAge < 0.6)
                 {
-                    float gr = (fast ? 26f : 21f) * dpiScale;
-                    float gcx = drawIconX + iconSize * 0.5f;
-                    float gcy = drawIconY + iconSize * 0.5f;
-                    gp.AddEllipse(gcx - gr, gcy - gr, gr * 2f, gr * 2f);
-                    using var pg = new PathGradientBrush(gp)
+                    float q = (float)(burstAge / 0.6);
+                    float lx = tipPos.X - bounds.Left;
+                    float ly = tipPos.Y - bounds.Top;
+                    float r = (10f + 26f * q) * dpi;
+                    int a = (int)Math.Round(155f * (1f - q));
+                    if (a > 2)
                     {
-                        CenterColor = fast ? Color.FromArgb(95, 255, 206, 78) : Color.FromArgb(44, 99, 212, 250),
-                        SurroundColors = [Color.FromArgb(0, fast ? 255 : 99, fast ? 186 : 212, fast ? 40 : 250)]
-                    };
-                    g.FillPath(pg, gp);
+                        using var bp = new Pen(Color.FromArgb(a, 74, 222, 128), 2.1f * dpi);
+                        g.DrawEllipse(bp, lx - r, ly - r, r * 2f, r * 2f);
+                    }
                 }
 
-                // 3. Draw cursor art pivoting around its exact hotspot tip (pad, pad).
+                // 4) Glossy gradient companion arrow (dark hairline + white rim + bevel + Thinking shimmer).
+                float tipX = tipPos.X - bounds.Left + shakeX * dpi;
+                float tipY = tipPos.Y - bounds.Top - 1.5f * breath * dpi;
                 var saved = g.Save();
-                g.TranslateTransform(pad, pad + floatY);
+                g.TranslateTransform(tipX, tipY);
                 g.RotateTransform(tiltDeg);
-                g.ScaleTransform(pressScale, pressScale);
-                g.TranslateTransform(-hotX, -hotY);
-                if (cursorArt != null)
+                float fullScale = arrowScale * pressScale * (1f + 0.03f * breath);
+                g.ScaleTransform(fullScale, fullScale);
+                using var path = BuildPointerPath(dpi * 1.12f);
+
+                // Soft contact shadow.
+                var sh = g.Save();
+                g.TranslateTransform(0.7f * dpi, 2.2f * dpi);
+                using (var shB = new SolidBrush(Color.FromArgb(98, 12, 12, 18))) g.FillPath(shB, path);
+                g.Restore(sh);
+
+                // Dark outer hairline so arrow stays crisp on both pure white and pure black.
+                using (var outer = new Pen(Color.FromArgb(115, 16, 16, 24), 3.3f * dpi) { LineJoin = LineJoin.Round })
+                    g.DrawPath(outer, path);
+
+                // Smooth diagonal body gradient.
+                using (var body = new LinearGradientBrush(
+                    new PointF(0f, 0f), new PointF(22f * dpi, 24f * dpi), accentA, accentDeep))
                 {
-                    // Soft dark translucent drop shadow for clean legibility over bright or dark surfaces.
-                    g.DrawImage(cursorArt, new PointF[]
+                    var cb = new ColorBlend(3)
                     {
-                        new(1.2f * dpiScale, 2.4f * dpiScale),
-                        new(1.2f * dpiScale + iconSize, 2.4f * dpiScale),
-                        new(1.2f * dpiScale, 2.4f * dpiScale + iconSize)
-                    }, new RectangleF(0, 0, cursorArt.Width, cursorArt.Height), GraphicsUnit.Pixel, ShadowAttrs);
-                    g.DrawImage(cursorArt, new RectangleF(0, 0, iconSize, iconSize));
+                        Colors = new[] { accentA, accentB, accentDeep },
+                        Positions = new[] { 0f, 0.5f, 1f },
+                    };
+                    body.InterpolationColors = cb;
+                    g.FillPath(body, path);
                 }
-                else
+
+                // Glossy diagonal specular bevel.
+                using (var gloss = new LinearGradientBrush(
+                    new PointF(2f * dpi, 2f * dpi), new PointF(16f * dpi, 18f * dpi),
+                    Color.FromArgb(128, 255, 255, 255), Color.FromArgb(0, 255, 255, 255)))
+                    g.FillPath(gloss, path);
+
+                // Sweeping light-band shimmer while Thinking.
+                if (st == CursorState.Thinking)
                 {
-                    using var fallbackPen = new Pen(accent, 2f * dpiScale);
-                    g.DrawEllipse(fallbackPen, hotX - 6 * dpiScale, hotY - 6 * dpiScale, 12 * dpiScale, 12 * dpiScale);
+                    float phase = (float)((nowS % 1.1) / 1.1);
+                    float bx = -10f * dpi + 44f * dpi * phase;
+                    using var shim = new LinearGradientBrush(
+                        new PointF(bx - 8f * dpi, 0f), new PointF(bx + 8f * dpi, 6f * dpi),
+                        Color.FromArgb(0, 255, 255, 255), Color.FromArgb(0, 255, 255, 255));
+                    shim.InterpolationColors = new ColorBlend(3)
+                    {
+                        Colors = new[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(155, 255, 255, 255), Color.FromArgb(0, 255, 255, 255) },
+                        Positions = new[] { 0f, 0.5f, 1f },
+                    };
+                    g.FillPath(shim, path);
                 }
+
+                using (var rim = new Pen(Color.FromArgb(245, 255, 255, 255), 1.75f * dpi) { LineJoin = LineJoin.Round })
+                    g.DrawPath(rim, path);
                 g.Restore(saved);
 
-                // 4. Compact floating pill tag (only for meaningful verbs like "Opening Helium", "Clicking Send", "Typing").
-                if (hasTag && pillW >= 40)
+                // 5) SINGLE bubble OR pill rule: typewriter speech bubble beside arrow, else rotating Thinking/step pill.
+                float edgeMargin = 14f * dpi;
+                float gx = tipPos.X + 10f * dpi;
+                float gy = tipPos.Y + 12f * dpi;
+
+                if (hasBubble)
                 {
-                    float breath = 0.72f + 0.28f * MathF.Sin(now * 0.008f);
-                    int pillX = pad + (int)(2 * dpiScale);
-                    int pillY = pad + (int)(18 * dpiScale) + (int)Math.Round(floatY * 0.5f);
-                    pillX = Math.Clamp(pillX, 4, Math.Max(4, width - pillW - 4));
-                    pillY = Math.Clamp(pillY, 4, Math.Max(4, height - pillH - 4));
-                    var pillRect = new Rectangle(pillX, pillY, pillW, pillH);
-
-                    // Soft pill shadow
-                    var shRect = new Rectangle(pillX, pillY + (int)(2 * dpiScale), pillW, pillH);
-                    using (var shPath = RoundedRect(shRect, pillH / 2))
-                    using (var shBrush = new SolidBrush(Color.FromArgb(68, 0, 0, 0)))
-                        g.FillPath(shBrush, shPath);
-
-                    using var path = RoundedRect(pillRect, pillH / 2);
-                    using var bgBrush = new SolidBrush(pillBg);
-                    using var borderPen = new Pen(rim, fast ? 1.25f * dpiScale : 1f);
-                    g.FillPath(bgBrush, path);
-                    g.DrawPath(borderPen, path);
-
-                    int dotX = pillX + padX;
-                    int dotY = pillY + (pillH - dot) / 2;
-                    using var dotGlow = new SolidBrush(Color.FromArgb((int)(80 * breath), accent));
-                    g.FillEllipse(dotGlow, dotX - 2f * dpiScale, dotY - 2f * dpiScale, dot + 4f * dpiScale, dot + 4f * dpiScale);
-                    using var dotBrush = new SolidBrush(accent);
-                    g.FillEllipse(dotBrush, dotX, dotY, dot, dot);
-
-                    var textRect = new RectangleF(dotX + dot + 6 * dpiScale, pillY - 0.5f, pillW - (dot + padX + 9 * dpiScale), pillH);
-                    using var fmt = new StringFormat
+                    int totalChars = Math.Max(1, bText.Length);
+                    double perChar = Math.Min(0.022, 0.9 / totalChars);
+                    int vis = Math.Clamp((int)((nowS - bubStartS) / perChar), 1, totalChars);
+                    string shown = bText[..vis];
+                    float bo = bPersist ? 1f : (nowS < bubExpS ? 1f : Math.Clamp((float)(1.0 - (nowS - bubExpS) / 0.4), 0f, 1f));
+                    if (bo > 0.02f)
                     {
-                        Alignment = StringAlignment.Near,
-                        LineAlignment = StringAlignment.Center,
-                        Trimming = StringTrimming.EllipsisCharacter,
-                        FormatFlags = StringFormatFlags.NoWrap
-                    };
-                    using var textBrush = new SolidBrush(fast ? Color.FromArgb(255, 249, 232) : Color.FromArgb(245, 247, 252));
-                    g.DrawString(currentLabel, font, textBrush, textRect, fmt);
+                        float maxW = 228f * dpi;
+                        var measured = g.MeasureString(shown.Length == 0 ? " " : shown, bubbleFont, (int)maxW);
+                        float padH = 12f * dpi, padV = 8f * dpi, tail = 8f * dpi, gap = 14f * dpi;
+                        float bw = Math.Max(32f * dpi, measured.Width) + padH * 2f;
+                        float bh = measured.Height + padV * 2f;
+                        float lift = 4f * dpi * (1f - bo);
+                        var (gbx, gby, flip) = PlaceBubble(gx, gy, bw, bh, gap, tail, edgeMargin, work);
+                        float bx = Math.Clamp(gbx - bounds.Left, 4f, bounds.Width - bw - 4f);
+                        float by = Math.Clamp(gby - bounds.Top - lift, 4f, bounds.Height - bh - 4f);
+                        int a = (int)Math.Round(bo * 244);
+                        using var shRect = RoundedRect(new RectangleF(bx, by + 2f * dpi, bw, bh), 13f * dpi);
+                        using (var sb = new SolidBrush(Color.FromArgb((int)(bo * 86), 0, 0, 0))) g.FillPath(sb, shRect);
+                        using var box = RoundedRect(new RectangleF(bx, by, bw, bh), 13f * dpi);
+                        using (var bg = new SolidBrush(Color.FromArgb(a, 18, 20, 26))) g.FillPath(bg, box);
+                        // Bubble pointer tail.
+                        float sideX = flip ? bx + bw : bx;
+                        float tipTailX = flip ? bx + bw + tail : bx - tail;
+                        float tailY = Math.Clamp(gy - bounds.Top - lift, by + 13f * dpi, Math.Max(by + 13f * dpi, by + bh - 13f * dpi));
+                        using (var tb = new SolidBrush(Color.FromArgb(a, 18, 20, 26)))
+                            g.FillPolygon(tb, new[] { new PointF(sideX, tailY - 5f * dpi), new PointF(tipTailX, tailY), new PointF(sideX, tailY + 5f * dpi) });
+                        using (var br = new Pen(Color.FromArgb((int)(bo * (fast ? 150 : 72)), fast ? accentB.R : 255, fast ? accentB.G : 255, fast ? accentB.B : 255), 1.1f * dpi))
+                            g.DrawPath(br, box);
+                        using (var ink = new SolidBrush(Color.FromArgb((int)(bo * 250), 245, 247, 252)))
+                            g.DrawString(shown, bubbleFont, ink, new RectangleF(bx + padH, by + padV, bw - padH * 2f + 2f, bh - padV * 2f + 2f));
+                    }
+                }
+                else if (showPill)
+                {
+                    string curText = sLabel;
+                    string prevText = null;
+                    float xfade = 1f;
+                    bool shimmerText = false;
+                    if (st == CursorState.Thinking && string.IsNullOrEmpty(sLabel))
+                    {
+                        shimmerText = true;
+                        double elapsed = Math.Max(0.0, nowS - thStartS);
+                        int slot = (int)(elapsed / ThinkCycleS);
+                        double within = elapsed - slot * ThinkCycleS;
+                        curText = ThinkingWords[ThinkingWordIndex(thSeed, slot, ThinkingWords.Length)];
+                        if (slot > 0 && within < ThinkFadeS)
+                        {
+                            prevText = ThinkingWords[ThinkingWordIndex(thSeed, slot - 1, ThinkingWords.Length)];
+                            xfade = Math.Clamp((float)(within / ThinkFadeS), 0f, 1f);
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(curText))
+                    {
+                        var curSz = g.MeasureString(curText, pillFont);
+                        float prevW = prevText != null ? g.MeasureString(prevText, pillFont).Width : 0f;
+                        float padX = 12f * dpi, ph = 24f * dpi;
+                        float pw = Math.Max(curSz.Width, prevW) + padX * 2f;
+                        var (gpx, gpy) = PlacePill(gx, gy, pw, ph, 38f * dpi, 30f * dpi, edgeMargin, work);
+                        float px = Math.Clamp(gpx - bounds.Left, 4f, bounds.Width - pw - 4f);
+                        float py = Math.Clamp(gpy - bounds.Top, 4f, bounds.Height - ph - 4f);
+                        using var shP = RoundedRect(new RectangleF(px, py + 2f * dpi, pw, ph), ph * 0.5f);
+                        using (var sb = new SolidBrush(Color.FromArgb(88, 0, 0, 0))) g.FillPath(sb, shP);
+                        using var pill = RoundedRect(new RectangleF(px, py, pw, ph), ph * 0.5f);
+                        using (var bg = new SolidBrush(Color.FromArgb(236, 18, 20, 26))) g.FillPath(bg, pill);
+                        Color rimC = st == CursorState.Error ? Color.FromArgb(180, 255, 128, 128)
+                            : st == CursorState.Done ? Color.FromArgb(170, 74, 222, 128)
+                            : fast ? Color.FromArgb(155, 245, 198, 86) : Color.FromArgb(72, 255, 255, 255);
+                        using (var rp = new Pen(rimC, 1.1f * dpi)) g.DrawPath(rp, pill);
+                        if (prevText != null)
+                        {
+                            float pa = Math.Clamp(1f - xfade, 0f, 1f);
+                            float plx = px + (pw - prevW) * 0.5f;
+                            float ply = py + (ph - curSz.Height) * 0.5f;
+                            using var pb = new SolidBrush(Color.FromArgb((int)(pa * 245), 240, 244, 252));
+                            g.DrawString(prevText, pillFont, pb, plx, ply);
+                        }
+                        float lx = px + (pw - curSz.Width) * 0.5f;
+                        float ly = py + (ph - curSz.Height) * 0.5f;
+                        int ca = (int)(xfade * 250);
+                        if (shimmerText && curSz.Width > 6f)
+                        {
+                            float phs = (float)((nowS % 1.1) / 1.1);
+                            float at = lx + curSz.Width * phs;
+                            using var tb = new LinearGradientBrush(
+                                new PointF(at - curSz.Width * 0.4f, ly), new PointF(at + curSz.Width * 0.4f, ly),
+                                Color.FromArgb(ca, 232, 236, 244), Color.FromArgb(ca, 232, 236, 244));
+                            tb.InterpolationColors = new ColorBlend(3)
+                            {
+                                Colors = new[] { Color.FromArgb(ca, 228, 234, 244), Color.FromArgb(ca, accentA.R, accentA.G, accentA.B), Color.FromArgb(ca, 228, 234, 244) },
+                                Positions = new[] { 0f, 0.5f, 1f },
+                            };
+                            g.DrawString(curText, pillFont, tb, lx, ly);
+                        }
+                        else
+                        {
+                            using var tb = new SolidBrush(Color.FromArgb(ca, 242, 245, 252));
+                            g.DrawString(curText, pillFont, tb, lx, ly);
+                        }
+                    }
                 }
             }, alpha);
 
             if (!window.Visible) window.Show();
-            wasVisible = true;
-            lastRenderedPos = pos;
-            lastRenderedLabel = currentLabel;
-            lastRenderedSpeed = fast;
-            lastRenderedAlpha = alpha;
+            if (!disposed && alpha > 0) HideSystemCursor();
         }
         catch (Exception ex)
         {
             Program.Log("FeatherCursor render: " + ex.Message);
         }
-    }
-
-    static GraphicsPath RoundedRect(Rectangle rect, int radius)
-    {
-        int d = Math.Min(radius * 2, Math.Min(rect.Width, rect.Height));
-        var path = new GraphicsPath();
-        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
-    }
-
-    static string Clip(string text)
-    {
-        string t = (text ?? "").Trim();
-        return t.Length <= 28 ? t : t[..27] + "…";
     }
 }
