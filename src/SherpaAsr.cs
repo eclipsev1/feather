@@ -721,6 +721,18 @@ public sealed class SherpaAsr : IDisposable
                     }
                 }
                 AppendSamples(activeSpeech, vadFrame);
+                if (activeSpeech.Count >= MaxUtteranceSamples * 2)
+                {
+                    Program.Log($"Silero activeSpeech hit {activeSpeech.Count / SampleRate}s safety cap — resetting VAD hold");
+                    if (earlybirdStreamActive) { earlybirdStreamActive = false; earlybirdLastPartial = ""; try { Earlybird.EarlybirdLocalStt.Shared.ResetStream(); } catch { } }
+                    activeSpeech.Clear();
+                    sileroWasSpeaking = false;
+                    sileroSamplesSincePartial = 0;
+                    partial = "";
+                    partialEmittedForUtterance = false;
+                    try { sileroVad.Reset(); } catch { }
+                    continue;
+                }
                 if (activeSpeech.Count % (SampleRate * 4 / 5) < SileroWindowSamples)
                     SwoopletClient.SuspendPrewarm(1500);
                 if (earlybirdStreamActive) Earlybird.EarlybirdLocalStt.Shared.FeedFloat16k(vadFrame);

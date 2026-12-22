@@ -49,8 +49,8 @@ internal static class Knowledge
                 Program.Log($"knowledge discover status={(int)resp.StatusCode} blocked={isBlocked} q='{Clip(query, 48)}'");
                 if (isBlocked)
                 {
-                    var (wikiHits, wikiBlocked) = await DiscoverWikipediaAsync(query, max, ct).ConfigureAwait(false);
-                    if (wikiHits.Count > 0 || !wikiBlocked) return (wikiHits, false);
+                    var (wikiHits, _) = await DiscoverWikipediaAsync(query, max, ct).ConfigureAwait(false);
+                    if (wikiHits.Count > 0) return (wikiHits, false);
                 }
                 return (new List<Hit>(), isBlocked);
             }

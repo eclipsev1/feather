@@ -680,6 +680,7 @@ public static class Model
                     }
                     try
                     {
+                        string fwReqId = isFw ? ExtractRequestId(curResp) : "";
                         await using var stream = await curResp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
                         using var reader = new StreamReader(stream);
                         var sb = new StringBuilder();
@@ -746,7 +747,7 @@ public static class Model
                         }
                         if (streamed.Length > 0)
                         {
-                            Program.Log($"external planner stream ({model}, effort={effLog}, rchars={reasonChars}, ttft={firstTokMs:0}ms, total={sw.Elapsed.TotalMilliseconds:0}ms, in={inTok}, cached={cachedTok}, out={outTok}, turns={history?.Count ?? 0}{(streamTry > 0 ? ", retry=1" : "")})");
+                            Program.Log($"external planner stream ({model}, effort={effLog}, rchars={reasonChars}, ttft={firstTokMs:0}ms, total={sw.Elapsed.TotalMilliseconds:0}ms, in={inTok}, cached={cachedTok}, out={outTok}, turns={history?.Count ?? 0}{(fwReqId.Length > 0 ? ", req=" + fwReqId : "")}{(streamTry > 0 ? ", retry=1" : "")})");
                             return (streamed, sw.Elapsed.TotalMilliseconds);
                         }
                         Program.Log($"external planner stream empty ({model}, effort={effLog}, finish={finishReason}, rchars={reasonChars}, in={inTok}, cached={cachedTok}, out={outTok}, try={streamTry + 1})");
@@ -778,7 +779,8 @@ public static class Model
             }
             onDelta?.Invoke(text);
             var (pTok, chTok, oTok) = ParseOpenAiUsage(raw);
-            Program.Log($"external planner ({model}, {sw.Elapsed.TotalMilliseconds:0} ms, in={pTok}, cached={chTok}, out={oTok}, turns={history?.Count ?? 0})");
+            string reqId = url.Contains("fireworks.ai", StringComparison.OrdinalIgnoreCase) ? ExtractRequestId(finalResp) : "";
+            Program.Log($"external planner ({model}, {sw.Elapsed.TotalMilliseconds:0} ms, in={pTok}, cached={chTok}, out={oTok}, turns={history?.Count ?? 0}{(reqId.Length > 0 ? ", req=" + reqId : "")})");
             return (text, sw.Elapsed.TotalMilliseconds);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -787,6 +789,16 @@ public static class Model
             Program.Log($"external planner fallback ({model}): {ex.Message}");
             return ("", sw.Elapsed.TotalMilliseconds);
         }
+    }
+
+    static string ExtractRequestId(HttpResponseMessage resp)
+    {
+        if (resp?.Headers == null) return "";
+        if (resp.Headers.TryGetValues("x-request-id", out var v1))
+            return (v1.FirstOrDefault() ?? "").Trim();
+        if (resp.Headers.TryGetValues("request-id", out var v2))
+            return (v2.FirstOrDefault() ?? "").Trim();
+        return "";
     }
 
     internal static string TryExtractJsonFromReasoning(string reasoning)

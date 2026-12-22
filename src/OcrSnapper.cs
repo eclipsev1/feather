@@ -356,10 +356,12 @@ internal static class OcrSnapper
 
     internal static int ComputeSceneBoxRank(string text, int boxHeight, int persistFrames)
     {
-        bool nonAscii = DescribeScripts(text).Length > 0;
-        int rank = (nonAscii ? 1500 : 0) + Math.Min(1000, text.Length * 35) + Math.Min(600, boxHeight * 14);
-        // Demote static pinned UI/ad/footer lines sitting in the same spot across 3+ changed frames so fresh scene/map labels win slots.
-        if (persistFrames >= 3) rank -= 900;
+        string scripts = DescribeScripts(text);
+        // Only boost true non-Latin scripts; ignore ExtendedLatin so OCR diacritic glitches (e.g. "OLås") don't drown clean labels.
+        bool nonLatin = scripts.Length > 0 && scripts != "ExtendedLatin";
+        int rank = (nonLatin ? 500 : 0) + Math.Min(700, text.Length * 25) + Math.Min(500, boxHeight * 12);
+        // Strongly demote static pinned UI/ad/footer lines sitting in the same spot across 3+ frames so fresh scene/map labels win slots.
+        if (persistFrames >= 3) rank -= 2000;
         return rank;
     }
 

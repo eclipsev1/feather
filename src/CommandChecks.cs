@@ -1816,6 +1816,9 @@ using (var ca2 = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.Pixe
                   !AgentLoop.ShouldCheckWaterPin("hover corner mini-map", "play the game") &&
                   !AgentLoop.ShouldCheckWaterPin("click the ocean", "click the ocean") &&
                   OcrSnapper.ComputeSceneBoxRank("Egypt", 14, 0) > OcrSnapper.ComputeSceneBoxRank("Static banner text line", 14, 4) &&
+                  OcrSnapper.ComputeSceneBoxRank("KENTUCKY", 14, 0) > OcrSnapper.ComputeSceneBoxRank("OLås Vegas", 14, 3) &&
+                  AgentLoop.ChooseEffort(false, 5, AgentLoop.RunMode.Goal, "guess where", 0, 3, 0, 0, false, true, false, isViewport: true) == "low" &&
+                  AgentLoop.ChooseEffort(false, 5, AgentLoop.RunMode.Goal, "click button", 0, 2, 0, 0, false, true, false, isViewport: false) == "medium" &&
                   OcrSnapper.NormalizeScenePersistKey("'EthiØia", 120, 300) == OcrSnapper.NormalizeScenePersistKey("EthiØia", 120, 300) &&
                   AgentLoop.InferMode("continue playing") == AgentLoop.RunMode.Continuous &&
                   AgentLoop.InferMode("resume playing") == AgentLoop.RunMode.Continuous &&
@@ -1829,12 +1832,32 @@ using (var ca2 = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.Pixe
               Actions.ContainsWholeWord("microsoft word", "word") &&
               Actions.ScoreFocusWindow("Document1 - Word", "WINWORD", "wordle") == 0 &&
               Actions.ScoreFocusWindow("Document1 - Word", "WINWORD", "wordle game") == 0 &&
-              Actions.ScoreFocusWindow("Wordle - NYT - Brave", "brave", "wordle") >= 65,
-            test, "Word-boundary focus guard failed");
+              Actions.ScoreFocusWindow("Wordle - NYT - Brave", "brave", "wordle") >= 65 &&
+              Actions.ResolveDynamicAppFuzzy("Brave Browser", new[] { "Brave", "Opera Browser" }) == "Brave" &&
+              Actions.ResolveDynamicAppFuzzy("Opera Browser", new[] { "Brave", "Opera Browser" }) != "Brave",
+            test, "Word-boundary focus or browser-suffix app match guard failed");
         Check(AgentLoop.InferMode("play Need Me?", isMediaApp: true) == AgentLoop.RunMode.Goal &&
               AgentLoop.InferMode("play the game", isMediaApp: true) == AgentLoop.RunMode.Continuous &&
               AgentLoop.InferMode("play 2048 until I stop", isMediaApp: false) == AgentLoop.RunMode.Continuous,
             test, "InferMode media play check failed");
+        Check(AgentLoop.AllowsPlayInput("play global?") &&
+              AgentLoop.AllowsPlayInput("keep playing the game") &&
+              AgentLoop.AllowsPlayInput("Play this game for me.") &&
+              !AgentLoop.AllowsPlayInput("click play button") &&
+              !AgentLoop.AllowsPlayInput("stop playing") &&
+              !AgentLoop.AllowsPlayInput("type hi in the chat box") &&
+              AgentLoop.AllowsFieldEntry("Call it voice model") &&
+              AgentLoop.AllowsFieldEntry("Yup, call it that.") &&
+              !AgentLoop.IsNonTypingGoal("Call it voice model") &&
+              AgentLoop.IsNonTypingGoal("Delete the use of my keyboard.") &&
+              AgentLoop.IsSensitiveFieldName("Password") &&
+              !AgentLoop.IsSensitiveFieldName("API Key Name") &&
+              AgentLoop.ShouldInvalidateQueuedMotor((IntPtr)1, (IntPtr)1, 5, 6, "click", out var r1) && r1 == "preempted" &&
+              AgentLoop.ShouldInvalidateQueuedMotor((IntPtr)1, (IntPtr)2, 5, 5, "type", out var r2) && r2 == "window changed" &&
+              !AgentLoop.ShouldInvalidateQueuedMotor((IntPtr)1, (IntPtr)1, 5, 5, "click_id", out _) &&
+              !AgentLoop.ShouldInvalidateQueuedMotor((IntPtr)1, (IntPtr)2, 5, 6, "open", out _) &&
+              !AgentLoop.ShouldInvalidateQueuedMotor((IntPtr)1, (IntPtr)2, 5, 6, "discover", out _),
+            test, "AllowsPlayInput / FieldEntry / SensitiveField / MotorInvalidation check failed");
         Check(SherpaAsr.FuseTranscripts("OpenX", "Uh open X.") == "Uh open X." &&
               !Brain.StripSpeedPhrases("Can you use ultra fast mode? Click restore.").StartsWith("use", StringComparison.OrdinalIgnoreCase),
             test, "OpenX fusion or StripSpeedPhrases 'use' check failed");

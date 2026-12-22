@@ -236,7 +236,7 @@ Default setup is **100% local Ollama + local ASR**. Cloud backends are strictly 
 
 ## Credits & Open Source
 
-Huge credit to **@roszianski** (`kenveroworks/benson`), **`deegolol/echo`**, **NVIDIA Parakeet**, and **Fireworks AI (Nexus, @mzhuster)** for making fast local-first desktop agency possible. Additional MIT/Apache-2.0 code adaptations are documented in full in [NOTICE.md](NOTICE.md) (`BlinkDive`, `DeskDive`, `open-skydive`, `parachute`).
+Huge credit to **@roszianski** (`kenveroworks/benson`), **`Swooplet-Omni-2B`**, **NVIDIA Parakeet**, and **Fireworks AI (Nexus, @mzhuster)** for making fast local-first desktop agency possible. Additional MIT/Apache-2.0 code adaptations are documented in full in [NOTICE.md](NOTICE.md) (`BlinkDive`, `DeskDive`, `open-skydive`, `parachute`).
 
 ---
 

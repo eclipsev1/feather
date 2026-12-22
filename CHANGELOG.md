@@ -4,6 +4,20 @@ All notable changes to **Feather** (`eclipsev1/feather`), the fast, local-first 
 
 ---
 
+## [0.5.1] - 2026-12-22
+
+Reliability, speed, preemption, and browser-matching fixes (100% general, zero site/game hardcoding):
+
+- **Pre-click invalidation and `actionEpoch` preemption:** Queued motor actions (`click_id`, `click_label`, `click`, `double_click`, `right_click`, `drag`, `type_id`, `type`, `key`) now abort cleanly and grab a fresh frame when preempted by a new voice steer/turn or when the foreground HWND changes since capture (also checked right before UIA `TryInvokeElementAsync`).
+- **20s Silero `activeSpeech` safety cap:** Prevents continuous ambient noise from wedging voice listening by clearing `activeSpeech`, resetting `sileroVad`, and resetting Earlybird state if un-flushed speech reaches 20s.
+- **Browser suffix app matching:** `ResolveDynamicAppFuzzy` and `OpenAppDynamic` now strip trailing `browser` / `web browser` so `"open brave browser"` resolves to Brave instead of fuzzy-matching Opera Browser.
+- **Autonomous play and form-field entry:** Added `AllowsPlayInput`, `AllowsFieldEntry`, `focusedEditableInput`, `IsSensitiveFieldName`, and `IsNonTypingGoal` so active browser games and non-sensitive labeled inputs work without false `"Did you want me to type that?"` pauses.
+- **Viewport speed, OCR ranking, and fallback:** Faster normal click settle polls (`18/42 ms` fast, `35/75 ms` normal), skipped redundant OCR on unchanged viewport frames, deferred `low -> medium` escalation inside viewports to protect prompt cache hits, restricted OCR boosts to true non-Latin scripts (`-2000` demotion for static banners), kept `discover` marked blocked when Wikipedia returns zero hits, and added an automatic `discover -> find_place` fallback.
+- **Observability:** Logged Fireworks `x-request-id` (`req=`) on stream and non-stream calls in `Model.cs`.
+- **Credits:** Updated `README.md` credits from `deegolol/echo` to `Swooplet-Omni-2B`.
+
+---
+
 ## [0.5.0] - 2026-12-21
 
 Your PC just learned to see, read, and stop clicking the ocean.

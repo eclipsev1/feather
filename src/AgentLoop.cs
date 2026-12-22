@@ -49,6 +49,26 @@ internal static class AgentLoop
     static volatile CancellationTokenSource activeTurnCts;
     static volatile TaskCompletionSource<bool> pendingApproval;
     static IntPtr pendingApprovalHwnd;
+    static long actionEpoch;
+
+    internal static bool ShouldInvalidateQueuedMotor(
+        IntPtr capturedFg, IntPtr currentFg, long batchEpoch, long currentEpoch, string action, out string reason)
+    {
+        reason = "";
+        bool isMotor = action is "click_id" or "click_label" or "click" or "double_click" or "right_click" or "drag" or "type_id" or "type" or "key";
+        if (!isMotor) return false;
+        if (currentEpoch != batchEpoch)
+        {
+            reason = "preempted";
+            return true;
+        }
+        if (capturedFg != IntPtr.Zero && currentFg != IntPtr.Zero && currentFg != capturedFg)
+        {
+            reason = "window changed";
+            return true;
+        }
+        return false;
+    }
 
     static readonly Regex UnsafeMarkerRx = new(
         @"`{3,}|<\|[^|<>]*\|>|</?\s*(?:system|user|assistant|developer|tool)\b[^>]*>",
@@ -64,7 +84,7 @@ internal static class AgentLoop
         "- Apps/OS: open/focus_app/kill_app(target), seek_media(percent|target), media_cmd(play|pause|toggle|next|prev), set_volume(percent,target), mute_app(target,mute|unmute)\n" +
         "- Tools: track_color(target:\"blue square\", ms:5500) [use immediately on Turn 1 for any fast/repeated \"click every box/square/dot/target\" task using the visible target's color+shape], annotate(id,text), draw(target,id), erase(last|drawings|all), discover(query), find_place(query), say(text), done(summary,verified)\n" +
         "Priority ladder:\n" +
-        "1. App/OS action -> open(target), focus_app, media_cmd, set_volume, mute_app, seek_media (use ctrl+l only if open fails).\n" +
+        "1. App/OS action -> open(target), focus_app, media_cmd, set_volume, mute_app, seek_media (use ctrl+l only if open fails). For \"play <name>\" without a named media app/type (song, music, Spotify, YouTube), check the active foreground game/page and open tabs BEFORE switching to Spotify or another app.\n" +
         "2. Labeled control -> click_id/type_id (blue tags) or click_label. Skip clicking any option already marked [SELECTED].\n" +
         "3. Unlabeled icon, map, canvas, game board, or road -> click/point with target + explicit xy:[x,y] (0-1000); pan/slide -> drag(\"x1,y1 to x2,y2\"); unreadable tiny text -> inspect(\"x,y,w,h\") first.\n" +
         "4. Browser tabs -> active tab: ctrl+w; named background tab: click that tab's X or switch to it before ctrl+w (never kill_app for a tab/page/video).\n" +
@@ -72,7 +92,7 @@ internal static class AgentLoop
         "Discipline:\n" +
         "- Think briefly (1-2 short checks: current screen state, best next action). No essays.\n" +
         "- Gentle zoom/scroll bursts (1-2 steps max on maps/zoomable views) to avoid overshooting or blank tiles. After ctrl+t/ctrl+l -> type URL -> enter, open(target), or switching a tab for a simple open/go-to task, finish immediately with done/verified:true (do NOT emit wait(2500)).\n" +
-        "- Unknown-scene/location tasks (3 phases — do NOT rush to submit, even when asked to \"guess as close as possible\"): (1) OBSERVE FIRST: read Scene text hit coords directly to inspect signs, plates, flags, shopfronts, language/script, road markings, and buildings. If Scene text is NONE, drag LEFT/RIGHT and click forward road/nav arrows until readable clues appear (NEVER inspect sky, water, foliage, or blank walls). Do NOT touch the map until you have concrete clues or 4+ distinct views. (2) VERIFY: call find_place(query) or discover(query) with exact clue text to confirm country/city/coords and ~km span. (3) EXPAND & PIN: hover over a small corner map FIRST so it expands and labels show up, read Scene text country/city label coords to zoom(direction:\"in\",xy:[x,y],steps:2) directly onto the label (drag pulls map WITH cursor: RIGHT reveals west/left, UP reveals south). Click LAND only (never blue ocean), confirm the pin landed near the verified label, THEN click Guess/Submit on a separate turn. Read ALL 4 edges of the 0..1000 yellow ruler; Image 1 of inspect stays full-screen for ALL xy.\n" +
+        "- Unknown-scene/location tasks (3 phases — do NOT rush to submit, even when asked to \"guess as close as possible\"): (1) OBSERVE FIRST: read Scene text hit coords directly to inspect signs, plates, flags, shopfronts, language/script, road markings, and buildings. If Scene text is NONE, drag LEFT/RIGHT and click forward road/nav arrows until readable clues appear (NEVER inspect sky, water, foliage, or blank walls). Do NOT touch the map until you have concrete clues or 4+ distinct views. (2) VERIFY: call find_place(query) or discover(query) with exact clue text to confirm country/city/coords and ~km span. (3) EXPAND & PIN: hover over a small corner map FIRST so it expands and labels show up, then zoom(direction:\"in\",xy:[x,y],steps:2) 2-3 times toward the known country/state/city label BEFORE placing the pin (never adjust a pin repeatedly on a zoomed-out world/country map; drag pulls map WITH cursor: RIGHT reveals west/left, UP reveals south). Click LAND only (never blue ocean), confirm the pin landed near the verified label, THEN click Guess/Submit on a separate turn. Read ALL 4 edges of the 0..1000 yellow ruler; Image 1 of inspect stays full-screen for ALL xy.\n" +
         "- Separate staging from submitting: finish locating/inspecting/placing/typing BEFORE clicking Guess/Submit/Send/Confirm.\n" +
         "- Verify the previous step's visible effect. On RED crosshair miss or delta=0%, switch strategy (new target/xy, drag, scroll, right-click, shortcut, or inspect).\n" +
         "- Honor USER STEERING immediately. Resolve pronouns (\"it\", \"that one\", \"stop it\") via the newest Recent chat action (e.g. \"stop it\" after media pauses media — never kill the browser).\n" +
@@ -115,6 +135,7 @@ internal static class AgentLoop
         }
         if (Brain.HasSpeedPhrase(hint)) pendingFastBoost = true;
         PendingHints.Enqueue(hint);
+        Interlocked.Increment(ref actionEpoch);
         Overlay.I?.SetLiveAction("Pivoting", 2500);
         if (Actions.ForegroundWindowOverride == null)
             FeatherCursor.Pulse("Pivoting", 850, pendingFastBoost || (Overlay.I?.IsFast ?? false));
@@ -753,8 +774,9 @@ internal static class AgentLoop
                     lastSentImgW = Math.Min(shot.Width, imgWidth);
                     lastSentImgH = Math.Max(1, (int)Math.Round(lastSentImgW * (double)shot.Height / Math.Max(1, shot.Width)));
                 }
-                // Automatic 0-VRAM scene/map text scan on spatial viewport frames only (skip pure open/nav/scroll goals).
-                if (spatialViewport && !IsPureOpenOrNavGoal(activeGoal) && !privacyBlocked && !screenUnchangedSkip && Actions.CaptureScreenOverride == null)
+                // Automatic 0-VRAM scene/map text scan on spatial viewport frames only (skip pure open/nav/scroll goals and unchanged frames).
+                if (spatialViewport && !IsPureOpenOrNavGoal(activeGoal) && !privacyBlocked && !screenUnchangedSkip &&
+                    !(unchangedStreak > 0 && sceneScanLine.Length > 0) && Actions.CaptureScreenOverride == null)
                 {
                     var sceneBoxes = await OcrSnapper.ScanSceneTextAsync(shot, 20, ct).ConfigureAwait(false);
                     sceneScanLine = OcrSnapper.FormatSceneScan(sceneBoxes);
@@ -1267,7 +1289,7 @@ internal static class AgentLoop
                 {
                     string adaptiveEffort = ChooseEffort(fastRun, turn, mode, activeGoal,
                         consecutiveFailures, unchangedStreak, repeatStreak, invalidReplies, pendingVerify, highDetailImg,
-                        hasClues: lastDiscovery.Length > 0 || hadInspectThisTurn);
+                        hasClues: lastDiscovery.Length > 0 || hadInspectThisTurn, isViewport: sessionIsViewport);
                     result = await Model.StreamChatAsync(SystemPrompt, userTurnPrompt, jpeg, streamHook, turnCts.Token,
                         Model.PlannerModel, jsonFormat: true, allowExternal: allowExt,
                         history: turnHistory.Count > 0 ? turnHistory : null, highDetail: highDetailImg,
@@ -1341,6 +1363,7 @@ internal static class AgentLoop
                 int visitedCount = 0;
                 bool typedInBatch = false;
                 bool focusedAddressBar = addressBarReady || (earlyStep?.Action == "press" && earlyStep.Key?.ToLowerInvariant() is "ctrl+l" or "ctrl+t");
+                bool focusedEditableInput = false;
                 if (focusedAddressBar) addressBarReady = true;
                 bool batchHadArrows = earlyArrowKey != null;
                 bool batchHadOther = earlyStep != null && earlyArrowKey == null;
@@ -1373,6 +1396,7 @@ internal static class AgentLoop
                     ? (IsStandaloneSteer(steeringLog[^1]) ? steeringLog[^1] : goal + " " + string.Join(" ", steeringLog))
                     : goal;
                 bool userAskedType = AllowsTyping(effectiveGoal);
+                bool allowsPlayType = AllowsPlayInput(effectiveGoal);
                 bool userAskedEnter = AllowsEnterAfterType(effectiveGoal);
                 bool wantsCopyGoal = WantsCopy(effectiveGoal);
                 string beforeClipboard = wantsCopyGoal ? Actions.TryGetClipboardText() : null;
@@ -1381,6 +1405,7 @@ internal static class AgentLoop
                 using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 activeStepCts = stepCts;
                 CancellationToken sct = stepCts.Token;
+                long batchEpoch = Interlocked.Increment(ref actionEpoch);
 
                 try
                 {
@@ -1404,6 +1429,15 @@ internal static class AgentLoop
                         }
                         sct.ThrowIfCancellationRequested();
                         if (!PendingHints.IsEmpty) { pivotedMidBatch = true; break; }
+                        if (Actions.ForegroundWindowOverride == null &&
+                            ShouldInvalidateQueuedMotor(foreground, Actions.ForegroundWindow(), batchEpoch, Interlocked.Read(ref actionEpoch), act.Action, out string invReason))
+                        {
+                            Program.Log($"agent invalidated queued '{act.Action}' ({invReason})");
+                            AddHistory(recentHistory, $"{executedCount}) invalidated '{act.Action}' ({invReason}) — fresh frame");
+                            if (invReason == "preempted") pivotedMidBatch = true;
+                            else stopBatchForFreshFrame = true;
+                            break;
+                        }
                         executedCount++;
                         if (act.Action is not ("say" or "done" or "wait" or "discover" or "find_place")) executedSteps.Add(act);
                         string sig = $"{act.Action}:{act.Id}:{Clip(act.Target, 24)}:{Clip(act.Key, 16)}";
@@ -1429,6 +1463,19 @@ internal static class AgentLoop
                                 {
                                     discoverBlocked = true;
                                     Interlocked.Exchange(ref globalDiscoverBlockedUntil, Environment.TickCount64 + 300_000);
+                                }
+                                if (blocked && hits.Count == 0 && triedPlaces.Count < 4 && triedPlaces.Add(q.Trim()))
+                                {
+                                    var fallbackPlaces = await Knowledge.FindPlaceAsync(q, 3, sct).ConfigureAwait(false);
+                                    if (fallbackPlaces.Count > 0)
+                                    {
+                                        lastDiscovery = "PLACES: " + Knowledge.FormatPlaceResults(fallbackPlaces);
+                                        oscGuard.Reset();
+                                        idleSw.Restart();
+                                        AddHistory(recentHistory, $"{executedCount}) discover->find_place '{Clip(q, 26)}' ({fallbackPlaces.Count} hits)");
+                                        stopBatchForFreshFrame = true;
+                                        break;
+                                    }
                                 }
                                 lastDiscovery = Knowledge.FormatResults(hits, blocked);
                                 idleSw.Restart();
@@ -1538,6 +1585,13 @@ internal static class AgentLoop
                                 if (!pointOnly && Actions.ForegroundWindowOverride == null && !Actions.IsElectronOrBrowser(foreground) &&
                                     el.Type is "Button" or "CheckBox" or "RadioButton" or "MenuItem" or "TabItem" or "Hyperlink" or "ListItem" or "TreeItem")
                                 {
+                                    if (ShouldInvalidateQueuedMotor(foreground, Actions.ForegroundWindow(), batchEpoch, Interlocked.Read(ref actionEpoch), "click_id", out string invClickReason))
+                                    {
+                                        Program.Log($"agent invalidated click_id [{act.Id}] before invoke ({invClickReason})");
+                                        AddHistory(recentHistory, $"{executedCount}) invalidated click_id [{act.Id}] ({invClickReason}) — fresh frame");
+                                        stopBatchForFreshFrame = true;
+                                        break;
+                                    }
                                     invoked = await UiaBridge.TryInvokeElementAsync(foreground, el, sct).ConfigureAwait(false);
                                 }
                                 if (!pointOnly && Actions.ForegroundWindowOverride == null)
@@ -1591,7 +1645,11 @@ internal static class AgentLoop
                                     Overlay.I?.Annotate(cx, cy);
                                     Program.Log($"pointer {(pointOnly ? "point_id" : "click_id")} [{act.Id}] '{Clip(el.Name, 32)}' -> ({cx},{cy})");
                                 }
-                                if (!pointOnly) focusedAddressBar = IsAddressBarElement(foreground, el) || (el.Type is "" or "Edit" or "ComboBox" && Regex.IsMatch(el.Name ?? "", @"\bsearch\b", RegexOptions.IgnoreCase));
+                                if (!pointOnly)
+                                {
+                                    focusedAddressBar = IsAddressBarElement(foreground, el) || (el.Type is "" or "Edit" or "ComboBox" && Regex.IsMatch(el.Name ?? "", @"\bsearch\b", RegexOptions.IgnoreCase));
+                                    focusedEditableInput = el.Type is "Edit" or "ComboBox" or "Document" && !IsSensitiveFieldName(el.Name);
+                                }
                                 anyAction = true;
                                 batchMutated |= !pointOnly;
                                 consecutiveFailures = 0;
@@ -1611,7 +1669,9 @@ internal static class AgentLoop
                                 }
                                 var el = uiElements[act.Id - 1];
                                 bool isAddrBar = IsAddressBarElement(foreground, el) || (el.Type is "" or "Edit" or "ComboBox" && Regex.IsMatch(el.Name ?? "", @"\bsearch\b", RegexOptions.IgnoreCase));
-                                if (!userAskedType && !(isAddrBar && AllowsSearchOrNavigate(effectiveGoal)))
+                                bool isSafeEditable = el.Type is "" or "Edit" or "ComboBox" or "Document" && !IsSensitiveFieldName(el.Name);
+                                if (!userAskedType && !allowsPlayType && !(isAddrBar && AllowsSearchOrNavigate(effectiveGoal)) &&
+                                    !(isSafeEditable && !IsNonTypingGoal(effectiveGoal)))
                                 {
                                     const string clarify = "Did you want me to type that, or do something else?";
                                     Program.Log($"agent blocked unprompted type_id '{Clip(act.Text, 40)}' el='{Clip(el.Name, 24)}' goal='{Clip(effectiveGoal, 60)}'");
@@ -1768,6 +1828,7 @@ internal static class AgentLoop
                                     lastClickAttempt = ("click", el.X + el.W / 2, el.Y + el.H / 2, el.Name);
                                 }
                                 focusedAddressBar = IsAddressBarElement(foreground, el) || (el.Type is "" or "Edit" or "ComboBox" && Regex.IsMatch(el.Name ?? "", @"\bsearch\b", RegexOptions.IgnoreCase));
+                                focusedEditableInput = el.Type is "Edit" or "ComboBox" or "Document" && !IsSensitiveFieldName(el.Name);
                                 if (focusedAddressBar) addressBarReady = true;
                                 Program.Log($"agent click_label '{Clip(act.Target, 24)}' -> '{Clip(el.Name, 28)}' score={match.Score} ties={match.Ties} inv={invoked}");
                                 anyAction = true;
@@ -2076,7 +2137,8 @@ internal static class AgentLoop
                                 if (string.IsNullOrEmpty(act.Text)) { AddHistory(recentHistory, $"{executedCount}) empty text"); break; }
                                 bool allowNavUrl = (focusedAddressBar || AllowsNavigate(effectiveGoal)) && IsUrlOrDomain(act.Text);
                                 bool allowQuickFindType = quickFinderReady && GoalContainsFuzzyTerm(effectiveGoal, act.Text);
-                                if (!userAskedType && !focusedAddressBar && !allowNavUrl && !allowQuickFindType)
+                                if (!userAskedType && !allowsPlayType && !focusedAddressBar && !(focusedEditableInput && !IsNonTypingGoal(effectiveGoal)) &&
+                                    !allowNavUrl && !allowQuickFindType && !(AllowsFieldEntry(effectiveGoal) && !IsNonTypingGoal(effectiveGoal)))
                                 {
                                     if (quickFinderReady) { Actions.PressKey("esc", sct); quickFinderReady = false; }
                                     const string clarify = "Did you want me to type that, or do something else?";
@@ -2159,7 +2221,7 @@ internal static class AgentLoop
                                     AddHistory(recentHistory, $"{executedCount}) skipped f11 (not requested)");
                                     break;
                                 }
-                                if (typedInBatch && k is "enter" or "return" && !userAskedEnter && !focusedAddressBar && !AllowsNavigate(effectiveGoal))
+                                if (typedInBatch && k is "enter" or "return" && !userAskedEnter && !allowsPlayType && !focusedAddressBar && !AllowsNavigate(effectiveGoal))
                                 {
                                     Program.Log($"agent skipped unprompted enter after type for goal '{Clip(effectiveGoal, 60)}'");
                                     AddHistory(recentHistory, $"{executedCount}) skipped unprompted enter");
@@ -2566,7 +2628,7 @@ internal static class AgentLoop
                     var vsChk = Actions.VirtualScreen;
                     int[] waits = lastBatchWasArrows ? (fastRun ? [10, 22] : [26, 55])
                         : (lastBatchWasViewport ? [180, 140]
-                        : (earlyStep?.Action == "click_id" ? (fastRun ? [65, 90] : [90, 140]) : (fastRun ? [20, 48, 90] : [50, 100, 150])));
+                        : (earlyStep?.Action == "click_id" ? (fastRun ? [65, 90] : [90, 140]) : (fastRun ? [18, 42] : [35, 75])));
                     foreach (int waitMs in waits)
                     {
                         await Task.Delay(waitMs, ct).ConfigureAwait(false);
@@ -2638,7 +2700,8 @@ internal static class AgentLoop
                     string batchSig = string.Join(";", batchSlice.Select(s => $"{s.Action}:{s.Id}:{Clip(s.Target, 24)}:{Clip(s.Key, 16)}:{Clip(s.Direction, 12)}"));
                     bool batchObserved = batchTypeUiaOk || (batchMutated && Actions.CaptureScreenOverride == null) || batchAudioMutated || clipboardChanged;
                     lastActionFeedbackNote = actionFeedback.Observe(batchSig, batchAllNav, screenChanged, batchObserved) ?? "";
-                    if (actionFeedback.ShouldPause && mode != RunMode.Continuous && PendingHints.IsEmpty)
+                    if (actionFeedback.ShouldPause && mode != RunMode.Continuous && PendingHints.IsEmpty &&
+                        !(sessionIsViewport && actionFeedback.RepeatCount < 3))
                     {
                         string pausedMsg = actionFeedback.RepeatCount >= 5
                             ? "Paused — repeated the same action 5 times without progress."
@@ -3722,6 +3785,27 @@ internal static class AgentLoop
     internal static bool AllowsTyping(string goal) =>
         Regex.IsMatch(goal ?? "", @"\b(?:type|write|paste|fill|put|input|message|reply|search|google|look\s+up|look\s+for|find|watch|browse|filter|query|comment|ask|dictate|enter|rename|draft|compose|send|dm|text|email|ping|instruct)\b|\btell\b(?!\s+me\b)", RegexOptions.IgnoreCase);
 
+    internal static bool AllowsPlayInput(string goal)
+    {
+        string g = goal ?? "";
+        if (Regex.IsMatch(g, @"\bstop\s+playing\b", RegexOptions.IgnoreCase)) return false;
+        return Regex.IsMatch(g, @"\b(?:play\s+(?!button\b|icon\b|pause\b)\S+|keep\s+playing|continue\s+playing|resume\s+playing|guess(?:ing)?|answer(?:ing)?|solve|quiz)\b", RegexOptions.IgnoreCase);
+    }
+
+    internal static bool AllowsFieldEntry(string goal) =>
+        Regex.IsMatch(goal ?? "", @"\b(?:call|name|rename|title|label|set|change|update|add|create|make|edit|replace)\b", RegexOptions.IgnoreCase);
+
+    internal static bool IsSensitiveFieldName(string name) =>
+        Regex.IsMatch(name ?? "", @"\b(?:password|passcode|pin|cvv|cvc|ssn|social\s+security|card\s+number|routing\s+number|account\s+number|secret\s+key|private\s+key|bearer\s+token)\b", RegexOptions.IgnoreCase);
+
+    internal static bool IsNonTypingGoal(string goal)
+    {
+        string g = (goal ?? "").Trim();
+        if (g.Length == 0) return true;
+        if (AllowsTyping(g) || AllowsPlayInput(g) || AllowsFieldEntry(g)) return false;
+        return Regex.IsMatch(g, @"^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:delete|remove|close|kill|quit|exit|click|tap|press|scroll|swipe|mute|unmute|pause|resume|stop|read|check|what|who|why|how|where|when|show\s+me)\b", RegexOptions.IgnoreCase);
+    }
+
     internal static bool AllowsNavigate(string goal) =>
         Regex.IsMatch(goal ?? "", @"\b(?:open|go\s+to|visit|navigate|launch|load)\b", RegexOptions.IgnoreCase);
 
@@ -4266,10 +4350,10 @@ internal static class AgentLoop
     /// <summary>Adaptive Turn-0 reasoning_effort: Ultrafast skips overthinking on clean single-step commands (eliminates 938 ms tail).</summary>
     internal static string ChooseEffort(bool fastRun, int turn, RunMode mode, string goal,
         int consecutiveFailures, int unchangedStreak, int repeatStreak, int invalidReplies,
-        bool pendingVerify, bool highDetailImg, bool hasClues = false)
+        bool pendingVerify, bool highDetailImg, bool hasClues = false, bool isViewport = false)
     {
         // Only escalate to medium when genuinely stuck (switching low<->medium on Fireworks drops KV cache & can emit reasoning-only stops).
-        if (consecutiveFailures >= 2 || unchangedStreak >= 2 || repeatStreak >= 2 || invalidReplies >= 1)
+        if (consecutiveFailures >= 2 || unchangedStreak >= (isViewport ? 4 : 2) || repeatStreak >= 2 || invalidReplies >= 1)
             return "medium";
         if (fastRun && turn == 0 && mode == RunMode.Command && consecutiveFailures == 0 && unchangedStreak == 0 &&
             repeatStreak == 0 && invalidReplies == 0 && !pendingVerify && !highDetailImg && !hasClues &&

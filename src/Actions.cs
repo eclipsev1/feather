@@ -833,7 +833,7 @@ public static class Actions
     {
         string raw = (phrase ?? "").Trim().ToLowerInvariant();
         raw = System.Text.RegularExpressions.Regex.Replace(raw, @"^(?:the|my|your|a|an)\s+", "");
-        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"\s+(?:app|application)$", "").Trim();
+        raw = System.Text.RegularExpressions.Regex.Replace(raw, @"\s+(?:app|application|web\s+browser|browser)$", "").Trim();
         if (raw.Length < 4 || raw.Length > 36) return null;
         if (raw.Contains('.')) return null;
         if (System.Text.RegularExpressions.Regex.IsMatch(raw, @"\b(?:video|launch|latest|stream|email|inbox|post|page|channel|tab|website|site|url|search|music|movie|song|tutorial|article|how|what|why|when|where)\b"))
@@ -1014,7 +1014,7 @@ public static class Actions
 
         string want = CleanName(System.Text.RegularExpressions.Regex.Replace(
             System.Text.RegularExpressions.Regex.Replace(matchedName, @"^(?:the|my|a|an)\s+", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase),
-            @"\s+(?:app|application)$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+            @"\s+(?:app|application|web\s+browser|browser)$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
         if (want.Length < 2 || want is "new" or "tab" or "page" or "site" or "video" or "game" or "app" or "open" or "add")
             return false;
         bool userAskedUtility = System.Text.RegularExpressions.Regex.IsMatch(want, @"\b(?:add|install|uninstall|remove|update|repair)\b");
