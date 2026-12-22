@@ -862,12 +862,32 @@ internal static class UiaBridge
         catch { return ""; }
     }
 
+    static string StripTabStatusSuffix(string rawTitle)
+    {
+        if (string.IsNullOrWhiteSpace(rawTitle)) return "";
+        string s = rawTitle.Trim();
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\s+-\s+(?:Memory usage|Inactive|Discarded|Sleeping|Audio playing|Muted|High memory usage)\b.*$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        s = System.Text.RegularExpressions.Regex.Replace(s, @"\s+-\s+(?:Brave|Google Chrome|Microsoft Edge|Mozilla Firefox|Arc|Vivaldi|Opera|Helium)$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return s.Trim();
+    }
+
     internal static int ScoreTabTitleMatch(string tabTitle, string query)
     {
-        string tNorm = Normalize(tabTitle);
+        string cleanedRaw = StripTabStatusSuffix(tabTitle);
+        string tNorm = Normalize(cleanedRaw);
         string qNorm = System.Text.RegularExpressions.Regex.Replace(Normalize(query), @"\b(?:the|my|a|an|this|that|tab|page|video|stream)\b", " ").Trim();
         qNorm = System.Text.RegularExpressions.Regex.Replace(qNorm, @"\s+", " ");
-        if (tNorm.Length == 0 || qNorm.Length < 2) return 0;
+        if (tNorm.Length == 0 || qNorm.Length == 0) return 0;
+
+        string rawLow = cleanedRaw.ToLowerInvariant();
+        bool exactSiteSuffix = rawLow == qNorm ||
+            rawLow.EndsWith(" - " + qNorm, StringComparison.Ordinal) ||
+            rawLow.EndsWith(" / " + qNorm, StringComparison.Ordinal) ||
+            rawLow.EndsWith(" | " + qNorm, StringComparison.Ordinal);
+        if (qNorm.Length == 1)
+            return exactSiteSuffix ? 125 : 0;
+        if (exactSiteSuffix)
+            return 130;
 
         string tCompact = tNorm.Replace(" ", "");
         string qCompact = qNorm.Replace(" ", "");
@@ -937,6 +957,83 @@ internal static class UiaBridge
         return dp[b.Length];
     }
 
+    static AutomationElement FindBestBrowserTab(AutomationElement root, string query, int minScore, out string bestName, out int bestScore)
+    {
+        bestName = "";
+        bestScore = 0;
+        AutomationElementCollection tabs = null;
+        try
+        {
+            var strip = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tab));
+            if (strip != null)
+                tabs = strip.FindAll(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+        }
+        catch { }
+        if (tabs == null || tabs.Count == 0)
+            tabs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+        AutomationElement bestTab = null;
+        int secondScore = 0;
+        for (int i = 0; i < Math.Min(tabs.Count, 40); i++)
+        {
+            var tab = tabs[i];
+            string raw = "";
+            try { raw = (tab.Current.Name ?? "").Trim(); } catch { continue; }
+            int sc = ScoreTabTitleMatch(raw, query);
+            if (sc <= 0) continue;
+            if (sc > bestScore) { secondScore = bestScore; bestScore = sc; bestTab = tab; bestName = raw; }
+            else if (sc > secondScore) secondScore = sc;
+        }
+        if (bestTab == null || bestScore < minScore || (bestScore < 100 && bestScore - secondScore < 10))
+            return null;
+        return bestTab;
+    }
+
+    internal static bool FocusAnyBrowserTabByName(string query, IntPtr preferredFg, out string focusedTitle)
+    {
+        focusedTitle = "";
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        if (preferredFg != IntPtr.Zero && Actions.IsBrowserWindow(preferredFg) &&
+            FocusBrowserTabByName(query, preferredFg, out focusedTitle))
+            return true;
+        foreach (IntPtr h in Actions.EnumVisibleBrowserWindows())
+        {
+            if (h == preferredFg) continue;
+            if (FocusBrowserTabByName(query, h, out focusedTitle))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool FocusBrowserTabByName(string query, IntPtr hwnd, out string focusedTitle)
+    {
+        focusedTitle = "";
+        if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(query) || !Actions.IsBrowserWindow(hwnd)) return false;
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return false;
+            // Require >= 100 for open/focus tab switching so random weak matches never steal focus.
+            var bestTab = FindBestBrowserTab(root, query, 100, out string bestName, out _);
+            if (bestTab == null) return false;
+
+            Actions.ForceForegroundWindow(hwnd);
+            if (bestTab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object spObj))
+            {
+                ((SelectionItemPattern)spObj).Select();
+                focusedTitle = bestName;
+                return true;
+            }
+            if (bestTab.TryGetCurrentPattern(InvokePattern.Pattern, out object ipObj))
+            {
+                ((InvokePattern)ipObj).Invoke();
+                focusedTitle = bestName;
+                return true;
+            }
+            return false;
+        }
+        catch { return false; }
+    }
+
     internal static bool CloseAnyBrowserTabByName(string query, IntPtr preferredFg, out string closedTitle)
     {
         closedTitle = "";
@@ -961,22 +1058,8 @@ internal static class UiaBridge
         {
             var root = AutomationElement.FromHandle(hwnd);
             if (root == null) return false;
-            var tabs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
-            AutomationElement bestTab = null;
-            string bestName = "";
-            int bestScore = 0, secondScore = 0;
-            for (int i = 0; i < Math.Min(tabs.Count, 40); i++)
-            {
-                var tab = tabs[i];
-                string raw = "";
-                try { raw = (tab.Current.Name ?? "").Trim(); } catch { continue; }
-                int sc = ScoreTabTitleMatch(raw, query);
-                if (sc <= 0) continue;
-                if (sc > bestScore) { secondScore = bestScore; bestScore = sc; bestTab = tab; bestName = raw; }
-                else if (sc > secondScore) secondScore = sc;
-            }
-            if (bestTab == null || bestScore < 60 || (bestScore < 100 && bestScore - secondScore < 10))
-                return false;
+            var bestTab = FindBestBrowserTab(root, query, 60, out string bestName, out _);
+            if (bestTab == null) return false;
 
             // Prefer the tab's own Close button so background tabs close without disturbing the active tab.
             try

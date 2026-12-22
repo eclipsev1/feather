@@ -305,7 +305,7 @@ internal static class WhisperServer
             return (pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p) ? p : "", $"nsp={w.NoSpeechProb:0.00}");
         // Runaway monologue hallucination on short audio (e.g. 17 words in 2-3 s while Parakeet heard <=5 words).
         if (w.DurationSec > 0 && w.DurationSec <= 4.5 && w.WordCount > Math.Max(12, pWords * 2 + 5))
-            return (pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p) ? p : "", $"runaway({w.WordCount}w/{w.DurationSec:0.1}s vs p={pWords}w)");
+            return (pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p) ? p : "", $"runaway({w.WordCount}w/{w.DurationSec:0.0}s vs p={pWords}w)");
         if (w.AvgLogProb < -0.75 && pWords > 0 && !SherpaAsr.IsBackchannelOrFiller(p))
             return (p, $"low-alp({w.AvgLogProb:0.00})");
         // Drop weak uncorroborated Whisper room-noise guesses when Parakeet heard nothing or filler.

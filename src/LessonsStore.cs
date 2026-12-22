@@ -20,6 +20,7 @@ internal static class LessonsStore
 
     const int MaxLessons = 60;
     const int MaxPromptLessons = 4;
+    const long LessonTtlSeconds = 3L * 24 * 60 * 60;
 
     static readonly object Gate = new();
     static List<Lesson> cache;
@@ -64,11 +65,20 @@ internal static class LessonsStore
 
     static string NormApp(string app) => PrivacyAppPolicy.NormalizeProcessName(app);
 
+    internal static bool IsTransientTarget(string target)
+    {
+        string t = (target ?? "").Trim();
+        if (t.Length < 2) return true;
+        return System.Text.RegularExpressions.Regex.IsMatch(t,
+            @"^(?:map\s+at\s+|empty\s+grid\s+cell|grid\s+cell|blue\s+square|target\s+square|street\s+view|panorama|canvas\b|minimap\b|\d+\s*,\s*\d+)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    }
+
     internal static void RecordDeadClick(string app, string target)
     {
         string a = NormApp(app);
         string t = PrivacyRedactor.RedactText((target ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim());
-        if (a.Length == 0 || t.Length < 2 || t.Length > 48) return;
+        if (a.Length == 0 || t.Length < 2 || t.Length > 48 || IsTransientTarget(t)) return;
         if (PrivacyAppPolicy.IsPrivacyBlocked(a, a) || PrivacyAppPolicy.IsSystemSecurityOrSelf(a)) return;
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         lock (Gate)
@@ -105,10 +115,12 @@ internal static class LessonsStore
     {
         string a = NormApp(app);
         if (a.Length == 0) return "";
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         lock (Gate)
         {
             var hits = LoadLocked()
-                .Where(l => l.App.Equals(a, StringComparison.OrdinalIgnoreCase) && l.Count >= 2)
+                .Where(l => l.App.Equals(a, StringComparison.OrdinalIgnoreCase) && l.Count >= 2 &&
+                            now - l.LastUnix <= LessonTtlSeconds && !IsTransientTarget(l.Target))
                 .OrderByDescending(l => l.Count)
                 .ThenByDescending(l => l.LastUnix)
                 .Take(MaxPromptLessons)

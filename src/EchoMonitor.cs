@@ -165,6 +165,7 @@ internal static class EchoMonitor
         double activeFrac = bestSpkActive / (double)activeLen;
         bool bleed =
             (activeFrac >= 0.25 && bestCorr >= 0.55F) ||
+            (activeFrac >= 0.45 && bestSpkPeak >= 0.055F && micAvgRms < bestSpkPeak * 0.25F && micPeakRms < 0.070F && bestCorr >= 0.22F) ||
             (bestSpkPeak >= 0.045F && micAvgRms < bestSpkPeak * 0.45F && micAvgRms < 0.040F && bestCorr >= 0.32F) ||
             (bestSpkPeak >= 0.080F && micAvgRms < 0.022F && micPeakRms < 0.095F);
 

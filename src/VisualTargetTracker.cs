@@ -147,17 +147,19 @@ internal static class VisualTargetTracker
                     mask[mRow + gx] = 1;
             }
         }
-        return FindLargestComponent(mask, scratch.Visited, scratch.Queue, gw, gh, offX, offY, step, minSamples);
+        return FindLargestComponent(mask, scratch.Visited, scratch.Queue, gw, gh, offX, offY, step, minSamples, scan0, stride, width, height, color, requireSolid: true, out _);
     }
 
-    static TrackCluster FindLargestComponent(
-        byte[] mask, byte[] visited, int[] queue, int gw, int gh, int offX, int offY, int step, int minSamples)
+    static unsafe TrackCluster FindLargestComponent(
+        byte[] mask, byte[] visited, int[] queue, int gw, int gh, int offX, int offY, int step, int minSamples,
+        byte* scan0, int stride, int width, int height, ColorTarget color, bool requireSolid, out int solidRejected)
     {
         // Fast BFS connected-component labeling so a stray button or banner doesn't pull the centroid off the target.
         int total = gw * gh;
         int bestArea = 0;
         double bestFill = 0;
         int validCount = 0;
+        solidRejected = 0;
         long bestSumX = 0, bestSumY = 0;
         int bMinX = 0, bMinY = 0, bMaxX = 0, bMaxY = 0;
         int maxCompactSide = Math.Max(gw, gh) * 45 / 100; // reject full-window solid backgrounds
@@ -199,6 +201,17 @@ internal static class VisualTargetTracker
             // Reject extreme aspect-ratio thin banners/progress bars unless target is very small.
             double aspect = bw >= bh ? bw / (double)Math.Max(1, bh) : bh / (double)Math.Max(1, bw);
             if (aspect > 3.2) continue;
+            if (requireSolid && scan0 != null)
+            {
+                var candBox = new Rectangle(minX * step, minY * step, bw * step, bh * step);
+                int pcx = candBox.X + candBox.Width / 2;
+                int pcy = candBox.Y + candBox.Height / 2;
+                if (!IsSolidTargetRaw(scan0, stride, width, height, pcx, pcy, candBox, fill, color))
+                {
+                    solidRejected++;
+                    continue;
+                }
+            }
             validCount++;
             if (area > bestArea)
             {
@@ -240,15 +253,65 @@ internal static class VisualTargetTracker
         return MatchesColor(p[2], p[1], p[0], color);
     }
 
-    static unsafe bool IsSolidTargetRaw(byte* scan0, int stride, int w, int h, int cx, int cy, Rectangle box, ColorTarget color)
+    static unsafe bool IsSolidTargetRaw(byte* scan0, int stride, int w, int h, int cx, int cy, Rectangle box, double fill, ColorTarget color)
+        => IsSolidTargetRaw(scan0, stride, w, h, cx, cy, box, fill, color, out _, out _);
+
+    static unsafe bool IsSolidTargetRaw(byte* scan0, int stride, int w, int h, int cx, int cy, Rectangle box, double fill, ColorTarget color, out bool centerOk, out int quads)
     {
-        if (!IsStillMatchingRaw(scan0, stride, w, h, cx, cy, color)) return false;
-        int qx = Math.Max(2, box.Width / 4);
-        int qy = Math.Max(2, box.Height / 4);
-        return IsSinglePixelMatchRaw(scan0, stride, w, h, cx - qx, cy - qy, color) &&
-               IsSinglePixelMatchRaw(scan0, stride, w, h, cx + qx, cy - qy, color) &&
-               IsSinglePixelMatchRaw(scan0, stride, w, h, cx - qx, cy + qy, color) &&
-               IsSinglePixelMatchRaw(scan0, stride, w, h, cx + qx, cy + qy, color);
+        centerOk = IsStillMatchingRaw(scan0, stride, w, h, cx, cy, color);
+        // Sample at width/5 inside the box to stay clear of 1px grid borders and rounded corners.
+        int qx = Math.Max(2, box.Width / 5);
+        int qy = Math.Max(2, box.Height / 5);
+        quads = 0;
+        if (IsSinglePixelMatchRaw(scan0, stride, w, h, cx - qx, cy - qy, color)) quads++;
+        if (IsSinglePixelMatchRaw(scan0, stride, w, h, cx + qx, cy - qy, color)) quads++;
+        if (IsSinglePixelMatchRaw(scan0, stride, w, h, cx - qx, cy + qy, color)) quads++;
+        if (IsSinglePixelMatchRaw(scan0, stride, w, h, cx + qx, cy + qy, color)) quads++;
+        // Tolerate OS arrow cursor covering center + 1 quadrant on small squares while still rejecting hollow outlines.
+        if (centerOk && quads >= 3) return true;
+        if (quads >= 3 && fill >= 0.65) return true;
+        if (quads == 4 && fill >= 0.55) return true;
+        return centerOk && fill >= 0.72;
+    }
+
+    static unsafe TrackCluster FindClusterRawWithStats(
+        byte* scan0, int stride, int width, int height, int offX, int offY,
+        ColorTarget color, int step, int minSamples, ScanScratch scratch, out int solidRejected)
+    {
+        solidRejected = 0;
+        if (scan0 == null || width < 12 || height < 12) return null;
+        int gw = Math.Max(1, width / step);
+        int gh = Math.Max(1, height / step);
+        int total = gw * gh;
+        scratch ??= new ScanScratch();
+        scratch.Ensure(total);
+        byte[] mask = scratch.Mask;
+
+        for (int gy = 0; gy < gh; gy++)
+        {
+            byte* row = scan0 + (long)(gy * step) * stride;
+            int mRow = gy * gw;
+            for (int gx = 0; gx < gw; gx++)
+            {
+                int off = gx * step * 4;
+                if (MatchesColor(row[off + 2], row[off + 1], row[off], color))
+                    mask[mRow + gx] = 1;
+            }
+        }
+        return FindLargestComponent(mask, scratch.Visited, scratch.Queue, gw, gh, offX, offY, step, minSamples, scan0, stride, width, height, color, requireSolid: true, out solidRejected);
+    }
+
+    internal static bool IsSolidTargetForTests(Bitmap bmp, Rectangle box, double fill, ColorTarget color)
+    {
+        var bd = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            unsafe
+            {
+                return IsSolidTargetRaw((byte*)bd.Scan0, bd.Stride, bmp.Width, bmp.Height, box.X + box.Width / 2, box.Y + box.Height / 2, box, fill, color);
+            }
+        }
+        finally { bmp.UnlockBits(bd); }
     }
 
     /// <summary>
@@ -275,7 +338,7 @@ internal static class VisualTargetTracker
         int clicks = 0, moves = 0, fastSingleFrame = 0;
         int diagSkip = 0, diagNoHit = 0, diagFeather = 0, diagInsidePrev = 0;
         int diagWait2f = 0, diagMultiCluster = 0, diagPrevLit = 0, diagFillLow = 0, diagRatioBad = 0, diagSolidBad = 0, diagGdi = 0;
-        long maxGapMs = 0, maxGapAtMs = 0;
+        long maxGapMs = 0, maxGapAtMs = 0, lastSolidLogAt = -9999;
         int lastClickX = -9999, lastClickY = -9999;
         Rectangle lastClickBox = Rectangle.Empty;
         double lockedArea = 0;
@@ -283,6 +346,7 @@ internal static class VisualTargetTracker
         bool haveCandidate = false;
         long lastClickAt = -9999;
         long lastSeenAt = sw.ElapsedMilliseconds;
+        long lastFreshFrameAt = sw.ElapsedMilliseconds;
         bool needMoveBeforeReclick = false;
         string reason = "time-up";
         Actions.POINT expectedPos = default;
@@ -324,6 +388,7 @@ internal static class VisualTargetTracker
                 TrackCluster hit = null;
                 bool solidAtHit = false;
                 bool prevClearedFlag = false;
+                int frameSolidRej = 0;
                 int frameOffX = searchRoi.X, frameOffY = searchRoi.Y;
                 bool gotFreshFrame = false;
 
@@ -332,13 +397,9 @@ internal static class VisualTargetTracker
                     bool dxOk = DxgiCapture.TryInspectRegion(dxgiRect, skipIfUnchanged: needMoveBeforeReclick, out gotFreshFrame, (pData, stride, w, h) =>
                     {
                         byte* basePtr = (byte*)pData;
-                        hit = FindClusterRaw(basePtr, stride, w, h, 0, 0, req.Color, step: 4, minSamples: 14, scratch);
+                        hit = FindClusterRawWithStats(basePtr, stride, w, h, 0, 0, req.Color, step: 4, minSamples: 14, scratch, out frameSolidRej);
                         if (hit == null) return;
-                        int probeCx = hit.Box.X + hit.Box.Width / 2;
-                        int probeCy = hit.Box.Y + hit.Box.Height / 2;
-                        solidAtHit = IsSolidTargetRaw(basePtr, stride, w, h, probeCx, probeCy, hit.Box, req.Color);
-                        if (!solidAtHit)
-                            solidAtHit = IsStillMatchingRaw(basePtr, stride, w, h, probeCx, probeCy, req.Color) && hit.Fill >= 0.72;
+                        solidAtHit = true;
                         if (clicks > 0)
                         {
                             int plx = lastClickX - (vs.Left + searchRoi.X);
@@ -347,19 +408,23 @@ internal static class VisualTargetTracker
                                               !IsStillMatchingRaw(basePtr, stride, w, h, plx, ply, req.Color);
                         }
                     });
-                    if (dxOk && !gotFreshFrame)
+                    if (dxOk && gotFreshFrame)
+                        lastFreshFrameAt = sw.ElapsedMilliseconds;
+                    bool dxgiStalled = dxOk && !gotFreshFrame && sw.ElapsedMilliseconds - lastFreshFrameAt >= 45;
+                    if (dxOk && !gotFreshFrame && !dxgiStalled)
                     {
                         diagSkip++;
-                        if (needMoveBeforeReclick && sw.ElapsedMilliseconds - lastClickAt >= 280)
+                        if (needMoveBeforeReclick && sw.ElapsedMilliseconds - lastClickAt >= 150)
                             needMoveBeforeReclick = false;
                         Thread.Sleep(1);
                         continue;
                     }
-                    if (!dxOk)
+                    if (!dxOk || dxgiStalled)
                     {
                         diagGdi++;
                         using Bitmap gdi = Actions.CaptureScreen();
                         if (gdi == null) { Thread.Sleep(1); continue; }
+                        lastFreshFrameAt = sw.ElapsedMilliseconds;
                         frameOffX = 0; frameOffY = 0;
                         var bd = gdi.LockBits(new Rectangle(0, 0, gdi.Width, gdi.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
                         try
@@ -367,14 +432,10 @@ internal static class VisualTargetTracker
                             byte* basePtr = (byte*)bd.Scan0;
                             Rectangle sub = Rectangle.Intersect(searchRoi, new Rectangle(0, 0, gdi.Width, gdi.Height));
                             byte* subPtr = basePtr + (long)sub.Y * bd.Stride + sub.X * 4;
-                            hit = FindClusterRaw(subPtr, bd.Stride, sub.Width, sub.Height, sub.X, sub.Y, req.Color, step: 4, minSamples: 14, scratch);
+                            hit = FindClusterRawWithStats(subPtr, bd.Stride, sub.Width, sub.Height, sub.X, sub.Y, req.Color, step: 4, minSamples: 14, scratch, out frameSolidRej);
                             if (hit != null)
                             {
-                                int probeCx = hit.Box.X + hit.Box.Width / 2;
-                                int probeCy = hit.Box.Y + hit.Box.Height / 2;
-                                solidAtHit = IsSolidTargetRaw(basePtr, bd.Stride, gdi.Width, gdi.Height, probeCx, probeCy, hit.Box, req.Color);
-                                if (!solidAtHit)
-                                    solidAtHit = IsStillMatchingRaw(basePtr, bd.Stride, gdi.Width, gdi.Height, probeCx, probeCy, req.Color) && hit.Fill >= 0.72;
+                                solidAtHit = true;
                                 if (clicks > 0)
                                 {
                                     int plx = lastClickX - vs.Left;
@@ -385,6 +446,15 @@ internal static class VisualTargetTracker
                             }
                         }
                         finally { gdi.UnlockBits(bd); }
+                    }
+                }
+                if (frameSolidRej > 0)
+                {
+                    diagSolidBad += frameSolidRej;
+                    if (hit == null && sw.ElapsedMilliseconds - lastSolidLogAt >= 500)
+                    {
+                        lastSolidLogAt = sw.ElapsedMilliseconds;
+                        Program.Log($"visual-track solid-reject count={frameSolidRej} at={sw.ElapsedMilliseconds}ms");
                     }
                 }
 
@@ -414,7 +484,7 @@ internal static class VisualTargetTracker
                     {
                         diagInsidePrev++;
                         haveCandidate = false;
-                        if (now - lastClickAt < 280)
+                        if (now - lastClickAt < 150)
                         {
                             Thread.Sleep(1);
                             continue;

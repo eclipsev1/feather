@@ -13,9 +13,9 @@ internal static class ToolCallRepair
     static readonly HashSet<string> ValidActions = new(StringComparer.Ordinal)
     {
         "click_id", "click_label", "type_id", "click", "double_click", "right_click",
-        "hover", "point", "drag", "inspect", "type", "press", "scroll", "wait",
+        "hover", "point", "drag", "inspect", "type", "press", "scroll", "zoom", "wait",
         "open", "focus_app", "kill_app", "close_app", "seek_media", "media_cmd",
-        "set_volume", "mute_app", "track_color", "annotate", "draw", "erase", "discover", "say", "done"
+        "set_volume", "mute_app", "track_color", "annotate", "draw", "erase", "discover", "find_place", "say", "done"
     };
 
     static readonly HashSet<string> ExactOnlyActions = new(StringComparer.Ordinal)

@@ -1280,7 +1280,8 @@ using (var ca2 = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.Pixe
               wrappedPlan.Steps[0].Id == 3 && wrappedPlan.Steps[0].Verified,
             test, "ToolCallRepair wrapped/lenient JSON parse failed");
         Check(AgentLoop.ChooseEffort(true, 0, AgentLoop.RunMode.Command, "open notepad", 0, 0, 0, 0, false, false) == "none" &&
-              AgentLoop.ChooseEffort(true, 0, AgentLoop.RunMode.Command, "open notepad", 1, 0, 0, 0, false, false) == "medium" &&
+              AgentLoop.ChooseEffort(true, 0, AgentLoop.RunMode.Command, "open notepad", 1, 0, 0, 0, false, false) == "low" &&
+              AgentLoop.ChooseEffort(true, 0, AgentLoop.RunMode.Command, "open notepad", 2, 0, 0, 0, false, false) == "medium" &&
               AgentLoop.ChooseEffort(true, 0, AgentLoop.RunMode.Goal, "open youtube and play a video", 0, 0, 0, 0, false, false) == "low" &&
               AgentLoop.ChooseEffort(false, 0, AgentLoop.RunMode.Command, "open notepad", 0, 0, 0, 0, false, false) == "low",
             test, "ChooseEffort adaptive ultrafast selection failed");
@@ -1512,6 +1513,10 @@ using (var ca2 = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.Pixe
             Check(ipMatch != null && ipMatch.Element.Y == 260, test, "TargetResolver in_page tie-break failed");
             var orPayload = Model.BuildExternalPayload("https://openrouter.ai/api/v1/chat/completions", "deepseek/deepseek-chat", "sys", "hi", null, true, reasoningOverride: "low");
             Check(Equals(orPayload["reasoning_effort"], "low"), test, "Model OpenRouter non-Anthropic reasoning_effort check failed");
+            var fwHist = Enumerable.Range(1, 10).Select(i => new Model.ChatTurn($"u{i}", $"a{i}")).ToList();
+            var fwPayload = Model.BuildExternalPayload("https://api.fireworks.ai/inference/v1/chat/completions", "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast", "sys", "hi", null, true, history: fwHist);
+            Check(fwPayload.ContainsKey("prompt_cache_key") && ((object[])fwPayload["messages"]).Length == 1 + 20 + 1,
+                test, "Model Fireworks prompt_cache_key or 16-turn append-only window failed");
 
             // Open-Skydive / DeskDive / live-log regression checks.
             string fixedLit2048 = SherpaAsr.FuseTranscripts("Can you open 24-8?", "Can you open 2048?", null);
@@ -1539,9 +1544,327 @@ using (var ca2 = new System.Drawing.Bitmap(320, 240, System.Drawing.Imaging.Pixe
             Check(SherpaAsr.IsOutroGhost("We'll be right back."), test, "IsOutroGhost missed 'We'll be right back.'");
             string antigrav = Actions.ResolveDynamicAppFuzzy("anti-rodi", new[] { "Antigravity", "Brave", "Notepad" });
             Check(antigrav == "Antigravity", test, $"ResolveDynamicAppFuzzy missed 'anti-rodi' -> 'Antigravity': '{antigrav}'");
+
+            // yiss/parachute (Apache-2.0) ports: AtlasLayout, ScrollMatch, ScreenInsights, ActionFeedback.
+            var pAtlas = new byte[64 * 36];
+            var cAtlas = new byte[64 * 36];
+            cAtlas[4 * 64 + 4] = 200;
+            cAtlas[4 * 64 + 5] = 200;
+            cAtlas[28 * 64 + 56] = 200;
+            cAtlas[28 * 64 + 57] = 200;
+            var clusters = AtlasLayout.FindChangedClusters(pAtlas, cAtlas, 64, 36, 1920, 1080);
+            Check(clusters != null && clusters.Count == 2, test, $"AtlasLayout.FindChangedClusters expected 2, got {clusters?.Count ?? 0}");
+            using (var srcBmp = new Bitmap(1920, 1080, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+            using (var atlas = AtlasLayout.RenderAtlas(srcBmp, clusters, 1024))
+            {
+                Check(atlas != null && atlas.Image.Width <= 1024 && atlas.Image.Height <= 1024 && atlas.Tiles.Length == 2,
+                    test, "AtlasLayout.RenderAtlas bounds failed");
+                var t0 = atlas.Tiles[0];
+                int tCx = (int)Math.Round((t0.Dst.X + t0.Dst.Width * 0.5) * 1000.0 / atlas.Image.Width);
+                int tCy = (int)Math.Round((t0.Dst.Y + t0.Dst.Height * 0.5) * 1000.0 / atlas.Image.Height);
+                var mapped = AtlasLayout.TryRemapNormalizedToFull(tCx, tCy, atlas, 1920, 1080);
+                int expX = (int)Math.Round((t0.Src.X + t0.Src.Width * 0.5) * 1000.0 / 1920.0);
+                int expY = (int)Math.Round((t0.Src.Y + t0.Src.Height * 0.5) * 1000.0 / 1080.0);
+                Check(mapped != null && Math.Abs(mapped.Value.nx - expX) <= 8 && Math.Abs(mapped.Value.ny - expY) <= 8,
+                    test, $"AtlasLayout remap mismatch: got={mapped} exp=({expX},{expY})");
+            }
+
+            var prevSig = new uint[120];
+            var curSig = new uint[120];
+            for (int i = 0; i < 120; i++) prevSig[i] = (uint)(i * 2654435761u + 17);
+            for (int i = 0; i < 90; i++) curSig[i] = prevSig[i + 30];
+            for (int i = 90; i < 120; i++) curSig[i] = (uint)(i * 97 + 999999);
+            Check(ScrollMatch.ColumnShift(curSig, prevSig) == 30 && ScrollMatch.ColumnShift(prevSig, prevSig) == 0,
+                test, $"ScrollMatch.ColumnShift failed: shift={ScrollMatch.ColumnShift(curSig, prevSig)}");
+            using (var sPrev = new Bitmap(320, 240, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+            using (var sCur = new Bitmap(320, 240, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+            {
+                using (var gp = Graphics.FromImage(sPrev))
+                using (var gc = Graphics.FromImage(sCur))
+                {
+                    gp.Clear(Color.FromArgb(18, 20, 24));
+                    gc.Clear(Color.FromArgb(18, 20, 24));
+                    for (int band = 0; band < 18; band++)
+                    {
+                        using var br = new SolidBrush(Color.FromArgb((band * 37) % 250, (band * 71) % 250, (band * 113) % 250));
+                        gp.FillRectangle(br, 20, 20 + band * 12, 280, 7);
+                        gc.FillRectangle(br, 20, 20 + band * 12 - 24, 280, 7);
+                    }
+                }
+                int? dyBmp = ScrollMatch.DetectVerticalShift(sPrev, sCur);
+                Check(dyBmp == 24 && ScrollMatch.DetectVerticalShift(sPrev, sPrev) == 0,
+                    test, $"ScrollMatch.DetectVerticalShift failed: dy={dyBmp}");
+            }
+
+            var siPrev = new List<UiaBridge.ElementInfo>
+            {
+                new() { Name = "Copy", Type = "Button", X = 100, Y = 100, W = 60, H = 28, RuntimeId = [1, 1] },
+                new() { Name = "Alpha", Type = "Text", X = 20, Y = 100, W = 70, H = 28, RuntimeId = [1, 2] },
+                new() { Name = "Copy", Type = "Button", X = 100, Y = 160, W = 60, H = 28, RuntimeId = [1, 3] },
+                new() { Name = "Beta", Type = "Text", X = 180, Y = 160, W = 70, H = 28, RuntimeId = [1, 4] },
+                new() { Name = "2", Type = "Text", X = 400, Y = 100, W = 40, H = 40, RuntimeId = [2, 1] },
+                new() { Name = "4", Type = "Text", X = 460, Y = 100, W = 40, H = 40, RuntimeId = [2, 2] },
+                new() { Name = "8", Type = "Text", X = 400, Y = 160, W = 40, H = 40, RuntimeId = [2, 3] },
+                new() { Name = "16", Type = "Text", X = 460, Y = 160, W = 40, H = 40, RuntimeId = [2, 4] },
+            };
+            var siCur = siPrev.Select(e => new UiaBridge.ElementInfo { Name = e.Name, Type = e.Type, X = e.Name == "Alpha" ? 30 : e.X, Y = e.Y, W = e.W, H = e.H, RuntimeId = e.RuntimeId }).ToList();
+            string siNote = ScreenInsights.Describe(siCur, siPrev, "App", "App", new Rectangle(0, 0, 800, 600));
+            Check(siNote != null && siNote.Contains("right of [2]") && siNote.Contains("left of [4]") &&
+                  siNote.Contains("numbers by row") && siNote.Contains("moved or resized: [2]"),
+                test, $"ScreenInsights.Describe failed: '{siNote}'");
+
+            var af = new ScreenInsights.ActionFeedback();
+            for (int r = 0; r < 5; r++) af.Observe("click_id:1", false, changed: true, observed: true);
+            Check(af.ShouldPause, test, "ActionFeedback failed to pause repeated write during animation");
+            af.Reset();
+            for (int r = 0; r < 6; r++) af.Observe("scroll:down", true, changed: true, observed: true);
+            Check(!af.ShouldPause, test, "ActionFeedback falsely paused changing scroll navigation");
+            af.Reset();
+            string unobsMsg = af.Observe("press:enter", false, changed: false, observed: false);
+            Check(unobsMsg != null && unobsMsg.Contains("No comparable screen observation"),
+                test, $"ActionFeedback unobserved wording failed: '{unobsMsg}'");
+            string obsMsg = af.Observe("click_id:2", false, changed: false, observed: true);
+            Check(obsMsg != null && obsMsg.Contains("No change detected"),
+                test, $"ActionFeedback observed wording failed: '{obsMsg}'");
+
+            // ConversationContext: Discord call / YouTube video / Spotify music / human convo gating.
+            var callCtx = new ConversationContext.Snapshot(InCall: true, VideoPlaying: false, MusicPlaying: false, RecentFeatherTurn: false, "in active voice call");
+            Check(ConversationContext.Classify("what are you doing", "what are you doing", false, false, callCtx) == ConversationContext.Directedness.IgnoreCall &&
+                  ConversationContext.Classify("feather what are you doing", "what are you doing", true, false, callCtx) == ConversationContext.Directedness.Accept &&
+                  ConversationContext.Classify("no the other one", "no the other one", false, false, callCtx with { RecentFeatherTurn = true }) == ConversationContext.Directedness.Accept,
+                test, "ConversationContext call guard failed");
+            var vidCtx = new ConversationContext.Snapshot(InCall: false, VideoPlaying: true, MusicPlaying: false, RecentFeatherTurn: false, "watching video");
+            Check(ConversationContext.Classify("why did he do that?", "why did he do that?", false, false, vidCtx) == ConversationContext.Directedness.IgnoreMedia &&
+                  ConversationContext.Classify("pause the video", "pause the video", false, false, vidCtx) == ConversationContext.Directedness.Accept &&
+                  ConversationContext.Classify("what's on my screen?", "what's on my screen?", false, false, vidCtx) == ConversationContext.Directedness.Accept,
+                test, "ConversationContext video guard failed");
+            var musCtx = new ConversationContext.Snapshot(InCall: false, VideoPlaying: false, MusicPlaying: true, RecentFeatherTurn: false, "music playing");
+            Check(ConversationContext.Classify("don't stop believing", "don't stop believing", false, false, musCtx) == ConversationContext.Directedness.IgnoreMedia &&
+                  ConversationContext.Classify("skip this song", "skip this song", false, false, musCtx) == ConversationContext.Directedness.Accept,
+                test, "ConversationContext music guard failed");
+            var idleCtx = new ConversationContext.Snapshot(InCall: false, VideoPlaying: false, MusicPlaying: false, RecentFeatherTurn: false, "");
+            Check(ConversationContext.Classify("hey bro pass me the water", "hey bro pass me the water", false, false, idleCtx) == ConversationContext.Directedness.IgnoreAmbient &&
+                  ConversationContext.Classify("can you open brave", "can you open brave", false, false, idleCtx) == ConversationContext.Directedness.Accept,
+                test, "ConversationContext ambient human convo guard failed");
+
+            // General spatial viewport/map/geocoding tools (zoom, targeted scroll, drag from/to, find_place, IsSpatialTargetName).
+            Check(ToolCallRepair.CorrectActionName("zoom") == "zoom" && ToolCallRepair.CorrectActionName("find_place") == "find_place",
+                test, "ToolCallRepair dropped zoom or find_place");
+            var zPlan = AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"zoom\",\"direction\":\"in\",\"xy\":[820,760],\"steps\":2},{\"action\":\"drag\",\"from\":[400,500],\"to\":[700,500]},{\"action\":\"find_place\",\"query\":\"Lyon France\"}]}");
+            Check(zPlan != null && zPlan.Steps.Count == 3 &&
+                  zPlan.Steps[0].Action == "zoom" && zPlan.Steps[0].NormX == 820 && zPlan.Steps[0].NormY == 760 && zPlan.Steps[0].Ms == 2 &&
+                  zPlan.Steps[1].Action == "drag" && zPlan.Steps[1].Target == "400,500 to 700,500" &&
+                  zPlan.Steps[2].Action == "find_place" && zPlan.Steps[2].Query == "Lyon France",
+                test, "ParsePlan spatial zoom/drag/find_place failed");
+            Check(AgentLoop.InferMode("guess where this street is") == AgentLoop.RunMode.Goal,
+                test, "InferMode did not route location-guessing task to Goal mode");
+            Check(AgentLoop.IsSpatialTargetName("forward arrow on road") &&
+                  AgentLoop.IsSpatialTargetName("northern Italy on minimap") &&
+                  !AgentLoop.IsSpatialTargetName("Sign In") &&
+                  !AgentLoop.IsSpatialTargetName("Submit"),
+                test, "IsSpatialTargetName classification failed");
+            var nom = Knowledge.ParseNominatimJson("[{\"display_name\":\"Lyon, Auvergne-Rhône-Alpes, France\",\"lat\":\"45.7578\",\"lon\":\"4.8320\",\"address\":{\"city\":\"Lyon\",\"state\":\"Auvergne-Rhône-Alpes\",\"country\":\"France\"}}]");
+            Check(nom.Count == 1 && nom[0].Lat == "45.7578" && nom[0].Lon == "4.8320" && nom[0].Region.Contains("France"),
+                test, "Knowledge.ParseNominatimJson failed");
+
+            // Dual-image inspect payload, coordinate ruler, and clue-driven medium reasoning effort.
+            var dualPayload = Model.BuildExternalPayload("https://api.fireworks.ai/inference/v1/chat/completions", "m", "sys", "u", new byte[] { 1, 2, 3 }, true, secondaryJpeg: new byte[] { 4, 5, 6 });
+            var dualMsgs = (object[])dualPayload["messages"];
+            var lastUserDict = dualMsgs[^1];
+            string dualJson = System.Text.Json.JsonSerializer.Serialize(lastUserDict);
+            Check(dualJson.Split("data:image/jpeg;base64,").Length - 1 == 2, test, $"BuildExternalPayload secondaryJpeg did not attach 2 images: '{dualJson}'");
+            using (var rSrc = new Bitmap(400, 300, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+            using (var rOut = AgentLoop.DrawSoMBadges(rSrc, null, null, drawRuler: true))
+            {
+                Check(rSrc.GetPixel(200, 2).R == 0 && rOut.GetPixel(200, 2).R > 150, test, "DrawCoordRuler failed or mutated src");
+            }
+            Check(AgentLoop.ChooseEffort(true, 1, AgentLoop.RunMode.Goal, "find location", 0, 0, 0, 0, false, false, hasClues: true) == "low" &&
+                  AgentLoop.ChooseEffort(true, 2, AgentLoop.RunMode.Continuous, "you play it", 0, 2, 0, 0, false, true, hasClues: false) == "medium" &&
+                  !AgentLoop.IsSpatialTargetName("Guess"),
+                test, "ChooseEffort stuck/cache-stable or IsSpatialTargetName 'Guess' guard failed");
+            string salv = Model.TryExtractJsonFromReasoning("Hmm checking map... {\"steps\":[{\"action\":\"zoom\",\"direction\":\"in\",\"xy\":[500,500]}]} done.");
+            Check(salv.StartsWith("{\"steps\":") && salv.EndsWith("}"), test, $"TryExtractJsonFromReasoning failed: '{salv}'");
+            Check(OcrSnapper.DescribeScripts("שלום").Contains("Hebrew") &&
+                  OcrSnapper.DescribeScripts("Москва").Contains("Cyrillic") &&
+                  OcrSnapper.DescribeScripts("Le Débarcadère").Contains("ExtendedLatin"),
+                test, "OcrSnapper.DescribeScripts failed");
+            var inspXy = AgentLoop.ParsePlan("{\"steps\":[{\"action\":\"inspect\",\"xy\":[0,240,180,120]}]}");
+            Check(inspXy != null && inspXy.Steps[0].Target == "0,240,180,120", test, "ParsePlan inspect 4-elem xy failed");
+            var plainScroll = new AgentLoop.StepAction("scroll", "", "", "", "down", "", "", 0, 0, false);
+            var xyScroll = new AgentLoop.StepAction("scroll", "", "", "", "down", "", "", 4, 0, false, NormX: 880, NormY: 450);
+            Check(AgentLoop.ShouldAllowEarlyStreamScroll(plainScroll, false) &&
+                  !AgentLoop.ShouldAllowEarlyStreamScroll(plainScroll, true) &&
+                  !AgentLoop.ShouldAllowEarlyStreamScroll(xyScroll, false) &&
+                  !AgentLoop.InferZoomUp("", "Zooming minimap out toward world view") &&
+                  AgentLoop.InferZoomUp("in", "Zooming minimap out"),
+                test, "Early-stream scroll guard or InferZoomUp failed");
+            var og = new ScreenInsights.OscillationGuard();
+            og.RecordDrag(200); og.RecordDrag(-200); og.RecordDrag(180);
+            Check(og.Warning()?.Contains("Drag direction flipped") == true, test, "OscillationGuard missed drag reversal");
+            og.Reset();
+            og.RecordZoom(true); og.RecordZoom(false); og.RecordZoom(true);
+            Check(og.Warning()?.Contains("Zoom reversed") == true, test, "OscillationGuard missed zoom reversal");
+
+            // VisualTargetTracker cursor-center occlusion + elapsed formatting regression checks.
+            using (var occBmp = new Bitmap(60, 60, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (var go = Graphics.FromImage(occBmp))
+                {
+                    go.Clear(Color.FromArgb(20, 20, 24));
+                    using var blue = new SolidBrush(Color.FromArgb(30, 144, 255));
+                    go.FillRectangle(blue, 10, 10, 40, 40);
+                    using var cur = new SolidBrush(Color.White);
+                    go.FillRectangle(cur, 26, 26, 8, 8); // cursor covering exact center
+                }
+                Check(VisualTargetTracker.IsSolidTargetForTests(occBmp, new Rectangle(10, 10, 40, 40), 0.90, VisualTargetTracker.ColorTarget.Blue),
+                    test, "VisualTargetTracker rejected solid square with center cursor occlusion");
+            }
+            using (var arrowBmp = new Bitmap(40, 40, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (var ga = Graphics.FromImage(arrowBmp))
+                {
+                    ga.Clear(Color.FromArgb(20, 20, 24));
+                    using var blue = new SolidBrush(Color.FromArgb(30, 144, 255));
+                    ga.FillRectangle(blue, 5, 5, 30, 30);
+                    using var cur = new SolidBrush(Color.White);
+                    ga.FillRectangle(cur, 18, 18, 14, 14); // arrow cursor covering center + bottom-right quadrant
+                }
+                Check(VisualTargetTracker.IsSolidTargetForTests(arrowBmp, new Rectangle(5, 5, 30, 30), 0.78, VisualTargetTracker.ColorTarget.Blue),
+                    test, "VisualTargetTracker rejected 30x30 square with arrow-cursor corner occlusion");
+            }
+            using (var ringBmp = new Bitmap(60, 60, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (var gr = Graphics.FromImage(ringBmp))
+                {
+                    gr.Clear(Color.FromArgb(20, 20, 24));
+                    using var bluePen = new Pen(Color.FromArgb(30, 144, 255), 3);
+                    gr.DrawRectangle(bluePen, 10, 10, 40, 40);
+                }
+                Check(!VisualTargetTracker.IsSolidTargetForTests(ringBmp, new Rectangle(10, 10, 40, 40), 0.38, VisualTargetTracker.ColorTarget.Blue),
+                    test, "VisualTargetTracker accepted hollow blue outline");
+            }
         }
 
-        // 4. SmartTurnGate v3.2 runtime parity & latency check (fails soft only if ONNX model file missing).
+        // 4. Viewport coord-drag rescaling, numeric-drag dexter guard, clue filtering, and 4-edge ruler smoke check.
+        Check(AgentLoop.TryParseCoordDrag("900,450 to 1150,450", out var r1f, out var r1t, 1280, 720, out bool r1s) &&
+              r1s && r1f == (703, 625) && r1t == (898, 625), test, "1280x720 drag rescaling failed");
+        Check(AgentLoop.TryParseCoordDrag("1180,540 to 1010,540", out var r2f, out var r2t, 1280, 720, out bool r2s) &&
+              r2s && r2f == (922, 750) && r2t == (789, 750), test, "minimap drag rescaling failed");
+        Check(AgentLoop.TryParseCoordDrag("620,300 to 620,470", out var r3f, out var r3t, 1280, 720, out bool r3s) &&
+              !r3s && r3f == (620, 300) && r3t == (620, 470), test, "0-1000 drag should not rescale");
+        Check(AgentLoop.LooksLikeCoordDrag("900,450 to 1150,450") && AgentLoop.LooksLikeCoordDrag("3000,100 to 3100,100") &&
+              !AgentLoop.LooksLikeCoordDrag("slider to right"), test, "LooksLikeCoordDrag check failed");
+        Check(AgentLoop.TryNormalizeCoordPair(1150, 540, 1280, 720, 1920, 1080, out int nax, out int nay, out bool nas) &&
+              nas && nax == 898 && nay == 750, test, "TryNormalizeCoordPair 1280x720 failed");
+        Check(AgentLoop.TryNormalizeCoordPair(860, 720, 1280, 720, 1920, 1080, out int nbx, out int nby, out bool nbs) &&
+              !nbs && nbx == 860 && nby == 720, test, "TryNormalizeCoordPair norm failed");
+        Check(!AgentLoop.ShouldKeepNoteAsClue("panning left to look for signs") &&
+              !AgentLoop.ShouldKeepNoteAsClue("waiting for famous places round to load") &&
+              AgentLoop.ShouldKeepNoteAsClue("red bridge towers + English highway sign 101"), test, "ShouldKeepNoteAsClue check failed");
+        using (var rulerSrc = new System.Drawing.Bitmap(400, 300))
+        using (var rulerOut = AgentLoop.DrawSoMBadges(rulerSrc, null, null, drawRuler: true))
+            Check(rulerOut.Width == 400 && rulerOut.Height == 300, test, "4-edge ruler smoke check failed");
+
+        // 5. Fallback search/geocoding parsers, contrast stretch, lesson hygiene, dictation typing, and vertical oscillation.
+        var wikiHits = Knowledge.ParseWikipediaSearchJson("""{"query":{"search":[{"title":"Tbilisi","snippet":"Capital of <span>Georgia</span>"}]}}""");
+        Check(wikiHits.Count == 1 && wikiHits[0].Title == "Tbilisi" && wikiHits[0].Url.Contains("wikipedia.org/wiki/Tbilisi") && wikiHits[0].Snippet == "Capital of Georgia", test, "ParseWikipediaSearchJson failed");
+        var photonHits = Knowledge.ParsePhotonJson("""{"features":[{"geometry":{"coordinates":[139.6917,35.6895]},"properties":{"name":"Shibuya","city":"Tokyo","country":"Japan","countrycode":"jp"}}]}""");
+        Check(photonHits.Count == 1 && photonHits[0].Lat == "35.6895" && photonHits[0].CountryCode == "JP" && photonHits[0].Region.Contains("Tokyo"), test, "ParsePhotonJson failed");
+        var nomBb = Knowledge.ParseNominatimJson("""[{"display_name":"Austin, Texas, United States","lat":"30.2672","lon":"-97.7431","boundingbox":["30.10","30.45","-97.90","-97.60"],"address":{"city":"Austin","state":"Texas","country":"United States","country_code":"us"}}]""");
+        Check(nomBb.Count == 1 && nomBb[0].CountryCode == "US" && nomBb[0].SpanHint.Contains("km/region"), test, $"ParseNominatimJson bbox span failed: {nomBb.FirstOrDefault()?.SpanHint}");
+        Check(Math.Abs(Knowledge.HaversineKm(0, 0, 0, 1) - 111.19) < 0.5, test, "HaversineKm failed");
+        var lowC = new byte[4 * 4 * 4];
+        for (int pi = 0; pi < 16; pi++) { byte v = (byte)(pi < 8 ? 30 : 60); lowC[pi * 4] = lowC[pi * 4 + 1] = lowC[pi * 4 + 2] = v; lowC[pi * 4 + 3] = 255; }
+        var stretched = OcrSnapper.StretchContrastGray(lowC, 4, 4);
+        Check(stretched != null && stretched[0] != stretched[15 * 4] && Math.Abs(stretched[0] - stretched[15 * 4]) >= 200, test, "StretchContrastGray failed");
+        Check(LessonsStore.IsTransientTarget("map at Tbilisi, Georgia") && LessonsStore.IsTransientTarget("empty grid cell") && !LessonsStore.IsTransientTarget("Settings button"), test, "LessonsStore.IsTransientTarget failed");
+        string tmpLessonTtl = Path.Combine(Path.GetTempPath(), "feather-lesson-ttl-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            long oldTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 400_000;
+            File.WriteAllText(tmpLessonTtl, $"[{{\"App\":\"appx\",\"Kind\":\"dead_click\",\"Target\":\"OldBtn\",\"Count\":3,\"LastUnix\":{oldTs}}}]");
+            LessonsStore.UseTestPath(tmpLessonTtl);
+            Check(LessonsStore.FormatForApp("appx") == "", test, "LessonsStore TTL expiry failed");
+        }
+        finally { LessonsStore.UseTestPath(null); try { File.Delete(tmpLessonTtl); } catch { } }
+        Check(AgentLoop.AllowsTyping("tell antigravity to fix the bug") && !AgentLoop.AllowsTyping("tell me a joke"), test, "AllowsTyping tell check failed");
+        var ogV = new ScreenInsights.OscillationGuard();
+        ogV.RecordDrag(0, 80); ogV.RecordDrag(0, -80); ogV.RecordDrag(0, 80);
+        Check(!string.IsNullOrEmpty(ogV.Warning()), test, "OscillationGuard vertical drag check failed");
+        string longPrefix = new string('x', 9000) + "{\"steps\":[{\"action\":\"click\",\"target\":\"ok\",\"xy\":[500,500]}]}";
+        Check(Model.TryExtractJsonFromReasoning(longPrefix).Contains("\"click\""), test, "TryExtractJsonFromReasoning tail check failed");
+
+        // 6. Viewport scene-OCR format, meaningful clue filter, and open-water pin guard.
+        Check(AgentLoop.IsMeaningfulSceneClue("SALIDA 42") && AgentLoop.IsMeaningfulSceneClue("თბილისი") &&
+              !AgentLoop.IsMeaningfulSceneClue("Guess") && !AgentLoop.IsMeaningfulSceneClue("12:30") &&
+              !AgentLoop.IsMeaningfulSceneClue("zoom"), test, "IsMeaningfulSceneClue failed");
+        string fmtScan = OcrSnapper.FormatSceneScan([new OcrSnapper.SceneTextBox("SALIDA", 312, 488, new System.Drawing.Rectangle(100, 100, 80, 24))]);
+        Check(fmtScan.Contains("\"SALIDA\" @[312,488]"), test, "FormatSceneScan failed");
+        Check(AgentLoop.ShouldCheckWaterPin("map pin near Lisbon", "find where this is") &&
+              !AgentLoop.ShouldCheckWaterPin("expand minimap", "find where this is") &&
+              !AgentLoop.ShouldCheckWaterPin("pin in ocean", "click the ocean") &&
+              !AgentLoop.ShouldCheckWaterPin("Guess", "find where this is"), test, "ShouldCheckWaterPin failed");
+        using (var oceanBmp = new System.Drawing.Bitmap(60, 60))
+        using (var landBmp = new System.Drawing.Bitmap(60, 60))
+        {
+            using (var go = System.Drawing.Graphics.FromImage(oceanBmp)) go.Clear(System.Drawing.Color.FromArgb(148, 193, 224));
+            using (var gl = System.Drawing.Graphics.FromImage(landBmp)) gl.Clear(System.Drawing.Color.FromArgb(228, 224, 212));
+            Check(AgentLoop.IsLikelyOpenWater(oceanBmp, 30, 30, out _, out _, out _, out _) &&
+                  !AgentLoop.IsLikelyOpenWater(landBmp, 30, 30, out _, out _, out _, out _) &&
+                  AgentLoop.ShouldCheckWaterPin("Egypt on minimap", "play the game") &&
+                  AgentLoop.ShouldCheckWaterPin("Egypt on mini-map", "play the game") &&
+                  !AgentLoop.ShouldCheckWaterPin("hover corner mini-map", "play the game") &&
+                  !AgentLoop.ShouldCheckWaterPin("click the ocean", "click the ocean") &&
+                  OcrSnapper.ComputeSceneBoxRank("Egypt", 14, 0) > OcrSnapper.ComputeSceneBoxRank("Static banner text line", 14, 4) &&
+                  OcrSnapper.NormalizeScenePersistKey("'EthiØia", 120, 300) == OcrSnapper.NormalizeScenePersistKey("EthiØia", 120, 300) &&
+                  AgentLoop.InferMode("continue playing") == AgentLoop.RunMode.Continuous &&
+                  AgentLoop.InferMode("resume playing") == AgentLoop.RunMode.Continuous &&
+                  AgentLoop.TryNormalizeCoordPair(1100, 560, 1280, 720, 1920, 1080, out int rnx, out int rny, out bool rResc) &&
+                  rResc && rnx == 859 && rny == 778,
+                test, "IsLikelyOpenWater / ShouldCheckWaterPin / SceneBoxRank / InferMode / CoordScale failed");
+        }
+
+        // 6b. Accuracy & speed regression checks (word-boundary focus/app match, media play mode, jammed-word fusion, tab suffix, duplicate-label Swooplet skip).
+        Check(!Actions.ContainsWholeWord("wordle", "word") &&
+              Actions.ContainsWholeWord("microsoft word", "word") &&
+              Actions.ScoreFocusWindow("Document1 - Word", "WINWORD", "wordle") == 0 &&
+              Actions.ScoreFocusWindow("Document1 - Word", "WINWORD", "wordle game") == 0 &&
+              Actions.ScoreFocusWindow("Wordle - NYT - Brave", "brave", "wordle") >= 65,
+            test, "Word-boundary focus guard failed");
+        Check(AgentLoop.InferMode("play Need Me?", isMediaApp: true) == AgentLoop.RunMode.Goal &&
+              AgentLoop.InferMode("play the game", isMediaApp: true) == AgentLoop.RunMode.Continuous &&
+              AgentLoop.InferMode("play 2048 until I stop", isMediaApp: false) == AgentLoop.RunMode.Continuous,
+            test, "InferMode media play check failed");
+        Check(SherpaAsr.FuseTranscripts("OpenX", "Uh open X.") == "Uh open X." &&
+              !Brain.StripSpeedPhrases("Can you use ultra fast mode? Click restore.").StartsWith("use", StringComparison.OrdinalIgnoreCase),
+            test, "OpenX fusion or StripSpeedPhrases 'use' check failed");
+        Check(UiaBridge.ScoreTabTitleMatch("Home - Nexus - Memory usage - 165 MB", "nexus") >
+                  UiaBridge.ScoreTabTitleMatch("user on X: \"best with Nexus\" / X - Memory usage - 254 MB", "nexus") &&
+              UiaBridge.ScoreTabTitleMatch("user on X: \"meet Feather\" / X - Memory usage - 254 MB", "x") >= 120 &&
+              UiaBridge.ScoreTabTitleMatch("Netflix - Memory usage - 120 MB", "x") == 0,
+            test, "ScoreTabTitleMatch check failed");
+        Check(AgentLoop.ShouldSkipSwoopletForGoal("Click restore", new[]
+              {
+                  new UiaBridge.ElementInfo { Name = "Restore" },
+                  new UiaBridge.ElementInfo { Name = "Restore" },
+              }) &&
+              AgentLoop.ShouldSkipSwoopletForGoal("click on the first video"),
+            test, "ShouldSkipSwoopletForGoal duplicate/ordinal check failed");
+        var navBatch2 = new[]
+        {
+            new AgentLoop.StepAction("press", "", "", "ctrl+t", "", "", "", 0, 0, false),
+            new AgentLoop.StepAction("type", "", "youtube.com", "", "", "", "", 0, 0, false),
+            new AgentLoop.StepAction("press", "", "", "enter", "", "", "", 0, 0, false),
+        };
+        Check(AgentLoop.CanSkipVerifyAfterBatch(AgentLoop.RunMode.Goal, "open youtube", navBatch2, false, true) &&
+              !AgentLoop.CanSkipVerifyAfterBatch(AgentLoop.RunMode.Goal, "open youtube and play video", navBatch2, false, true) &&
+              !AgentLoop.CanSkipVerifyAfterBatch(AgentLoop.RunMode.Command, "open example.com", new[] { navBatch2[0] }, false, true),
+            test, "CanSkipVerifyAfterBatch check failed");
+        Check(!Brain.IsByeText("pause") && Brain.IsByeText("pause listening") &&
+              StandbyWake.IsWakePhrase("hey feather open brave"),
+            test, "Pause/StandbyWake guard failed");
+
+        // 7. SmartTurnGate v3.2 runtime parity & latency check (fails soft only if ONNX model file missing).
         if (SmartTurnGate.IsAvailable)
         {
             float zeroP = SmartTurnGate.RunInferenceOnFeaturesForTests(new float[80 * 800]);

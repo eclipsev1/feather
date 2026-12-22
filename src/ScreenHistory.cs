@@ -20,6 +20,8 @@ internal static class ScreenHistory
     static readonly List<Keyframe> Ring = new();
     static long lastPushTick;
 
+    internal static bool IsReadyToRecord { get { lock (Gate) return Environment.TickCount64 - lastPushTick >= MinIntervalMs; } }
+
     internal static void Record(Bitmap shot, byte[] sig64)
     {
         if (shot == null || sig64 == null) return;
@@ -93,7 +95,7 @@ internal static class ScreenHistory
             if (Ring.Count < 2) return "";
             double age = Math.Max(0, (now - Ring[^1].AtTick) / 1000.0);
             bool moved = !ClickPrewarm.IsVisuallySame(Ring[^2].Sig64, Ring[^1].Sig64);
-            return $"Screen motion: {(moved ? "changed" : "steady")} {age:0.1}s ago ({Ring.Count} frames)";
+            return $"Screen motion: {(moved ? "changed" : "steady")} {age:0.0}s ago ({Ring.Count} frames)";
         }
     }
 }

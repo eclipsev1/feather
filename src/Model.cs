@@ -262,7 +262,8 @@ public static class Model
     internal static async Task<(string text, long prefill, long decode, double ms)> StreamChatAsync(
         string system, string user, byte[] jpeg, Action<string> onDelta, CancellationToken ct,
         string modelOverride = null, bool jsonFormat = false, bool allowExternal = true,
-        IReadOnlyList<ChatTurn> history = null, bool highDetail = false, string reasoningOverride = null)
+        IReadOnlyList<ChatTurn> history = null, bool highDetail = false, string reasoningOverride = null,
+        byte[] secondaryJpeg = null)
     {
         ct.ThrowIfCancellationRequested();
         var chatHook = ChatOverride;
@@ -296,7 +297,7 @@ public static class Model
                 }
                 else if (backend == "api")
                 {
-                    var extApi = await TryExternalChatAsync(system, user, jpeg, jsonFormat, onDelta, ct, history, highDetail, reasoningOverride).ConfigureAwait(false);
+                    var extApi = await TryExternalChatAsync(system, user, jpeg, jsonFormat, onDelta, ct, history, highDetail, reasoningOverride, secondaryJpeg).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(extApi.text))
                         return (extApi.text, 0, 0, extApi.ms);
                     if (!jsonFormat && SwoopletClient.IsAvailable)
@@ -308,7 +309,7 @@ public static class Model
             }
             if (!ExternalBackendOrder().Contains("api"))
             {
-                var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, onDelta, ct, history, highDetail, reasoningOverride).ConfigureAwait(false);
+                var ext = await TryExternalChatAsync(system, user, jpeg, jsonFormat, onDelta, ct, history, highDetail, reasoningOverride, secondaryJpeg).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(ext.text))
                     return (ext.text, 0, 0, ext.ms);
             }
@@ -326,7 +327,9 @@ public static class Model
         {
             ct.ThrowIfCancellationRequested();
             // Ollama's native /api/chat expects a string plus a sibling images array.
-            var images = jpeg == null ? Array.Empty<string>() : new[] { Convert.ToBase64String(jpeg) };
+            var images = jpeg == null ? Array.Empty<string>()
+                : (secondaryJpeg == null ? new[] { Convert.ToBase64String(jpeg) }
+                    : new[] { Convert.ToBase64String(jpeg), Convert.ToBase64String(secondaryJpeg) });
             object body = jsonFormat
                 ? new
                 {
@@ -464,7 +467,8 @@ public static class Model
 
     internal static Dictionary<string, object> BuildExternalPayload(
         string url, string model, string system, string user, byte[] jpeg, bool jsonFormat,
-        IReadOnlyList<ChatTurn> history = null, bool stream = false, bool highDetail = false, string reasoningOverride = null)
+        IReadOnlyList<ChatTurn> history = null, bool stream = false, bool highDetail = false, string reasoningOverride = null,
+        byte[] secondaryJpeg = null)
     {
         bool noImg = Environment.GetEnvironmentVariable("FEATHER_PLANNER_NO_IMAGE") == "1";
         bool isFireworks = url.Contains("fireworks.ai", StringComparison.OrdinalIgnoreCase);
@@ -485,7 +489,7 @@ public static class Model
         var messages = new List<object>(2 + (history?.Count ?? 0) * 2) { systemMsg };
         if (history != null && history.Count > 0)
         {
-            int start = Math.Max(0, history.Count - 6);
+            int start = Math.Max(0, history.Count - 16);
             for (int i = start; i < history.Count; i++)
             {
                 var turn = history[i];
@@ -512,12 +516,21 @@ public static class Model
         }
 
         string imgDetail = highDetail ? "high" : "auto";
-        object userContent = jpeg == null || noImg
-            ? user
-            : new object[]
+        object userContent;
+        if (jpeg == null || noImg)
+            userContent = user;
+        else if (secondaryJpeg == null)
+            userContent = new object[]
             {
                 new { type = "text", text = user },
                 new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg), detail = imgDetail } },
+            };
+        else
+            userContent = new object[]
+            {
+                new { type = "text", text = user },
+                new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg), detail = imgDetail } },
+                new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(secondaryJpeg), detail = "high" } },
             };
         messages.Add(new { role = "user", content = userContent });
 
@@ -538,7 +551,10 @@ public static class Model
         if (isFireworks && reasoningEffort.Length > 0 && reasoningEffort != "default")
             dict["reasoning_effort"] = reasoningEffort is "off" or "none" ? "none" : reasoningEffort;
         if (isFireworks && Environment.GetEnvironmentVariable("FEATHER_FW_AFFINITY") != "0")
+        {
             dict["user"] = FireworksSessionId;
+            dict["prompt_cache_key"] = FireworksSessionId;
+        }
         if (isFireworks && jsonFormat)
             dict["stop"] = new[] { "\nUser:", "\n<|" };
         if (jsonFormat)
@@ -584,7 +600,8 @@ public static class Model
 
     static async Task<(string text, double ms)> TryExternalChatAsync(
         string system, string user, byte[] jpeg, bool jsonFormat, Action<string> onDelta, CancellationToken ct,
-        IReadOnlyList<ChatTurn> history = null, bool highDetail = false, string reasoningOverride = null)
+        IReadOnlyList<ChatTurn> history = null, bool highDetail = false, string reasoningOverride = null,
+        byte[] secondaryJpeg = null)
     {
         if (Environment.TickCount64 < Interlocked.Read(ref externalCooldownUntil))
             return ("", 0);
@@ -597,7 +614,7 @@ public static class Model
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(18));
         try
         {
-            var body = BuildExternalPayload(url, model, system, user, jpeg, jsonFormat, history, stream: useStream, highDetail: highDetail, reasoningOverride: reasoningOverride);
+            var body = BuildExternalPayload(url, model, system, user, jpeg, jsonFormat, history, stream: useStream, highDetail: highDetail, reasoningOverride: reasoningOverride, secondaryJpeg: secondaryJpeg);
             string effLog = body.TryGetValue("reasoning_effort", out var reObj) ? reObj?.ToString() ?? "" : "";
             HttpResponseMessage resp = null;
             for (int attempt = 0; attempt < 2; attempt++)
@@ -666,6 +683,7 @@ public static class Model
                         await using var stream = await curResp.Content.ReadAsStreamAsync(timeoutCts.Token).ConfigureAwait(false);
                         using var reader = new StreamReader(stream);
                         var sb = new StringBuilder();
+                        var reasonSb = new StringBuilder();
                         int inTok = 0, cachedTok = 0, outTok = 0, reasonChars = 0;
                         string finishReason = "";
                         double firstTokMs = 0;
@@ -691,7 +709,16 @@ public static class Model
                                     if (ch.TryGetProperty("delta", out var dObj) && dObj.ValueKind == JsonValueKind.Object)
                                     {
                                         if (dObj.TryGetProperty("reasoning_content", out var rcEl) && rcEl.ValueKind == JsonValueKind.String)
-                                            reasonChars += (rcEl.GetString() ?? "").Length;
+                                        {
+                                            string rChunk = rcEl.GetString() ?? "";
+                                            reasonChars += rChunk.Length;
+                                            if (rChunk.Length > 0)
+                                            {
+                                                reasonSb.Append(rChunk);
+                                                if (reasonSb.Length > 12288)
+                                                    reasonSb.Remove(0, reasonSb.Length - 12288);
+                                            }
+                                        }
                                         if (dObj.TryGetProperty("content", out var cEl) && cEl.ValueKind == JsonValueKind.String)
                                         {
                                             string chunk = cEl.GetString() ?? "";
@@ -708,6 +735,15 @@ public static class Model
                             catch { }
                         }
                         string streamed = sb.ToString().Trim();
+                        if (streamed.Length == 0 && jsonFormat && reasonSb.Length > 0)
+                        {
+                            string salvaged = TryExtractJsonFromReasoning(reasonSb.ToString());
+                            if (salvaged.Length > 0)
+                            {
+                                Program.Log($"external planner stream ({model}, effort={effLog}, rchars={reasonChars}, salvaged=1, ttft={sw.Elapsed.TotalMilliseconds:0}ms, total={sw.Elapsed.TotalMilliseconds:0}ms, in={inTok}, cached={cachedTok}, out={outTok}, turns={history?.Count ?? 0})");
+                                return (salvaged, sw.Elapsed.TotalMilliseconds);
+                            }
+                        }
                         if (streamed.Length > 0)
                         {
                             Program.Log($"external planner stream ({model}, effort={effLog}, rchars={reasonChars}, ttft={firstTokMs:0}ms, total={sw.Elapsed.TotalMilliseconds:0}ms, in={inTok}, cached={cachedTok}, out={outTok}, turns={history?.Count ?? 0}{(streamTry > 0 ? ", retry=1" : "")})");
@@ -751,6 +787,36 @@ public static class Model
             Program.Log($"external planner fallback ({model}): {ex.Message}");
             return ("", sw.Elapsed.TotalMilliseconds);
         }
+    }
+
+    internal static string TryExtractJsonFromReasoning(string reasoning)
+    {
+        if (string.IsNullOrWhiteSpace(reasoning)) return "";
+        string bestSteps = "";
+        string bestAction = "";
+        int i = 0;
+        while (i < reasoning.Length)
+        {
+            int start = reasoning.IndexOf('{', i);
+            if (start < 0) break;
+            int depth = 0;
+            bool inStr = false, esc = false;
+            int end = -1;
+            for (int j = start; j < reasoning.Length; j++)
+            {
+                char c = reasoning[j];
+                if (inStr) { if (esc) esc = false; else if (c == '\\') esc = true; else if (c == '"') inStr = false; continue; }
+                if (c == '"') inStr = true;
+                else if (c == '{') depth++;
+                else if (c == '}') { depth--; if (depth == 0) { end = j; break; } }
+            }
+            if (end < 0) break;
+            string cand = reasoning.Substring(start, end - start + 1).Trim();
+            if (cand.Contains("\"steps\"", StringComparison.Ordinal)) bestSteps = cand;
+            else if (cand.Contains("\"action\"", StringComparison.Ordinal)) bestAction = cand;
+            i = end + 1;
+        }
+        return bestSteps.Length > 0 ? bestSteps : bestAction;
     }
 
     static (int prompt, int cached, int completion) ExtractUsageObject(JsonElement u)

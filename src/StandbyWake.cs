@@ -25,6 +25,7 @@ internal static class StandbyWake
         if (PausePolicy.IsResumePhrase(text)) return true;
         string s = Regex.Replace((text ?? "").Trim().ToLowerInvariant(), @"[^a-z\s]+", " ").Trim();
         s = Regex.Replace(s, @"^(?:(?:ok|okay|please|hey|yo|uh|um|yeah|yes|alright)\s+)+", "").Trim();
+        if (Regex.IsMatch(s, @"^(?:(?:hey|hi|yo|ok|okay)\s+)?feather\b")) return true;
         return s is "wake up" or "unpause" or "start listening" or "resume listening" or
             "feather wake up" or "feather continue" or "feather resume" or "hey feather" or "listen";
     }

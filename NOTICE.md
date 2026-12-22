@@ -29,3 +29,4 @@ Third-party open-source adaptations (code only):
 - `byte271/BlinkDive` (Apache-2.0) — `NativeObservationLane` bounded UIA COM worker lane, `ActionReview` FormKC/CamelCase high-risk label normalization, exterior SoM badge placement for small controls
 - `lymvista/DeskDive` (MIT OR Apache-2.0) — `ScoreFocusWindow` tiered ranking & `DWMWA_CLOAKED` filtering, Win11 Notepad 15 ms `VK_PACKET` character gap
 - `Rikinshah787/open-skydive` (MIT OR Apache-2.0) — `LessonsStore` per-app repeated-mistake memory, 15 s instant-command repeat window, stuck-turn label-only advisor guidance
+- `yiss/parachute` (Apache-2.0) — `AtlasLayout` shelf-packed delta-atlas crops, `ScrollMatch` row-signature vertical scroll verifier, `ScreenInsights` spatial peer/numeric-row/movement notes & `ActionFeedback` nav-vs-write loop guard

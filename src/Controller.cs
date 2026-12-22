@@ -94,7 +94,7 @@ internal sealed class Controller : IDisposable
             duplexSpoken = duplexText.Length;
             voice.StopSpeaking();
         });
-        voice.Error += message => { if (!disposed) Stop(message); };
+        voice.Error += message => { if (!disposed) { Program.Log("voice.Error -> Stop: " + message); Stop(message); } };
         voice.Heard += (text, _, final) =>
         {
             if (!voice.Listening) return;

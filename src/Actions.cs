@@ -166,6 +166,49 @@ public static class Actions
         SendInput((uint)arr.Length, arr, Marshal.SizeOf<INPUT>());
     }
 
+    /// <summary>Sends discrete +-120 wheel ticks spaced slightly so interactive maps/3D canvases zoom predictably instead of clamping one giant delta.</summary>
+    public static void ScrollTicks(int ticks, bool up, CancellationToken ct = default)
+    {
+        int n = Math.Clamp(ticks, 1, 8);
+        int delta = up ? 120 : -120;
+        for (int i = 0; i < n; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            Scroll(delta, ct);
+            if (i + 1 < n)
+            {
+                if (!ct.CanBeCanceled) Thread.Sleep(38);
+                else if (ct.WaitHandle.WaitOne(38)) throw new OperationCanceledException(ct);
+            }
+        }
+    }
+
+    /// <summary>Moves cursor out of browser chrome/edges into the active window body if needed, then sends discrete wheel ticks.</summary>
+    internal static void ScrollInActiveWindow(int ticks, bool up, CancellationToken ct = default)
+    {
+        if (ForegroundWindowOverride == null)
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (WindowRect(fg, out var wr) && wr.Right - wr.Left > 200 && wr.Bottom - wr.Top > 260)
+            {
+                var cur = Cursor();
+                if (cur.X <= wr.Left + 20 || cur.X >= wr.Right - 20 || cur.Y <= wr.Top + 140 || cur.Y >= wr.Bottom - 20)
+                    GlideTo((wr.Left + wr.Right) / 2, (wr.Top + wr.Bottom) / 2, 18, ct);
+            }
+        }
+        ScrollTicks(ticks, up, ct);
+    }
+
+    internal static void SendMoveAbsolute(int x, int y)
+    {
+        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+        if (vw <= 0 || vh <= 0) { vx = 0; vy = 0; vw = GetSystemMetrics(0); vh = GetSystemMetrics(1); }
+        int nx = (int)Math.Round((x - vx) * 65535.0 / Math.Max(1, vw - 1));
+        int ny = (int)Math.Round((y - vy) * 65535.0 / Math.Max(1, vh - 1));
+        var move = new[] { new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dx = nx, dy = ny, dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK } } };
+        SendInput((uint)move.Length, move, Marshal.SizeOf<INPUT>());
+    }
+
     internal static void MouseButton(bool right, bool down)
     {
         uint flag = right
@@ -178,31 +221,34 @@ public static class Actions
     public static void Drag(int fromX, int fromY, int toX, int toY, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        GlideTo(fromX, fromY, 120, ct);
-        FeatherCursor.Pulse("Dragging", 950);
-        Thread.Sleep(24);
+        GlideTo(fromX, fromY, 70, ct);
+        SendMoveAbsolute(fromX, fromY);
+        FeatherCursor.Pulse("Dragging", 850);
+        Thread.Sleep(25);
         ct.ThrowIfCancellationRequested();
         var down = new[] { new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTDOWN } } };
         SendInput((uint)down.Length, down, Marshal.SizeOf<INPUT>());
+        Thread.Sleep(18);
         try
         {
             double ddx = toX - fromX, ddy = toY - fromY;
             double dist = Math.Sqrt(ddx * ddx + ddy * ddy);
-            int durationMs = Math.Clamp((int)Math.Round(140 + dist * 0.25), 160, 380);
+            int durationMs = Math.Clamp((int)Math.Round(110 + dist * 0.16), 120, 260);
             var sw = Stopwatch.StartNew();
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
                 double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / durationMs);
-                // Smooth cubic ease-in-out for natural drag motion.
+                // Smooth cubic ease-in-out using SendInput absolute moves so WebGL/Street View/canvas pointer handlers always receive deltas.
                 double ease = t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) / 2.0;
                 int x = fromX + (int)Math.Round((toX - fromX) * ease);
                 int y = fromY + (int)Math.Round((toY - fromY) * ease);
-                MouseMove(x, y);
+                SendMoveAbsolute(x, y);
                 if (t >= 1.0) break;
                 if (ct.CanBeCanceled) { if (ct.WaitHandle.WaitOne(8)) throw new OperationCanceledException(ct); }
                 else Thread.Sleep(8);
             }
+            Thread.Sleep(15);
         }
         finally
         {
@@ -352,7 +398,7 @@ public static class Actions
                 if (pass == 1 && matchProc.Length == 0) break;
                 for (int i = 0; i < sessions.Count; i++)
                 {
-                    var s = sessions[i];
+                    using var s = sessions[i];
                     uint pid = s.GetProcessID;
                     bool match = false;
                     if (targetFg)
@@ -537,6 +583,21 @@ public static class Actions
     /// Tiered window-focus scorer (adapted from MIT/Apache-2.0 DeskDive src/desktop/focus.rs).
     /// Exact title > exact process stem > title suffix (" - Brave") > substring > token hits.
     /// </summary>
+    internal static bool ContainsWholeWord(string haystack, string needle)
+    {
+        if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle)) return false;
+        int idx = 0;
+        while ((idx = haystack.IndexOf(needle, idx, StringComparison.Ordinal)) >= 0)
+        {
+            bool leftOk = idx == 0 || !char.IsLetterOrDigit(haystack[idx - 1]);
+            int end = idx + needle.Length;
+            bool rightOk = end >= haystack.Length || !char.IsLetterOrDigit(haystack[end]);
+            if (leftOk && rightOk) return true;
+            idx = end;
+        }
+        return false;
+    }
+
     internal static int ScoreFocusWindow(string titleRaw, string procRaw, string queryRaw)
     {
         string want = (queryRaw ?? "").Trim().ToLowerInvariant();
@@ -552,14 +613,14 @@ public static class Actions
             int idx = title.LastIndexOf(sep, StringComparison.Ordinal);
             if (idx >= 0 && title[(idx + sep.Length)..].Trim() == want) return 85;
         }
-        if (title.Contains(want, StringComparison.Ordinal) || (proc.Length >= 3 && want.Contains(proc, StringComparison.Ordinal)))
+        if (ContainsWholeWord(title, want) || (proc.Length >= 3 && ContainsWholeWord(want, proc)))
             return 65;
         string[] tokens = want.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         int hits = 0;
         foreach (string tok in tokens)
         {
-            if (tok.Length < 3 || tok is "app" or "window" or "browser" or "the") continue;
-            if (title.Contains(tok, StringComparison.Ordinal) || proc.Contains(tok, StringComparison.Ordinal)) hits++;
+            if (tok.Length < 3 || tok is "app" or "window" or "browser" or "the" or "game") continue;
+            if (ContainsWholeWord(title, tok) || proc.Equals(tok, StringComparison.Ordinal)) hits++;
         }
         return hits > 0 ? 45 + hits * 5 : 0;
     }
@@ -578,7 +639,7 @@ public static class Actions
             string title = WindowTitle(h);
             if (title.Trim().Length == 0) return true;
             string proc = "";
-            try { proc = Process.GetProcessById((int)pid).ProcessName; } catch { }
+            try { using var p = Process.GetProcessById((int)pid); proc = p.ProcessName; } catch { }
             int score = ScoreFocusWindow(title, proc, query);
             if (score > bestScore) { bestScore = score; best = h; }
             return true;
@@ -998,9 +1059,9 @@ public static class Actions
             if (norm == want) score = 100;
             else if (wantCompact.Length >= 4 && normCompact == wantCompact) score = 96;
             else if (norm.StartsWith(want + " ", StringComparison.Ordinal) || norm.EndsWith(" " + want, StringComparison.Ordinal)) score = 88;
-            else if (want.Length >= 5 && !want.StartsWith("new ", StringComparison.Ordinal) && norm.Contains(want, StringComparison.Ordinal)) score = 76;
-            else if (norm.Length >= 4 && want.Contains(norm, StringComparison.Ordinal)) score = 70;
-            else if (want.Length >= 4 && Math.Abs(norm.Length - want.Length) <= 2 && FuzzyCommands.Distance(want, norm) <= (want.Length <= 5 ? 1 : 2)) score = 62;
+            else if (want.Length >= 5 && !want.StartsWith("new ", StringComparison.Ordinal) && ContainsWholeWord(norm, want)) score = 76;
+            else if (norm.Length >= 4 && ContainsWholeWord(want, norm)) score = 70;
+            else if (want.Length >= 4 && Math.Abs(norm.Length - want.Length) <= 1 && FuzzyCommands.Distance(want, norm) <= (want.Length <= 5 ? 1 : 2)) score = 62;
             if (score > bestScore) { bestScore = score; best = app; }
         }
         if (best == null || bestScore < 62)
@@ -1423,7 +1484,8 @@ public static class Actions
             if (stem.Length > 0 && (title.Contains(stem) || title.Contains((label ?? "").ToLowerInvariant()))) return true;
             GetWindowThreadProcessId(h, out uint pid);
             if (pid == 0) return false;
-            string process = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant();
+            using var p = Process.GetProcessById((int)pid);
+            string process = p.ProcessName.ToLowerInvariant();
             return (stem.Length > 0 && process.Contains(stem)) ||
                    (label != null && label.Length > 0 && process.Contains(label.ToLowerInvariant()));
         }

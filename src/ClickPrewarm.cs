@@ -70,8 +70,8 @@ internal static class ClickPrewarm
     internal static void Trigger(Bitmap shot, byte[] sig64x36)
     {
         if (shot == null || sig64x36 == null || !Model.Online || string.IsNullOrEmpty(Model.VisionModel)) return;
-        // Never wake Ollama if Codex is primary and user didn't opt into keeping Ollama warm.
-        if (Model.HasExternalCli && Environment.GetEnvironmentVariable("FEATHER_PREWARM_OLLAMA") != "1") return;
+        // Never wake Ollama if an external CLI or API planner is primary and user didn't opt into keeping Ollama warm.
+        if ((Model.HasExternalCli || Model.HasExternalApiKey) && Environment.GetEnvironmentVariable("FEATHER_PREWARM_OLLAMA") != "1") return;
         lock (Gate)
         {
             if (warmSig != null && Environment.TickCount64 - warmAtTick < 10_000 && IsVisuallySame(warmSig, sig64x36))

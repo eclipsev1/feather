@@ -960,8 +960,9 @@ public sealed class SherpaAsr : IDisposable
             return true;
         }
         bool hasWakeOverride = !string.IsNullOrWhiteSpace(draft) &&
-            System.Text.RegularExpressions.Regex.IsMatch(draft, @"\b(?:feather|lightning|stop|pause|mute|quiet|shut\s+up|volume|cancel)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        if (!SpeakerGate.IsEnrolled && !hasWakeOverride &&
+            (System.Text.RegularExpressions.Regex.IsMatch(draft, @"\b(?:feather|lightning)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
+             (rawAvgGate >= 0.018F && System.Text.RegularExpressions.Regex.IsMatch(draft, @"\b(?:stop|pause|mute|quiet|shut\s+up|volume|cancel)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)));
+        if (!hasWakeOverride &&
             EchoMonitor.IsLikelyAcousticBleed(rawSamples, rawAvgGate, rawPeakGate, Environment.TickCount64))
         {
             if (earlybirdStreamActive) Earlybird.EarlybirdLocalStt.Shared.ResetStream();
@@ -1075,8 +1076,9 @@ public sealed class SherpaAsr : IDisposable
         // Always-on time-aligned loopback envelope bleed guard (runs across SmartTurn's trailing silence lag).
         // Explicit wake/stop/mute phrases pass through so users can shout commands over loud video playback.
         bool hasWakeOverride = !string.IsNullOrWhiteSpace(lastParakeet) &&
-            System.Text.RegularExpressions.Regex.IsMatch(lastParakeet, @"\b(?:feather|lightning|stop|pause|mute|quiet|shut\s+up|volume|cancel)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        if (allowCloud && !SpeakerGate.IsEnrolled && !hasWakeOverride &&
+            (System.Text.RegularExpressions.Regex.IsMatch(lastParakeet, @"\b(?:feather|lightning)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
+             (rawAvgGate >= 0.018F && System.Text.RegularExpressions.Regex.IsMatch(lastParakeet, @"\b(?:stop|pause|mute|quiet|shut\s+up|volume|cancel)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)));
+        if (allowCloud && !hasWakeOverride &&
             EchoMonitor.IsLikelyAcousticBleed(rawSamples, rawAvgGate, rawPeakGate, Environment.TickCount64))
             return "";
         if (allowCloud && rawSamples.Length >= SampleRate)
@@ -1244,8 +1246,8 @@ public sealed class SherpaAsr : IDisposable
     {
         if (samples == null || samples.Length <= SampleRate / 2) return samples;
         const int win = 320; // 20 ms
-        const int pad = 1920; // 120 ms each side
-        float thr = Math.Clamp(Math.Max(0.012F, floorRms * 12.0F), 0.012F, 0.045F);
+        const int pad = 3200; // 200 ms each side so soft speech onsets ("Open ...") are never clipped.
+        float thr = Math.Clamp(Math.Max(0.006F, floorRms * 4.5F), 0.006F, 0.018F);
         int first = -1, last = -1;
         for (int i = 0; i + win <= samples.Length; i += win)
         {
@@ -1682,12 +1684,34 @@ public sealed class SherpaAsr : IDisposable
                         return pHasAction ? p : $"{wVerb.Value} {joined}";
                 }
             }
-            // Rescue "I've been brave." vs Parakeet "Open brave." when Parakeet is an exact known-app command and Whisper dropped the action verb.
+            // Rescue "I've been brave." / "I've been very..." vs Parakeet "Open brave." / "Open brace." when Whisper dropped the action verb.
             if (IsInstantExactCommand(p, matchesKnownApp) &&
                 !System.Text.RegularExpressions.Regex.IsMatch(w, @"\b(?:open|launch|close|kill|focus|switch|go|click|play|search|type|write|press|scroll|mute|unmute|pause|resume)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
             {
                 return RepairCommandPhonetics(p);
             }
+            if (matchesKnownApp != null &&
+                !System.Text.RegularExpressions.Regex.IsMatch(w, @"\b(?:open|launch|close|kill|focus|switch|go|click|play|search|type|write|press|scroll|mute|unmute|pause|resume)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
+                System.Text.RegularExpressions.Regex.IsMatch(wBare, @"^(?:ive been|i have been|hope and)\b"))
+            {
+                var mp = System.Text.RegularExpressions.Regex.Match(p.Trim().TrimEnd('.', '!', '?'), @"^(open|launch|focus|switch\s+to)\s+([a-z0-9]{3,20})$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (mp.Success)
+                {
+                    string fuzzy = Actions.ResolveDynamicAppFuzzy(mp.Groups[2].Value.Trim());
+                    if (!string.IsNullOrEmpty(fuzzy))
+                        return $"{mp.Groups[1].Value} {fuzzy}";
+                }
+            }
+        }
+
+        // Rescue jammed single-word Whisper slips like "OpenX" when Parakeet cleanly separated "Uh open X.".
+        if (!wBare.Contains(' ') && wBare.Length >= 4 && p.Length > w.Length)
+        {
+            string pClean = System.Text.RegularExpressions.Regex.Replace(StripPunctLower(p),
+                @"^(?:(?:uh|um|okay|ok|please|can you|could you)\s+)+", "").Trim();
+            if (System.Text.RegularExpressions.Regex.IsMatch(pClean, @"^(?:open|launch|close|kill|focus|switch\s+to|click|play|scroll)\s+\S+") &&
+                pClean.Replace(" ", "") == wBare)
+                return RepairCommandPhonetics(p);
         }
 
         // Repair Whisper "Hope and <app>" when Parakeet clearly heard "Open <app>".
@@ -1900,19 +1924,22 @@ public sealed class SherpaAsr : IDisposable
         // without stripping conditionals or negations ("don't", "if", "when", "unless").
         t = StripPoliteLead(t);
         if (t.Length == 0 || t.Length > 36) return false;
-        if (t is "scroll up" or "scroll down" or "scroll to top" or "scroll to the top" or "scroll to bottom" or "scroll to the bottom" or
+        if (t is "scroll up" or "scroll down" or "scroll up a bit" or "scroll down a bit" or "scroll a bit up" or "scroll a bit down" or "scroll back up" or
+            "scroll to top" or "scroll to the top" or "scroll to bottom" or "scroll to the bottom" or
             "new tab" or "open new tab" or "open a new tab" or "open the new tab" or "reopen tab" or "reopen the tab" or "next tab" or "previous tab" or "prev tab" or
             "go back" or "go forward" or "refresh" or "reload" or "find" or "zoom in" or "zoom out" or "reset zoom" or
             "full screen" or "fullscreen" or "undo" or "undo that" or "copy" or "paste" or "select all" or
             "enter" or "press enter" or "escape" or "esc" or
-            "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode" or
+            "play it" or "play the game" or "keep playing" or "go lightning" or "lightning mode" or "ultrafast mode" or "ultra fast mode" or
             "turn on lightning mode" or "turn on lightning" or "turn lightning mode on" or "turn lightning on" or
+            "turn on ultrafast mode" or "turn on ultra fast mode" or "turn on ultrafast" or "turn on ultra fast" or
             "turn off lightning mode" or "turn off lightning" or "turn lightning mode off" or "turn lightning off" or
+            "turn off ultrafast mode" or "turn off ultra fast mode" or "turn off ultrafast" or "turn off ultra fast" or
             "normal speed" or "normal mode" or "go faster" or "go fastest" or "speed up" or "slow down" or
             "volume up" or "volume down" or "turn it up" or "turn it down" or "louder" or "quieter" or
             "mute" or "unmute" or "mute this app" or "unmute this app" or "mute youtube" or "mute the youtube video" or "unmute youtube" or "pause" or "resume" or
             "pause the video" or "pause the music" or "next track" or "next song" or "previous track" or "previous song" or
-            "skip halfway" or "skip halfway through" or "skip exactly halfway" or "skip exactly halfway through" or "skip halfway in the video" or "go halfway" or "take a screenshot" or "screenshot" or
+            "skip halfway" or "skip halfway in" or "skip halfway through" or "skip exactly halfway" or "skip exactly halfway through" or "skip halfway in the video" or "go halfway" or "take a screenshot" or "screenshot" or
             "show desktop" or "switch window" or "alt tab" or "close tab" or "close the tab" or "close video" or "close the video" or
             "stop" or "stop it" or "stop that" or "stop playing" or "cancel" or "cancel that" or
             "stop working" or "stop listening" or "pause listening" or "go to sleep")

@@ -26,7 +26,7 @@ All methods also exist on window.
 | setState(name) | Accepts idle, connecting, listening, thinking, acting, working, interrupted, success, error and paused. Returns false for unknown names. |
 | setAudioLevel(level) | Clamps normalized microphone amplitude to 0–1. |
 | setAction(description) | Displays a short task in the existing pill. An empty description restores Working. |
-| interrupt() | Clears input, level, task and Lightning. Settles to paused after 520 ms unless a new state arrives. |
+| interrupt() | Clears input, level, task and Ultrafast mode. Settles to paused after 520 ms unless a new state arrives. |
 | getState() | Returns state, lightning, level and action. |
 
 Listen on window for CustomEvent names feather:speed, feather:state, feather:command, feather:interrupt and feather:resume. Payloads in event.detail contain enabled, state or text respectively for the first three. In WebView2, attach a bridge after navigation if desired.

@@ -1,7 +1,7 @@
 # Feather orb and badge
 
 Feather renders its own droplet orb (`ui/assets/App.png`, blue at rest and warm
-amber in Lightning mode) centered above a compact dark capsule pill with a
+amber in Ultrafast mode) centered above a compact dark capsule pill with a
 circular Stop/Resume button. During startup or when WebView2 is unavailable,
 `src/ListeningBadge.cs` draws the same Feather orb artwork natively so no
 placeholder or third-party logo ever flashes on screen.
