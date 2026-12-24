@@ -37,7 +37,7 @@ internal static class BrowserUrlHelpers
 
     static string NormalizeHost(string host)
     {
-        string low = host.Trim().ToLowerInvariant();
+        string low = host.Trim().TrimEnd('.').ToLowerInvariant();
         if (low.StartsWith("www.", StringComparison.Ordinal) && low[4..].Contains('.')) return low[4..];
         if (low.StartsWith("m.", StringComparison.Ordinal) && low[2..].Contains('.')) return low[2..];
         return low;
@@ -47,23 +47,30 @@ internal static class BrowserUrlHelpers
     internal static string RepairMergedDomain(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return raw ?? "";
-        return BareDomainRx.Replace(raw, m =>
+        try
         {
-            string full = m.Value;
-            int dot = full.IndexOf('.');
-            if (dot <= 0) return full;
-            string label = full[..dot].ToLowerInvariant();
-            foreach (string verb in MergedNavVerbPrefixes)
+            return BareDomainRx.Replace(raw, m =>
             {
-                if (label.StartsWith(verb, StringComparison.Ordinal) && label.Length > verb.Length + 2)
+                string full = m.Value;
+                int dot = full.IndexOf('.');
+                if (dot <= 0) return full;
+                string label = full[..dot].ToLowerInvariant();
+                foreach (string verb in MergedNavVerbPrefixes)
                 {
-                    string rest = label[verb.Length..];
-                    if (verb == "open" && OpenPrefixRealBrands.Contains(rest)) return full;
-                    return rest + full[dot..];
+                    if (label.StartsWith(verb, StringComparison.Ordinal) && label.Length > verb.Length + 2)
+                    {
+                        string rest = label[verb.Length..];
+                        if (verb == "open" && OpenPrefixRealBrands.Contains(rest)) return full;
+                        return rest + full[dot..];
+                    }
                 }
-            }
-            return full;
-        });
+                return full;
+            });
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return raw;
+        }
     }
 
     internal static bool TabUrlMatchesHost(string tabUrl, string targetUrlOrHost)
@@ -72,8 +79,10 @@ internal static class BrowserUrlHelpers
         string target = targetUrlOrHost.Trim();
         if (!target.Contains("://", StringComparison.Ordinal)) target = "https://" + target;
         if (!Uri.TryCreate(target, UriKind.Absolute, out var tUri) || string.IsNullOrEmpty(tUri.Host)) return false;
+        if (!string.IsNullOrEmpty(tUri.UserInfo)) return false;
         if (!Uri.TryCreate(tabUrl.Trim(), UriKind.Absolute, out var tabUri) || string.IsNullOrEmpty(tabUri.Host)) return false;
-        return NormalizeHost(tabUri.Host) == NormalizeHost(tUri.Host);
+        if (tabUri.Scheme is not ("http" or "https")) return false;
+        return string.Equals(NormalizeHost(tabUri.Host), NormalizeHost(tUri.Host), StringComparison.Ordinal);
     }
 
     internal static bool IsDisposableBrowserTabUrl(string url)
@@ -100,19 +109,46 @@ internal static class BrowserUrlHelpers
         port = 0;
         if (string.IsNullOrWhiteSpace(wsUrl)) return false;
         string trimmed = wsUrl.Trim();
-        if (trimmed.Contains('?') || trimmed.Contains('#')) return false;
+        if (trimmed.Length > 512) return false;
+        // No embedded whitespace/control chars: prevents header/path smuggling through Uri normalization.
+        foreach (char c in trimmed)
+            if (char.IsWhiteSpace(c) || char.IsControl(c)) return false;
+        if (trimmed.Contains('?') || trimmed.Contains('#') || trimmed.Contains('\\')) return false;
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) return false;
         if (!uri.Scheme.Equals("ws", StringComparison.OrdinalIgnoreCase) || !string.IsNullOrEmpty(uri.UserInfo)) return false;
-        if (uri.DnsSafeHost.Trim('[', ']').ToLowerInvariant() != "127.0.0.1") return false;
+        string host = uri.DnsSafeHost.Trim('[', ']').ToLowerInvariant();
+        string expectedAuthority;
+        if (host == "127.0.0.1") expectedAuthority = "127.0.0.1:" + uri.Port;
+        else if (host == "localhost") expectedAuthority = "localhost:" + uri.Port;
+        else if (host == "::1") expectedAuthority = "[::1]:" + uri.Port;
+        else return false;
+        if (uri.Port is < 1024 or > 65535) return false;
         int sep = trimmed.IndexOf("://", StringComparison.Ordinal);
         int authEnd = sep >= 0 ? trimmed.IndexOf('/', sep + 3) : -1;
-        if (authEnd < 0 || !trimmed[(sep + 3)..authEnd].StartsWith("127.0.0.1:", StringComparison.Ordinal)) return false;
-        if (uri.Port is < 1024 or > 65535) return false;
+        if (authEnd < 0) return false;
+        string authority = trimmed[(sep + 3)..authEnd];
+        if (!string.Equals(authority, expectedAuthority, StringComparison.OrdinalIgnoreCase)) return false;
         const string pagePrefix = "/devtools/page/";
         string rawPath = trimmed[authEnd..];
         if (!rawPath.StartsWith(pagePrefix, StringComparison.Ordinal)) return false;
+        if (!string.Equals(uri.AbsolutePath, rawPath, StringComparison.Ordinal)) return false;
         if (!IsValidCdpTabId(rawPath[pagePrefix.Length..])) return false;
         port = uri.Port;
+        return true;
+    }
+
+    // Navigation URLs must be plain http(s) with a host and no embedded credentials.
+    internal static bool IsSafeNavigationUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        string trimmed = url.Trim();
+        if (trimmed.Length > 4096) return false;
+        foreach (char c in trimmed)
+            if (char.IsWhiteSpace(c) || char.IsControl(c)) return false;
+        if (trimmed.Contains('\\') || trimmed.Contains('"') || trimmed.Contains('\'')) return false;
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) return false;
+        if (uri.Scheme is not ("http" or "https")) return false;
+        if (string.IsNullOrEmpty(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo)) return false;
         return true;
     }
 
@@ -123,12 +159,59 @@ internal static class BrowserUrlHelpers
         {
             int cut = url.IndexOfAny(['?', '#']);
             string clean = cut >= 0 ? url[..cut] : url;
-            return clean.Length <= 60 ? clean : clean[..60];
+            // Malformed URLs can still carry credentials or token parameters; redact before truncating.
+            clean = WorldState.SanitizeUrl(clean);
+            return ClipSafe(clean, 70);
         }
-        string sanitized = uri.Scheme is "http" or "https" or "ws" or "wss" && !string.IsNullOrEmpty(uri.Host)
-            ? uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped)
-            : new UriBuilder(uri) { Query = "", Fragment = "", UserName = "", Password = "" }.Uri.GetLeftPart(UriPartial.Path);
-        return sanitized.Length <= 70 ? sanitized : sanitized[..70];
+        string sanitized;
+        try
+        {
+            if (uri.Scheme is "http" or "https" or "ws" or "wss" && !string.IsNullOrEmpty(uri.Host))
+                sanitized = uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+            else
+            {
+                // Non-HTTP schemes (e.g. ftp) can fold ?/# into AbsolutePath as %3F/%23; strip them before returning.
+                sanitized = new UriBuilder(uri) { Query = "", Fragment = "", UserName = "", Password = "" }.Uri.GetLeftPart(UriPartial.Path);
+                int q = sanitized.IndexOfAny(['?', '#']);
+                int encQ = sanitized.IndexOf("%3F", StringComparison.OrdinalIgnoreCase);
+                int encF = sanitized.IndexOf("%23", StringComparison.OrdinalIgnoreCase);
+                int cut = sanitized.Length;
+                if (q >= 0 && q < cut) cut = q;
+                if (encQ >= 0 && encQ < cut) cut = encQ;
+                if (encF >= 0 && encF < cut) cut = encF;
+                if (cut < sanitized.Length) sanitized = sanitized[..cut];
+            }
+        }
+        catch
+        {
+            sanitized = uri.Scheme + ":";
+        }
+        sanitized = WorldState.SanitizeUrl(sanitized);
+        return ClipSafe(sanitized, 70);
+    }
+
+    static string ClipSafe(string s, int max)
+    {
+        if (string.IsNullOrEmpty(s) || s.Length <= max) return s ?? "";
+        int cut = max;
+        if (cut > 0 && char.IsHighSurrogate(s[cut - 1])) cut--;
+        return s[..cut];
+    }
+
+    static bool ContainsWord(string haystack, string needle)
+    {
+        if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle)) return false;
+        int start = 0;
+        while (true)
+        {
+            int idx = haystack.IndexOf(needle, start, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            bool leftOk = idx == 0 || !char.IsLetterOrDigit(haystack[idx - 1]);
+            int end = idx + needle.Length;
+            bool rightOk = end == haystack.Length || !char.IsLetterOrDigit(haystack[end]);
+            if (leftOk && rightOk) return true;
+            start = idx + 1;
+        }
     }
 
     internal static CdpTabInfo SelectBestCdpTab(IReadOnlyList<CdpTabInfo> tabs, int expectedPort, string preferredTitle = null)
@@ -141,19 +224,22 @@ internal static class BrowserUrlHelpers
             if (tab == null || !string.Equals(tab.Type, "page", StringComparison.Ordinal)) continue;
             if (!IsValidLocalCdpWebSocketUrl(tab.WebSocketDebuggerUrl, port)) continue;
             string low = (tab.Url ?? "").Trim().ToLowerInvariant();
-            if (low.StartsWith("chrome-extension://") || low.StartsWith("edge-extension://") || low.StartsWith("devtools://")) continue;
+            if (low.StartsWith("chrome-extension://") || low.StartsWith("edge-extension://") ||
+                low.StartsWith("brave-extension://") || low.StartsWith("devtools://")) continue;
             valid.Add(tab);
         }
         if (valid.Count == 0) return null;
         string pref = (preferredTitle ?? "").Trim().ToLowerInvariant();
         if (pref.Length > 0)
         {
-            var exact = valid.FirstOrDefault(t => string.Equals(t.Title, pref, StringComparison.OrdinalIgnoreCase));
+            var exact = valid.FirstOrDefault(t => string.Equals((t.Title ?? "").Trim(), pref, StringComparison.OrdinalIgnoreCase));
             if (exact != null) return exact;
             var partial = valid.FirstOrDefault(t =>
             {
                 string tt = (t.Title ?? "").Trim().ToLowerInvariant();
-                return tt.Length > 0 && (pref.Contains(tt) || tt.Contains(pref));
+                if (tt.Length == 0) return false;
+                return (tt.Length >= 3 && ContainsWord(pref, tt)) ||
+                       (pref.Length >= 2 && ContainsWord(tt, pref));
             });
             if (partial != null) return partial;
         }
@@ -190,5 +276,5 @@ internal static class BrowserUrlHelpers
         catch (JsonException) { return (false, false, ""); }
     }
 
-    static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];
+    static string Truncate(string s, int max) => ClipSafe(s, max);
 }

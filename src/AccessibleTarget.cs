@@ -20,6 +20,8 @@ internal static class AccessibleTarget
     static InvokeRequest Pending;
     static InvokeRequest ActiveWorkerRequest;
     static bool WorkerBusy;
+    static long WorkerBusySince;
+    static int RetiredHungWorkers;
     static Thread Worker;
 
     static readonly Condition InvokableButtonCondition = new AndCondition(
@@ -48,14 +50,15 @@ internal static class AccessibleTarget
     [DllImport("user32.dll", ExactSpelling = true)] static extern bool IsWindow(IntPtr hWnd);
 
     // Deterministic-test seam. It stays null in normal operation.
-    internal static Action FinalValidationTestHook;
+    internal static Action FinalValidationTestHook = null;
 
     internal static async Task<bool> TryInvokeAsync(IntPtr foreground, string target, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         string normalized = NormalizeLabel(target);
-        if (normalized == null || !IsLowRisk(normalized)) return false;
+        if (normalized == null || !IsLowRisk(normalized) || !IsLowRiskRaw(target)) return false;
         if (foreground == IntPtr.Zero || !IsWindow(foreground) || GetForegroundWindow() != foreground) return false;
+        if (PrivacyAppPolicy.IsForegroundSensitive(foreground)) return false;
 
         var request = new InvokeRequest(foreground, normalized, ct);
         if (!TryStartWorker(request)) return false;
@@ -90,10 +93,25 @@ internal static class AccessibleTarget
 
     static bool TryStartWorker(InvokeRequest request)
     {
+        bool retireHungWorker = false;
         lock (WorkerStateGate)
         {
-            if (WorkerBusy) return false;
+            if (WorkerBusy)
+            {
+                // A provider that hung past the caller's budget must not wedge UI Automation forever.
+                // Retire the abandoned slot and let a fresh worker try, bounded to a few leaked threads.
+                if (ActiveWorkerRequest != null && ActiveWorkerRequest.IsAbandoned &&
+                    Environment.TickCount64 - WorkerBusySince >= 1200 && RetiredHungWorkers < 4)
+                {
+                    RetiredHungWorkers++;
+                    ActiveWorkerRequest = null;
+                    WorkerBusy = false;
+                    retireHungWorker = true;
+                }
+                else return false;
+            }
             WorkerBusy = true;
+            WorkerBusySince = Environment.TickCount64;
             ActiveWorkerRequest = request;
         }
 
@@ -101,6 +119,7 @@ internal static class AccessibleTarget
         {
             lock (WorkerGate)
             {
+                if (retireHungWorker) Worker = null;
                 if (Worker == null)
                 {
                     var worker = new Thread(WorkerLoop)
@@ -182,6 +201,11 @@ internal static class AccessibleTarget
 
         internal Task<bool> Task => Completion.Task;
 
+        internal bool IsAbandoned
+        {
+            get { lock (Gate) return CurrentStage == Stage.Abandoned || CurrentStage == Stage.Completed; }
+        }
+
         internal AbandonResult TryAbandon()
         {
             lock (Gate)
@@ -202,6 +226,7 @@ internal static class AccessibleTarget
                 if (!EnvironmentStillValid()) { CompleteSafe(false); return; }
 
                 AutomationElement root = AutomationElement.FromHandle(Foreground);
+                if (root == null) { CompleteSafe(false); return; }
                 List<Candidate> matches = ScanCandidates(root, NormalizedTarget);
                 if (matches.Count != 1) { CompleteSafe(false); return; }
                 if (!EnvironmentStillValid()) { CompleteSafe(false); return; }
@@ -219,22 +244,26 @@ internal static class AccessibleTarget
                     CompleteSafe(false);
                     return;
                 }
+                // Show a brief pointer move to the cached control center before committing Invoke.
+                try
+                {
+                    System.Windows.Rect r = candidate.Bounds;
+                    if (ValidBounds(r))
+                    {
+                        int cx = (int)Math.Round(r.X + r.Width / 2), cy = (int)Math.Round(r.Y + r.Height / 2);
+                        Actions.GlideTo(cx, cy, 20, Ct);
+                        Actions.MouseMove(cx, cy);
+                    }
+                }
+                catch { }
+                if (!EnvironmentStillValid() || !CurrentlyValid(candidate.Element, NormalizedTarget))
+                {
+                    CompleteSafe(false);
+                    return;
+                }
                 if (!TryCommitInvoke()) { CompleteSafe(false); return; }
                 try
                 {
-                    // Show the pointer moving to the confirmed control before invoking it.
-                    try
-                    {
-                        System.Windows.Rect r = candidate.Element.Current.BoundingRectangle;
-                        if (!double.IsNaN(r.Width) && r.Width > 2 && r.Height > 2)
-                        {
-                            int cx = (int)Math.Round(r.X + r.Width / 2), cy = (int)Math.Round(r.Y + r.Height / 2);
-                            Actions.GlideTo(cx, cy, 70, Ct);
-                            Actions.MouseMove(cx, cy);
-                        }
-                    }
-                    catch { }
-                    if (!CurrentlyValid(candidate.Element, NormalizedTarget)) { CompleteSafe(false); return; }
                     pattern.Invoke();
                 }
                 catch (Exception ex)
@@ -266,6 +295,7 @@ internal static class AccessibleTarget
             {
                 if (CurrentStage != Stage.Scanning) return false;
                 if (Ct.IsCancellationRequested || !IsWindow(Foreground) || GetForegroundWindow() != Foreground) return false;
+                if (PrivacyAppPolicy.IsForegroundSensitive(Foreground)) return false;
                 CurrentStage = Stage.Invoking;
                 return true;
             }
@@ -274,6 +304,7 @@ internal static class AccessibleTarget
         bool EnvironmentStillValid()
         {
             if (Ct.IsCancellationRequested || !IsWindow(Foreground) || GetForegroundWindow() != Foreground) return false;
+            if (PrivacyAppPolicy.IsForegroundSensitive(Foreground)) return false;
             lock (Gate) return CurrentStage == Stage.Scanning;
         }
 
@@ -312,10 +343,12 @@ internal static class AccessibleTarget
     sealed class Candidate
     {
         internal readonly AutomationElement Element;
+        internal readonly System.Windows.Rect Bounds;
 
-        internal Candidate(AutomationElement element)
+        internal Candidate(AutomationElement element, System.Windows.Rect bounds)
         {
             Element = element;
+            Bounds = bounds;
         }
     }
 
@@ -339,7 +372,10 @@ internal static class AccessibleTarget
             for (int i = 0; i < count; i++)
             {
                 AutomationElement element = elements[i];
-                string rawName = GetCached<string>(element, AutomationElement.NameProperty);
+                if (element == null) continue;
+                string rawName;
+                try { rawName = GetCached<string>(element, AutomationElement.NameProperty); }
+                catch { continue; }
                 if (NormalizeLabel(rawName) != normalizedTarget) continue;
 
                 ControlType controlType = GetCached<ControlType>(element, AutomationElement.ControlTypeProperty);
@@ -351,7 +387,7 @@ internal static class AccessibleTarget
                 if (controlType != ControlType.Button || !enabled || offscreen || password || !invokable || !ValidBounds(bounds))
                     throw new InvalidOperationException("Matching automation element changed or became inaccessible during validation.");
 
-                matches.Add(new Candidate(element));
+                matches.Add(new Candidate(element, bounds));
                 if (matches.Count == 2) break;
             }
         }
@@ -391,26 +427,69 @@ internal static class AccessibleTarget
         return !rect.IsEmpty
             && rect.Width >= 1
             && rect.Height >= 1
+            && !double.IsNaN(rect.X)
+            && !double.IsNaN(rect.Y)
+            && !double.IsInfinity(rect.X)
+            && !double.IsInfinity(rect.Y)
             && !double.IsNaN(rect.Width)
             && !double.IsNaN(rect.Height)
             && !double.IsInfinity(rect.Width)
             && !double.IsInfinity(rect.Height);
     }
 
-    static bool IsLowRisk(string normalized)
+    static bool IsLowRisk(string normalized) => IsLowRiskText(normalized, splitCamel: false);
+
+    static bool IsLowRiskRaw(string raw)
+    {
+        // NormalizeLabel uppercases and can merge CamelCase words, so a compound label such as
+        // "DeleteAll" / "SaveChanges" / "SendMessage" must also be checked before case folding.
+        return !string.IsNullOrEmpty(raw) && IsLowRiskText(raw, splitCamel: true);
+    }
+
+    static bool IsLowRiskText(string text, bool splitCamel)
     {
         var tokens = new List<string>();
         var token = new StringBuilder();
-        foreach (char c in normalized)
+        char prev = '\0';
+        for (int i = 0; i < text.Length; i++)
         {
-            if (char.IsLetterOrDigit(c)) token.Append(c);
-            else if (token.Length != 0)
+            char c = text[i];
+            if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
             {
-                tokens.Add(token.ToString());
-                token.Clear();
+                if (token.Length != 0)
+                {
+                    tokens.Add(token.ToString().ToUpperInvariant());
+                    token.Clear();
+                }
+                token.Append(c);
+                token.Append(text[i + 1]);
+                prev = text[i + 1];
+                i++;
+                continue;
+            }
+            bool boundary = splitCamel && token.Length > 0 && char.IsUpper(c) &&
+                (char.IsLower(prev) || (i + 1 < text.Length && char.IsLower(text[i + 1]) && char.IsUpper(prev)));
+            if (char.IsLetterOrDigit(c))
+            {
+                if (token.Length != 0 && (boundary || (c > 0x7F) != (token[token.Length - 1] > 0x7F)))
+                {
+                    tokens.Add(token.ToString().ToUpperInvariant());
+                    token.Clear();
+                }
+                token.Append(c);
+                prev = c;
+            }
+            else
+            {
+                if (token.Length != 0)
+                {
+                    tokens.Add(token.ToString().ToUpperInvariant());
+                    token.Clear();
+                }
+                prev = '\0';
             }
         }
-        if (token.Length != 0) tokens.Add(token.ToString());
+        if (token.Length != 0) tokens.Add(token.ToString().ToUpperInvariant());
         if (tokens.Count == 0) return false;
 
         foreach (string item in tokens) if (HighRiskTokens.Contains(item)) return false;
@@ -437,15 +516,21 @@ internal static class AccessibleTarget
         var result = new StringBuilder(text.Length);
         bool pendingSpace = false;
         bool wrote = false;
-        foreach (char c in text)
+        for (int i = 0; i < text.Length; i++)
         {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) return null;
+            }
+            else if (char.IsLowSurrogate(c)) return null;
             if (char.IsControl(c)) return null;
             if (char.IsWhiteSpace(c))
             {
                 pendingSpace = wrote;
                 continue;
             }
-            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(c);
+            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(text, i);
             if (category == UnicodeCategory.Format || category == UnicodeCategory.Surrogate || category == UnicodeCategory.PrivateUse)
                 return null;
             if (pendingSpace)
@@ -454,6 +539,11 @@ internal static class AccessibleTarget
                 pendingSpace = false;
             }
             result.Append(c);
+            if (char.IsHighSurrogate(c))
+            {
+                result.Append(text[i + 1]);
+                i++;
+            }
             wrote = true;
         }
         if (!wrote) return null;

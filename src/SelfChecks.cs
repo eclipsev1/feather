@@ -20,6 +20,9 @@ static class SelfChecks
             MemoryChecks.Run();
             MemoryCommandsThroughBrain();
             FastStatusChecks();
+            ScreenChangeChecks();
+            AutonomyCoreSelfChecks();
+            Round5SelfChecks();
             OcrSnapperCheck();
             ShellTargetLookupCheck();
             DexterHostCheck();
@@ -95,6 +98,37 @@ static class SelfChecks
             if (ocr != null) Check(ocr == "Active", name, "unexpected OCR value: " + ocr);
         }
         catch (Exception ex) { Program.Log("FastStatus synthetic OCR check skipped: " + ex.Message); }
+    }
+
+    static void ScreenChangeChecks()
+    {
+        const string name = nameof(ScreenChangeChecks);
+        var vs = new Rectangle(0, 0, 2000, 1000);
+        var els = new List<UiaBridge.ElementInfo>
+        {
+            new() { Name = "Save", Type = "Button", X = 100, Y = 100, W = 100, H = 40 },
+            new() { Name = "Cancel", Type = "Button", X = 1500, Y = 800, W = 100, H = 40 },
+            new() { Name = "Copy", Type = "Button", X = 1600, Y = 820, W = 100, H = 40 },
+        };
+        string near = ScreenInsights.DescribeElementsInNormalizedRegion(new Rectangle(0, 0, 500, 500), els, vs, 4);
+        Check(near.Contains("Save", StringComparison.Ordinal) &&
+              !near.Contains("Cancel", StringComparison.Ordinal) &&
+              !near.Contains("Copy", StringComparison.Ordinal), name, "region label mapping wrong: " + near);
+        // Negative-origin multi-monitor virtual screen must map the same way.
+        var vsLeft = new Rectangle(-1920, 0, 1920, 1080);
+        var leftEl = new List<UiaBridge.ElementInfo>
+        {
+            new() { Name = "Start", Type = "Button", X = -1870, Y = 10, W = 80, H = 30 },
+        };
+        string leftNear = ScreenInsights.DescribeElementsInNormalizedRegion(new Rectangle(0, 0, 200, 100), leftEl, vsLeft, 4);
+        Check(leftNear.Contains("Start", StringComparison.Ordinal), name, "negative-origin mapping wrong: " + leftNear);
+        Check(ScreenInsights.DescribeElementsInNormalizedRegion(Rectangle.Empty, els, vs, 4) == "", name, "empty region should return empty");
+        Check(ScreenInsights.DescribeElementsInNormalizedRegion(new Rectangle(0, 0, 500, 500), null, vs, 4) == "", name, "null elements should return empty");
+        Check(ScreenHistory.WantsHistory("what changed on my screen?") &&
+              ScreenHistory.WantsHistory("why did that close?") &&
+              !ScreenHistory.WantsHistory("open notepad"), name, "history-question routing regex wrong");
+        Check(ScreenHistory.FormatRecentChange(8000, out Rectangle emptyRegion) == "" && emptyRegion.IsEmpty,
+            name, "unexpected recent change with no recorded transition");
     }
 
     static void DexterHostCheck()
@@ -248,6 +282,47 @@ static class SelfChecks
         Program.Log($"Sherpa synthetic final: {result}, partials: {partials}");
         Check(result.Contains("notepad", StringComparison.OrdinalIgnoreCase), name, "unexpected transcript: " + result);
         Check(partials > 0, name, "no hypotheses");
+    }
+
+    static void AutonomyCoreSelfChecks()
+    {
+        const string name = nameof(AutonomyCoreSelfChecks);
+        using var bmp = new Bitmap(64, 64, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp)) g.Clear(Color.FromArgb(20, 20, 24));
+        var vs = Actions.VirtualScreen;
+        Check(ClickAccuracy.LeftPixelsUnchanged(bmp, bmp, vs.Left + 32, vs.Top + 32), name, "ClickAccuracy identical frame not unchanged");
+        int[] board = { 2, 2, 4, 4, 8, 8, 16, 16, 32, 32, 64, 64, 128, 128, 256, 256 };
+        int move = TilePlayer.ChooseMove(board, fast: true, out int nodes);
+        Check(move >= 0 && nodes > 0, name, $"TilePlayer failed on dense board move={move} nodes={nodes}");
+    }
+
+    static void Round5SelfChecks()
+    {
+        const string name = nameof(Round5SelfChecks);
+        Check(Overlay.ShouldStopTimer(true, false, false, 0f, 0f, false, false, false), name, "hosted widget idle timer should stop");
+        Check(!Overlay.ShouldStopTimer(true, false, false, 0f, 0f, false, true, false), name, "hosted widget working must keep timer");
+        Check(Actions.IsChromiumBrowserProcessName("chrome") && Actions.IsBrowserProcessName("firefox") &&
+              !Actions.IsChromiumBrowserProcessName("firefox"), name, "browser process classification failed");
+        Check(!Brain.LooksLikeIntentionalQuestion("My third.", "my third") &&
+              ConversationContext.IsFollowUpCue("The second one.") &&
+              ConversationContext.IsFollowUpCue("The third one.") &&
+              !ConversationContext.IsFollowUpCue("My third."), name, "My third. chatter block vs The second/third one. follow-up failed");
+        Check(TargetResolver.TextScore("save", "Save changes") == 75 &&
+              TargetResolver.IsInteractive("button") && !TargetResolver.IsInteractive("Document"),
+            name, "TargetResolver multi-signal scoring helpers failed");
+        Check(WaitPolicy.SuggestWaitMs(0.02, false) == 200 && WaitPolicy.SuggestWaitMs(0.001, false) == 80 &&
+              WaitPolicy.SuggestWaitMs(0.05, true) == WaitPolicy.MinWaitMs &&
+              WaitPolicy.ClampedWaitMs(null, 0.05, false) == 200 &&
+              WaitPolicy.ClampedTimeout(null, 1000, 0.004) == 1300,
+            name, "WaitPolicy adaptive curve helpers failed");
+        Check(!Actions.IsCandidateTargetWindow(IntPtr.Zero) &&
+              !Overlay.IsPhysicalRawInput(0, IntPtr.Zero, 0x0002, 0, 0) &&
+              Overlay.IsPhysicalRawInput(0, (IntPtr)1, 0x0010, 0, 0),
+            name, "Overlay/Actions safety helpers failed");
+        int[] board = { 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 0, 0, 0, 0, 0 };
+        int m1 = TilePlayer.ChooseMove(board, fast: true, out int n1);
+        int m2 = TilePlayer.ChooseMove(board, fast: true, out int n2);
+        Check(m1 == m2 && n1 == n2 && m1 >= 0 && n1 > 0, name, $"TilePlayer TT determinism failed m={m1}/{m2} n={n1}/{n2}");
     }
 
     static void Check(bool ok, string name, string detail)

@@ -24,6 +24,7 @@ internal static class FeatherCursor
         32512, 32513, 32514, 32515, 32516,
         32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651, 32652, 32653
     };
+    static readonly object SystemCursorGate = new();
     static readonly byte[] BlankAndMask = Enumerable.Repeat((byte)0xFF, 128).ToArray();
     static readonly byte[] BlankXorMask = new byte[128];
 
@@ -96,7 +97,14 @@ internal static class FeatherCursor
         internal List<(PointF pt, float size, float alpha)> Trail(double tS)
         {
             var dots = new List<(PointF, float, float)>(12);
-            if (Finished(tS)) return dots;
+            FillTrail(tS, dots);
+            return dots;
+        }
+
+        internal void FillTrail(double tS, List<(PointF pt, float size, float alpha)> dots)
+        {
+            dots.Clear();
+            if (Finished(tS)) return;
             const int n = 12;
             for (int i = 1; i <= n; i++)
             {
@@ -105,7 +113,6 @@ internal static class FeatherCursor
                 double k = (i - 1) / (double)(n - 1);
                 dots.Add((PointAt(Actions.EaseInOutCubic(Progress(at))), (float)(7.5 - 6.2 * k), (float)(0.52 * (1.0 - k))));
             }
-            return dots;
         }
     }
 
@@ -117,6 +124,10 @@ internal static class FeatherCursor
 
     static int systemCursorHidden;
     static int exitHooksRegistered;
+    static int cursorWatchdogStarted;
+    static readonly AutoResetEvent cursorWatchdogWake = new(false);
+    static long lastTickAtMs;
+    static long lastRenderErrorLogAt;
     static bool hiResTimerActive;
 
     static readonly object Gate = new();
@@ -137,6 +148,7 @@ internal static class FeatherCursor
     static ulong thinkSeed = 0x9E3779B97F4A7C15UL;
 
     static FlightData? flight;
+    static PointF? snapTarget;
     static double clickAtS = -10;
     static bool clickRight;
     static PointF clickOrigin;
@@ -156,6 +168,14 @@ internal static class FeatherCursor
     static float arrowScale = 1f;
     static Font pillFont;
     static Font bubbleFont;
+    static float cachedFontDpi;
+    static volatile float lastDpi = 1f;
+    static GraphicsPath cachedArrowPath;
+    static float cachedArrowDpi;
+    static readonly List<(PointF pt, float size, float alpha)> trailBuf = new(12);
+    static int lastRenderKey;
+    static bool hasLastRender;
+    static volatile bool timerEnabledFlag;
 
     internal static bool Active
     {
@@ -263,23 +283,71 @@ internal static class FeatherCursor
 
     static void HideSystemCursor()
     {
+        // Never blank the 16 global OS cursors by default: any crash or force-kill leaves the user with an invisible pointer.
+        if (Environment.GetEnvironmentVariable("FEATHER_HIDE_OS_CURSOR") != "1") return;
         if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
-        if (Interlocked.CompareExchange(ref systemCursorHidden, 1, 0) != 0) return;
-        bool anySet = false;
-        foreach (uint id in HiddenCursorIds)
+        lock (SystemCursorGate)
         {
-            IntPtr h = CreateCursor(IntPtr.Zero, 0, 0, 32, 32, BlankAndMask, BlankXorMask);
-            if (h == IntPtr.Zero) continue;
-            if (SetSystemCursor(h, id)) anySet = true;
-            else DestroyCursor(h);
+            if (Interlocked.CompareExchange(ref systemCursorHidden, 1, 0) != 0) return;
+            bool anySet = false;
+            foreach (uint id in HiddenCursorIds)
+            {
+                IntPtr h = CreateCursor(IntPtr.Zero, 0, 0, 32, 32, BlankAndMask, BlankXorMask);
+                if (h == IntPtr.Zero) continue;
+                if (SetSystemCursor(h, id)) anySet = true;
+                else DestroyCursor(h);
+            }
+            if (!anySet) Interlocked.Exchange(ref systemCursorHidden, 0);
+            else
+            {
+                Interlocked.Exchange(ref lastTickAtMs, Environment.TickCount64);
+                StartCursorWatchdog();
+                cursorWatchdogWake.Set();
+            }
         }
-        if (!anySet) Interlocked.Exchange(ref systemCursorHidden, 0);
+    }
+
+    static void StartCursorWatchdog()
+    {
+        if (Interlocked.CompareExchange(ref cursorWatchdogStarted, 1, 0) != 0) return;
+        try
+        {
+            var thread = new Thread(CursorWatchdogLoop) { IsBackground = true, Name = "Feather.CursorWatchdog" };
+            thread.Start();
+        }
+        catch { Interlocked.Exchange(ref cursorWatchdogStarted, 0); }
+    }
+
+    // The 16 standard system cursors are blanked while the companion arrow is visible. If the UI thread stalls or dies
+    // without running cleanup, the user would be left with no visible pointer: restore the real cursors after 2.5 s of silence.
+    static void CursorWatchdogLoop()
+    {
+        while (true)
+        {
+            // Sleep with no timeout while no system cursor is hidden: zero idle wakeups.
+            if (Volatile.Read(ref systemCursorHidden) != 1)
+            {
+                cursorWatchdogWake.WaitOne();
+                continue;
+            }
+            if (cursorWatchdogWake.WaitOne(250)) continue;
+            if (Volatile.Read(ref systemCursorHidden) != 1) continue;
+            long lastTick = Interlocked.Read(ref lastTickAtMs);
+            if (Environment.TickCount64 - lastTick <= 2500) continue;
+            RestoreSystemCursor();
+            Program.Log("cursor watchdog restored system cursors after UI stall");
+        }
     }
 
     internal static void RestoreSystemCursor()
     {
-        if (Interlocked.Exchange(ref systemCursorHidden, 0) != 1) return;
-        try { SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch { }
+        lock (SystemCursorGate)
+        {
+            if (Interlocked.Exchange(ref systemCursorHidden, 0) != 1) return;
+            try { SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0); } catch { }
+            // Wake the watchdog so it drops back to its no-timeout wait immediately instead of polling once more.
+            cursorWatchdogWake.Set();
+        }
     }
 
     internal static void SetActive(bool on, bool fast = false, string tag = null)
@@ -294,6 +362,9 @@ internal static class FeatherCursor
             speedMode = fast;
             if (on)
             {
+                bool wasActive = active;
+                string prevLabel = statusLabel;
+                CursorState prevState = state;
                 if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
                 active = true;
                 holdUntil = Math.Max(holdUntil, nowMs + 900);
@@ -305,7 +376,7 @@ internal static class FeatherCursor
                 {
                     SetStateLocked(CursorState.Thinking, "", nowS);
                 }
-                startNeeded = true;
+                startNeeded = !wasActive || !timerEnabledFlag || prevState != state || prevLabel != statusLabel;
             }
             else if (active)
             {
@@ -369,9 +440,43 @@ internal static class FeatherCursor
             bubbleText = "";
             bubblePersistent = false;
             bubbleExpireS = double.PositiveInfinity;
-            float dpi = window != null && !window.IsDisposed ? Math.Clamp(window.DeviceDpi / 96f, 1f, 3f) : 1f;
-            flight = FlightData.Plan(new PointF(fromX, fromY), new PointF(toX, toY), nowS, Math.Max(0.11, durationMs / 1000.0), dpi);
+            float dpi = lastDpi;
+            flight = FlightData.Plan(new PointF(fromX, fromY), new PointF(toX, toY), nowS, Math.Max(0.01, durationMs / 1000.0), dpi);
+            snapTarget = null;
             holdUntil = Math.Max(holdUntil, nowMs + Math.Max(900, durationMs + 500));
+        }
+        PostUi(EnsureRunningUi);
+    }
+
+    internal static void NotifyFlight(int fromX, int fromY, float ctrlX, float ctrlY, int toX, int toY, int durationMs)
+    {
+        if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        double nowS = Clock.Elapsed.TotalSeconds;
+        long nowMs = Environment.TickCount64;
+        lock (Gate)
+        {
+            if (disposed || !initialized) return;
+            if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
+            bubbleText = "";
+            bubblePersistent = false;
+            bubbleExpireS = double.PositiveInfinity;
+            flight = new FlightData(new PointF(fromX, fromY), new PointF(ctrlX, ctrlY), new PointF(toX, toY), Math.Max(0.01, durationMs / 1000.0), nowS);
+            snapTarget = null;
+            holdUntil = Math.Max(holdUntil, nowMs + Math.Max(900, durationMs + 500));
+        }
+        PostUi(EnsureRunningUi);
+    }
+
+    internal static void NotifyLanded(int x, int y)
+    {
+        if (Actions.ForegroundWindowOverride != null || Actions.ClickAtOverride != null) return;
+        long nowMs = Environment.TickCount64;
+        lock (Gate)
+        {
+            if (disposed || !initialized) return;
+            flight = null;
+            snapTarget = new PointF(x, y);
+            holdUntil = Math.Max(holdUntil, nowMs + 850);
         }
         PostUi(EnsureRunningUi);
     }
@@ -385,6 +490,9 @@ internal static class FeatherCursor
         {
             if (disposed || !initialized) return;
             if (!active && nowMs >= holdUntil + FadeOutMs) showStartAt = nowMs;
+            // End any in-flight animation and snap arrow to click origin so the visual cursor never clicks halfway there.
+            flight = null;
+            snapTarget = new PointF(x, y);
             clickAtS = nowS;
             clickRight = right;
             clickOrigin = new PointF(x, y);
@@ -505,6 +613,8 @@ internal static class FeatherCursor
         {
             if (!hiResTimerActive && timeBeginPeriod(1) == 0) hiResTimerActive = true;
             lastTickS = Clock.Elapsed.TotalSeconds;
+            hasLastRender = false;
+            timerEnabledFlag = true;
             timer.Start();
         }
         TickUi();
@@ -515,6 +625,8 @@ internal static class FeatherCursor
         try
         {
             RestoreSystemCursor();
+            timerEnabledFlag = false;
+            hasLastRender = false;
             timer?.Stop();
             if (hiResTimerActive) { timeEndPeriod(1); hiResTimerActive = false; }
             if (window != null && !window.IsDisposed && window.Visible) window.Hide();
@@ -533,6 +645,10 @@ internal static class FeatherCursor
         try { window?.Dispose(); window = null; } catch { }
         try { pillFont?.Dispose(); pillFont = null; } catch { }
         try { bubbleFont?.Dispose(); bubbleFont = null; } catch { }
+        try { cachedArrowPath?.Dispose(); cachedArrowPath = null; cachedArrowDpi = 0; } catch { }
+        cachedFontDpi = 0;
+        hasLastRender = false;
+        timerEnabledFlag = false;
         try { marshal?.Dispose(); marshal = null; } catch { }
     }
 
@@ -599,6 +715,7 @@ internal static class FeatherCursor
         ulong thSeed;
         PointF cOrigin;
         FlightData? curFlight;
+        PointF? pendingSnap;
 
         double nowS = Clock.Elapsed.TotalSeconds;
         long nowMs = Environment.TickCount64;
@@ -619,6 +736,8 @@ internal static class FeatherCursor
             bAtS = burstAtS;
             eAtS = errorAtS;
             curFlight = flight;
+            pendingSnap = snapTarget;
+            snapTarget = null;
             bText = bubbleText;
             bubStartS = bubbleStartS;
             bubExpS = bubbleExpireS;
@@ -652,7 +771,7 @@ internal static class FeatherCursor
 
         var rawPt = Actions.Cursor();
         PointF tipPos;
-        List<(PointF pt, float size, float alpha)> trailDots = null;
+        bool hasTrail = false;
         if (curFlight is FlightData fl)
         {
             double u = fl.Progress(nowS);
@@ -665,7 +784,8 @@ internal static class FeatherCursor
             double w = Math.Sin(Math.PI * u);
             tiltDeg = (float)Math.Clamp(deg * w, -40.0, 40.0);
             arrowScale = (float)(1.0 + 0.12 * w);
-            trailDots = fl.Trail(nowS);
+            fl.FillTrail(nowS, trailBuf);
+            hasTrail = trailBuf.Count > 0;
             springTip = tipPos;
             springVel = PointF.Empty;
             if (fl.Finished(nowS))
@@ -677,10 +797,18 @@ internal static class FeatherCursor
         }
         else
         {
-            if (float.IsNaN(springTip.X)) springTip = new PointF(rawPt.X, rawPt.Y);
-            if (isActive && st is CursorState.Working)
+            double recentClickAge = nowS - cAtS;
+            if (pendingSnap is PointF snapPt)
             {
-                // Snap tightly while actively clicking/dragging so visual tip == real hotspot.
+                springTip = snapPt;
+                springVel = PointF.Empty;
+                tiltDeg = 0f;
+                arrowScale = 1f;
+            }
+            else if (float.IsNaN(springTip.X)) springTip = new PointF(rawPt.X, rawPt.Y);
+            else if ((isActive && st is CursorState.Working) || (recentClickAge >= 0 && recentClickAge < 0.35))
+            {
+                // Snap tightly while actively clicking/dragging (or just after a click) so visual tip == real hotspot.
                 springTip = new PointF(rawPt.X, rawPt.Y);
                 springVel = PointF.Empty;
             }
@@ -730,11 +858,26 @@ internal static class FeatherCursor
         try
         {
             window ??= new LayerWindow(clickThrough: true);
-            float dpi = Math.Clamp(window.DeviceDpi / 96f, 1f, 3f);
-            pillFont ??= new Font("Segoe UI Semibold", 11.5f * dpi, GraphicsUnit.Pixel);
-            bubbleFont ??= new Font("Segoe UI", 12.8f * dpi, GraphicsUnit.Pixel);
+            float dpi = LayerWindow.DpiScaleAt(tipPos.X, tipPos.Y);
+            if (dpi <= 0f) dpi = Math.Clamp(window.DeviceDpi / 96f, 1f, 3f);
+            lastDpi = dpi;
+            if (pillFont == null || bubbleFont == null || Math.Abs(dpi - cachedFontDpi) > 0.01f)
+            {
+                pillFont?.Dispose();
+                bubbleFont?.Dispose();
+                pillFont = new Font("Segoe UI Semibold", 11.5f * dpi, GraphicsUnit.Pixel);
+                bubbleFont = new Font("Segoe UI", 12.8f * dpi, GraphicsUnit.Pixel);
+                cachedFontDpi = dpi;
+                hasLastRender = false;
+            }
+            if (cachedArrowPath == null || Math.Abs(dpi - cachedArrowDpi) > 0.01f)
+            {
+                cachedArrowPath?.Dispose();
+                cachedArrowPath = BuildPointerPath(dpi * 1.12f);
+                cachedArrowDpi = dpi;
+                hasLastRender = false;
+            }
 
-            bool hasTrail = trailDots != null && trailDots.Count > 0;
             bool showPill = !hasBubble && st != CursorState.Idle;
             bool wide = hasBubble || showPill || hasTrail;
             int winW = (int)Math.Round((wide ? 540 : 120) * dpi);
@@ -742,6 +885,25 @@ internal static class FeatherCursor
             int anchorX = (int)Math.Round(tipPos.X - winW * 0.5f);
             int anchorY = (int)Math.Round(tipPos.Y - winH * 0.5f);
             var bounds = new Rectangle(anchorX, anchorY, winW, winH);
+            double burstAge = nowS - bAtS;
+            bool bursting = burstAge >= 0 && burstAge < 0.6;
+            bool shaking = errAge >= 0 && errAge < 0.4;
+            bool shimmer = showPill && st == CursorState.Thinking && string.IsNullOrEmpty(sLabel);
+            bool typing = hasBubble && (nowS - bubStartS) < Math.Min(0.9, Math.Max(1, bText.Length) * 0.022) + 0.05;
+            bool fadingBubble = hasBubble && !bPersist && nowS >= bubExpS;
+            bool moving = curFlight.HasValue || MathF.Abs(springVel.X) > 0.5f || MathF.Abs(springVel.Y) > 0.5f || MathF.Abs(tiltDeg) > 0.1f;
+            bool animated = moving || hasTrail || clicking || bursting || shaking || alpha < 255 || fadingBubble || breath > 0.001f || shimmer || typing;
+            int desiredInterval = (moving || hasTrail || clicking || bursting || shaking || alpha < 255 || fadingBubble) ? 8
+                : (shimmer || typing) ? 16 : 33;
+            if (timer != null && timer.Interval != desiredInterval) timer.Interval = desiredInterval;
+            int renderKey = HashCode.Combine(bounds, alpha, fast, st, sLabel, bText, (int)(breath * 200), (int)(arrowScale * 200));
+            if (!animated && hasLastRender && renderKey == lastRenderKey && window.Visible)
+            {
+                Interlocked.Exchange(ref lastTickAtMs, Environment.TickCount64);
+                return;
+            }
+            lastRenderKey = renderKey;
+            hasLastRender = !animated;
             var work = Screen.FromPoint(new Point((int)tipPos.X, (int)tipPos.Y)).WorkingArea;
 
             Color accentA = fast ? Color.FromArgb(255, 232, 148) : Color.FromArgb(148, 224, 255);
@@ -758,10 +920,10 @@ internal static class FeatherCursor
                 // 1) 12-dot gradient comet trail connecting flight path to cursor tip.
                 if (hasTrail)
                 {
-                    int n = trailDots.Count;
+                    int n = trailBuf.Count;
                     for (int i = 0; i < n; i++)
                     {
-                        var (pt, sz, a) = trailDots[i];
+                        var (pt, sz, a) = trailBuf[i];
                         float u = n > 1 ? i / (float)(n - 1) : 0f;
                         int cr = (int)(accentA.R + (accentDeep.R - accentA.R) * u);
                         int cg = (int)(accentA.G + (accentDeep.G - accentA.G) * u);
@@ -802,8 +964,7 @@ internal static class FeatherCursor
                 }
 
                 // 3) Completion green burst ring.
-                double burstAge = nowS - bAtS;
-                if (burstAge >= 0 && burstAge < 0.6)
+                if (bursting)
                 {
                     float q = (float)(burstAge / 0.6);
                     float lx = tipPos.X - bounds.Left;
@@ -825,7 +986,7 @@ internal static class FeatherCursor
                 g.RotateTransform(tiltDeg);
                 float fullScale = arrowScale * pressScale * (1f + 0.03f * breath);
                 g.ScaleTransform(fullScale, fullScale);
-                using var path = BuildPointerPath(dpi * 1.12f);
+                var path = cachedArrowPath;
 
                 // Soft contact shadow.
                 var sh = g.Save();
@@ -897,8 +1058,8 @@ internal static class FeatherCursor
                         float bh = measured.Height + padV * 2f;
                         float lift = 4f * dpi * (1f - bo);
                         var (gbx, gby, flip) = PlaceBubble(gx, gy, bw, bh, gap, tail, edgeMargin, work);
-                        float bx = Math.Clamp(gbx - bounds.Left, 4f, bounds.Width - bw - 4f);
-                        float by = Math.Clamp(gby - bounds.Top - lift, 4f, bounds.Height - bh - 4f);
+                        float bx = Math.Clamp(gbx - bounds.Left, 4f, Math.Max(4f, bounds.Width - bw - 4f));
+                        float by = Math.Clamp(gby - bounds.Top - lift, 4f, Math.Max(4f, bounds.Height - bh - 4f));
                         int a = (int)Math.Round(bo * 244);
                         using var shRect = RoundedRect(new RectangleF(bx, by + 2f * dpi, bw, bh), 13f * dpi);
                         using (var sb = new SolidBrush(Color.FromArgb((int)(bo * 86), 0, 0, 0))) g.FillPath(sb, shRect);
@@ -942,8 +1103,8 @@ internal static class FeatherCursor
                         float padX = 12f * dpi, ph = 24f * dpi;
                         float pw = Math.Max(curSz.Width, prevW) + padX * 2f;
                         var (gpx, gpy) = PlacePill(gx, gy, pw, ph, 38f * dpi, 30f * dpi, edgeMargin, work);
-                        float px = Math.Clamp(gpx - bounds.Left, 4f, bounds.Width - pw - 4f);
-                        float py = Math.Clamp(gpy - bounds.Top, 4f, bounds.Height - ph - 4f);
+                        float px = Math.Clamp(gpx - bounds.Left, 4f, Math.Max(4f, bounds.Width - pw - 4f));
+                        float py = Math.Clamp(gpy - bounds.Top, 4f, Math.Max(4f, bounds.Height - ph - 4f));
                         using var shP = RoundedRect(new RectangleF(px, py + 2f * dpi, pw, ph), ph * 0.5f);
                         using (var sb = new SolidBrush(Color.FromArgb(88, 0, 0, 0))) g.FillPath(sb, shP);
                         using var pill = RoundedRect(new RectangleF(px, py, pw, ph), ph * 0.5f);
@@ -986,12 +1147,22 @@ internal static class FeatherCursor
                 }
             }, alpha);
 
+            bool stillVisible;
+            lock (Gate) stillVisible = !disposed && (active || holdUntil > 0 || bubbleText.Length > 0);
+            if (!stillVisible) { HideUi(); return; }
             if (!window.Visible) window.Show();
-            if (!disposed && alpha > 0) HideSystemCursor();
+            // Only a successfully presented frame counts as UI liveness for the cursor watchdog.
+            Interlocked.Exchange(ref lastTickAtMs, Environment.TickCount64);
+            if (alpha > 0) HideSystemCursor();
         }
         catch (Exception ex)
         {
-            Program.Log("FeatherCursor render: " + ex.Message);
+            long errNowMs = Environment.TickCount64;
+            if (errNowMs - lastRenderErrorLogAt >= 5000)
+            {
+                lastRenderErrorLogAt = errNowMs;
+                Program.Log("FeatherCursor render: " + ex.Message);
+            }
         }
     }
 }

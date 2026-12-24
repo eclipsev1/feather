@@ -11,7 +11,7 @@ internal static class JobObject
 {
     static readonly object Gate = new();
     static IntPtr handle = IntPtr.Zero;
-    static bool failed;
+    static long retryAfterTick;
 
     const int JobObjectExtendedLimitInformation = 9;
     const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
@@ -51,16 +51,26 @@ internal static class JobObject
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
     static IntPtr EnsureHandle()
     {
-        if (handle != IntPtr.Zero || failed) return handle;
         lock (Gate)
         {
-            if (handle != IntPtr.Zero || failed) return handle;
+            if (handle != IntPtr.Zero) return handle;
+            if (Environment.TickCount64 < retryAfterTick) return IntPtr.Zero;
+            IntPtr h = IntPtr.Zero;
             try
             {
-                IntPtr h = CreateJobObject(IntPtr.Zero, null);
-                if (h == IntPtr.Zero) { failed = true; return IntPtr.Zero; }
+                h = CreateJobObject(IntPtr.Zero, null);
+                if (h == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    retryAfterTick = Environment.TickCount64 + 30_000;
+                    Program.Log("JobObject create failed err=" + err);
+                    return IntPtr.Zero;
+                }
                 var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
                 {
                     BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
@@ -70,15 +80,21 @@ internal static class JobObject
                 };
                 if (!SetInformationJobObject(h, JobObjectExtendedLimitInformation, ref info, Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
                 {
-                    failed = true;
+                    int err = Marshal.GetLastWin32Error();
+                    CloseHandle(h);
+                    h = IntPtr.Zero;
+                    retryAfterTick = Environment.TickCount64 + 30_000;
+                    Program.Log("JobObject limits failed err=" + err);
                     return IntPtr.Zero;
                 }
                 handle = h;
+                h = IntPtr.Zero;
                 return handle;
             }
             catch
             {
-                failed = true;
+                if (h != IntPtr.Zero) CloseHandle(h);
+                retryAfterTick = Environment.TickCount64 + 30_000;
                 return IntPtr.Zero;
             }
         }
@@ -89,9 +105,17 @@ internal static class JobObject
         if (p == null) return;
         try
         {
+            if (p.Id == Environment.ProcessId) return;
             if (p.HasExited) return;
             IntPtr h = EnsureHandle();
-            if (h != IntPtr.Zero) AssignProcessToJobObject(h, p.Handle);
+            if (h == IntPtr.Zero) return;
+            if (!AssignProcessToJobObject(h, p.Handle))
+            {
+                int err = Marshal.GetLastWin32Error();
+                int pid = 0;
+                try { pid = p.Id; } catch { }
+                if (err != 6 && err != 87) Program.Log($"JobObject assign failed pid={pid} err={err}");
+            }
         }
         catch { }
     }

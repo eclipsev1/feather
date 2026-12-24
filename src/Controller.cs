@@ -7,19 +7,29 @@ internal sealed class Controller : IDisposable
 {
     internal Launcher Launcher { get; } = new();
     readonly Overlay overlay = new();
+    FeatherMenu menu;
+    FeatherMenuCallbacks menuCallbacks;
     readonly Voice voice = new();
     readonly Brain brain;
     readonly LiveContext live;
     readonly EscHook interrupt;
     readonly System.Windows.Forms.Timer ui = new() { Interval = 100 };
     readonly CancellationTokenSource lifetime = new();
-    Duplex duplex;
-    string heard = "", feedback = "", reply = "", duplexText = "";
+    SynchronizationContext uiContext;
+    volatile Duplex duplex;
+    volatile string heard = "", feedback = "", reply = "", duplexText = "";
+    bool duplexTurnClosed;
     volatile int playbackLevel;
+    int targetedInputActive;
     int duplexSpoken;
-    long duplexEpoch, inputEpoch, feedbackAt, duplexReplyAt;
-    bool screen, playback, wantsDuplex, speak = false, stopping, disposed, ready, autoStart = true;
-    bool duplexUsesScreen, restoreOverlayAfterInput;
+    long duplexEpoch, inputEpoch, feedbackAt, duplexReplyAt, restoreOverlayNotBeforeTick;
+    bool screen = true, playback, wantsDuplex, speak = false, ready, autoStart = true;
+    bool wantsStreamer;
+    Task streamerStopTask;
+    volatile bool stopping, disposed;
+    bool duplexUsesScreen, restoreOverlayAfterInput, restoreOverlaySawBusy;
+    bool lastActivityBusy, lastActivitySpeaking;
+    string lastActivityWatch = "";
     IntPtr targetWindow;
     bool Busy => brain.Busy || live.Busy;
 
@@ -59,45 +69,43 @@ internal sealed class Controller : IDisposable
 
     internal Controller()
     {
+        uiContext = SynchronizationContext.Current;
+        wantsStreamer = FeatherConfig.Current.EnableStreamerMode ||
+            string.Equals(Environment.GetEnvironmentVariable("FEATHER_STREAMER_MODE"), "1", StringComparison.OrdinalIgnoreCase);
         AnnotationBoard.Initialize();
+        StreamerModeServer.I.BindUiDispatch(PostUi);
         FeatherCursor.Initialize();
         voice.AutoSpeak = speak;
         brain = new Brain(voice);
         brain.PlaybackTextProvider = () => voice.PlaybackText;
         live = new LiveContext(brain, voice);
-        interrupt = new EscHook(() => PostUi(() => Stop()));
+        live.StateChanged += OnLiveStateChanged;
+        LocalWatcher.StateChanged += OnLocalWatcherStateChanged;
+        interrupt = new EscHook(OnDoubleEscape, OnSingleEscape);
         overlay.Working = () => Busy;
         overlay.Speaking = () => voice.Speaking;
         overlay.Toggle += Toggle;
         overlay.OpenLauncher += Reveal;
+        overlay.MenuRequested += HandleOverlayMenuRequested;
         overlay.StopRequested += HandleOverlayStopRequested;
         overlay.ResumeRequested += HandleOverlayResumeRequested;
         overlay.CommandRequested += HandleOverlayCommandRequested;
         overlay.Result += SetFeedback;
-        overlay.UserInput += () =>
-        {
-            inputEpoch++;
-            // Hide Feather's companion cursor AND restore the OS cursor in the same moment so two cursors never appear together.
-            FeatherCursor.Restore();
-            if (!disposed && (Busy || voice.Speaking))
-            {
-                if (Busy)
-                {
-                    if (!string.IsNullOrWhiteSpace(brain.CurrentTask)) PausePolicy.Save(brain.CurrentTask);
-                    Program.Log("physical user input interrupted active work");
-                }
-                brain.Interrupt();
-            }
-        };
+        overlay.UserInput += HandlePhysicalUserInput;
         brain.LocalAction += () => PostUi(() =>
         {
+            duplex?.Interrupt();
+            duplexTurnClosed = true;
             duplexSpoken = duplexText.Length;
             voice.StopSpeaking();
+            SyncOverlayActivity();
         });
-        voice.Error += message => { if (!disposed) { Program.Log("voice.Error -> Stop: " + message); Stop(message); } };
+        voice.Error += message => PostUi(() => { if (!disposed) { Program.Log("voice.Error -> Stop: " + message); Stop(message); } });
         voice.Heard += (text, _, final) =>
         {
-            if (!voice.Listening) return;
+            if (disposed || !voice.Listening) return;
+            text ??= "";
+            if (text.Length > 0) duplex?.Interrupt();
             if (text.Length > 0) heard = text;
             else if (final) heard = "";
             if (final && text.Length > 0)
@@ -114,6 +122,7 @@ internal sealed class Controller : IDisposable
                 }
                 catch { }
             }
+            PostUi(SyncOverlayActivity);
         };
         voice.AudioLevel += overlay.SetLevel;
         voice.PlaybackLevel += value => playbackLevel = value;
@@ -122,39 +131,39 @@ internal sealed class Controller : IDisposable
             if (disposed) return;
             SetFeedback(message);
             overlay.Log(message, 0, false);
+            SyncOverlayActivity();
         });
-        brain.Stopped += () => { if (!stopping && voice.Listening) Stop(); };
+        brain.Stopped += () => PostUi(() =>
+        {
+            if (disposed) return;
+            if (!stopping && voice.Listening) Stop();
+            SyncOverlayActivity();
+        });
+        brain.Question += (_, _) => PostUi(SyncOverlayActivity);
         brain.QuitRequested += () => PostUi(Quit);
         Launcher.StartStop += Toggle;
         Launcher.CommandSubmitted += SubmitTextCommand;
         Launcher.HideRequested += () => { if (!overlay.Visible) overlay.Show(); };
         Launcher.QuitRequested += Quit;
-        Launcher.ScreenShareChanged += value => { screen = value; Configure(); Refresh(); };
-        Launcher.ComputerAudioChanged += value =>
-        {
-            playback = value;
-            playbackLevel = 0;
-            if (voice.Listening) { Stop(); StartListening(); }
-            else Refresh();
-        };
-        Launcher.SpeakChanged += value =>
-        {
-            speak = value;
-            voice.AutoSpeak = value;
-            if (!speak) duplexSpoken = duplexText.Length;
-            Configure();
-            Refresh();
-        };
-        Launcher.LightningChanged += value => live.SubmitTyped(value ? "lightning mode" : "normal speed");
+        Launcher.ComputerAudioChanged += ApplyComputerAudio;
+        Launcher.SpeakChanged += ApplyVoiceReplies;
+        Launcher.LightningChanged += ApplyUltrafast;
         Launcher.DuplexChanged += value => { wantsDuplex = value; Configure(); Refresh(); };
-        ui.Tick += (_, _) => { TrackTargetWindow(); CheckReminders(); UpdateFeatherCursor(); Refresh(); };
+        Launcher.StreamerModeChanged += OnStreamerModeChanged;
+        Launcher.SetStreamerModeChecked(wantsStreamer);
+        ui.Tick += (_, _) => { TrackTargetWindow(); CheckReminders(); UpdateFeatherCursor(); SyncOverlayActivity(); Refresh(); };
         live.Configure(false, speak);
     }
 
     internal void Start()
     {
-        // Hidden launcher still needs a handle so hook/worker marshalling never targets an uncreated control.
-        try { _ = Launcher.Handle; } catch { }
+        // Hidden launcher still needs a handle so worker marshalling never targets an uncreated control.
+        // The emergency stop no longer depends on this handle existing.
+        try { _ = Launcher.Handle; } catch (Exception ex) { Program.Log("launcher handle prewarm failed: " + ex.Message); }
+        uiContext ??= SynchronizationContext.Current;
+        if (wantsStreamer) StartStreamer(userToggle: false);
+        Actions.StartForegroundTracker();
+        SpeculativeCache.StartForegroundWatcher();
         overlay.SetMic(MicState.Paused, false);
         ready = interrupt.Install(overlay.Handle);
         if (!ready)
@@ -225,10 +234,233 @@ internal sealed class Controller : IDisposable
                 EchoVisionClient.PreloadAsync();
         }
         catch (OperationCanceledException) when (disposed) { }
+        catch (Exception ex) { if (!disposed) Program.Log("probe: " + ex.Message); }
     }
 
     // Controller endpoints for the hosted Feather widget and the native overlay fallback.
     internal void HandleOverlayStopRequested() => Stop();
+
+    void HandleOverlayMenuRequested() => OpenFeatherMenu(System.Windows.Forms.Cursor.Position);
+
+    void OpenFeatherMenu(Point location)
+    {
+        if (disposed) return;
+        if (Launcher.IsDisposed || Launcher.Disposing) return;
+        if (Launcher.InvokeRequired)
+        {
+            PostUi(() => OpenFeatherMenu(location));
+            return;
+        }
+        try
+        {
+            if (menu == null || menu.IsDisposed || menu.Disposing) menu = new FeatherMenu();
+            menuCallbacks ??= CreateMenuCallbacks();
+            menu.Open(location, BuildMenuSnapshot(), menuCallbacks);
+        }
+        catch (Exception ex) { Program.Log("menu open: " + ex.Message); }
+    }
+
+    FeatherMenuCallbacks CreateMenuCallbacks() => new()
+    {
+        ToggleListening = Toggle,
+        SetScreenAwareness = ApplyScreenShare,
+        SetSystemAudio = ApplyComputerAudio,
+        SetVoiceReplies = ApplyVoiceReplies,
+        SetUltrafast = ApplyUltrafast,
+        SetDryRun = ApplyDryRun,
+        SetStreamerMode = ApplyStreamerModeFromMenu,
+        SetMaskAiScreenshots = ApplyMaskAiScreenshots,
+        OpenCleanShare = ToggleCleanShareWindow,
+        CopyObsUrl = CopyObsViewerUrl,
+        ResetResponseCard = ResetResponseCard,
+        ClearDrawings = ClearDrawings,
+        OpenControlPanel = Reveal,
+        Quit = Quit
+    };
+
+    static bool IsEnvOn(string key) =>
+        string.Equals(Environment.GetEnvironmentVariable(key), "1", StringComparison.OrdinalIgnoreCase);
+
+    static System.Reflection.PropertyInfo DryRunProperty()
+    {
+        try
+        {
+            var prop = typeof(FeatherConfig).GetProperty("DryRunMode",
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            return prop != null && prop.PropertyType == typeof(bool) && prop.CanRead && prop.CanWrite ? prop : null;
+        }
+        catch { return null; }
+    }
+
+    static bool IsDryRunEnabled()
+    {
+        string env = Environment.GetEnvironmentVariable("FEATHER_DRY_RUN");
+        if (!string.IsNullOrEmpty(env)) return string.Equals(env, "1", StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            var prop = DryRunProperty();
+            return prop != null && prop.GetValue(FeatherConfig.Current) is bool on && on;
+        }
+        catch { return false; }
+    }
+
+    static void PersistDryRunIfAvailable(bool value)
+    {
+        try
+        {
+            var prop = DryRunProperty();
+            if (prop == null) return;
+            var cfg = FeatherConfig.Current;
+            if (prop.GetValue(cfg) is bool current && current == value) return;
+            prop.SetValue(cfg, value);
+            FeatherConfig.Save(cfg);
+        }
+        catch { }
+    }
+
+    FeatherMenuSnapshot BuildMenuSnapshot() => new(
+        Listening: voice.Listening,
+        Busy: Busy,
+        Speaking: voice.Speaking,
+        Watching: LocalWatcher.IsWatching,
+        Ultrafast: brain.SpeedMode,
+        ScreenAwareness: screen,
+        SystemAudio: playback,
+        VoiceReplies: speak,
+        DryRun: IsDryRunEnabled(),
+        StreamerMode: wantsStreamer,
+        StreamerRunning: StreamerModeServer.I.IsRunning,
+        StreamerUrl: StreamerModeServer.I.ViewerUrl ?? "",
+        MaskAiScreenshots: LiveContext.MaskAiEnabled);
+
+    void SyncMenu()
+    {
+        var current = menu;
+        if (current == null || current.IsDisposed || current.Disposing) return;
+        current.UpdateSnapshot(BuildMenuSnapshot());
+    }
+
+    void SyncLauncherToggles() => Launcher.SyncMenuToggles(screen, playback, speak, brain.SpeedMode);
+
+    void ApplyScreenShare(bool value)
+    {
+        if (disposed || screen) return;
+        screen = true;
+        Configure();
+        SyncLauncherToggles();
+        SyncMenu();
+        Refresh();
+    }
+
+    void ApplyComputerAudio(bool value)
+    {
+        if (disposed || playback == value) return;
+        playback = value;
+        playbackLevel = 0;
+        if (voice.Listening) { Stop(); StartListening(); }
+        SyncLauncherToggles();
+        SyncMenu();
+        Refresh();
+    }
+
+    void ApplyVoiceReplies(bool value)
+    {
+        if (disposed || speak == value) return;
+        speak = value;
+        voice.AutoSpeak = value;
+        if (!speak) duplexSpoken = duplexText.Length;
+        Configure();
+        SyncLauncherToggles();
+        SyncMenu();
+        Refresh();
+    }
+
+    void ApplyUltrafast(bool value)
+    {
+        if (disposed) return;
+        live.SubmitTyped(value ? "lightning mode" : "normal speed");
+        SyncLauncherToggles();
+        SyncMenu();
+        Refresh();
+    }
+
+    void ApplyDryRun(bool value)
+    {
+        if (disposed) return;
+        Environment.SetEnvironmentVariable("FEATHER_DRY_RUN", value ? "1" : "0");
+        PersistDryRunIfAvailable(value);
+        Program.Log("dry-run preview " + (value ? "enabled" : "disabled"));
+        SyncMenu();
+        Refresh();
+    }
+
+    void ApplyStreamerModeFromMenu(bool value)
+    {
+        if (disposed) return;
+        Launcher.SetStreamerModeChecked(value);
+        OnStreamerModeChanged(value);
+        SyncMenu();
+        Refresh();
+    }
+
+    void ApplyMaskAiScreenshots(bool value)
+    {
+        if (disposed) return;
+        var cfg = FeatherConfig.Current;
+        if (cfg.MaskAiScreenshots != value)
+        {
+            cfg.MaskAiScreenshots = value;
+            FeatherConfig.Save(cfg);
+        }
+        Environment.SetEnvironmentVariable("FEATHER_MASK_AI_SCREENSHOTS", value ? "1" : "0");
+        SyncMenu();
+        Refresh();
+    }
+
+    void ToggleCleanShareWindow()
+    {
+        if (!StreamerModeServer.I.IsRunning)
+        {
+            ApplyStreamerModeFromMenu(true);
+            return;
+        }
+        StreamerModeServer.I.TogglePreviewWindow();
+        SyncMenu();
+    }
+
+    void CopyObsViewerUrl()
+    {
+        string url = StreamerModeServer.I.ViewerUrl;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            SetFeedback("Streamer mode is not running.");
+            Refresh();
+            return;
+        }
+        try
+        {
+            System.Windows.Forms.Clipboard.SetText(url);
+            SetFeedback("OBS viewer URL copied");
+        }
+        catch (Exception ex)
+        {
+            Program.Log("copy OBS URL: " + ex.Message);
+            SetFeedback("Could not copy OBS viewer URL");
+        }
+        Refresh();
+    }
+
+    void ResetResponseCard()
+    {
+        AnnotationBoard.I?.ResetCardLayout();
+        SyncMenu();
+    }
+
+    void ClearDrawings()
+    {
+        AnnotationBoard.I?.Clear();
+        SyncMenu();
+    }
 
     internal void HandleOverlayResumeRequested()
     {
@@ -290,12 +522,13 @@ internal sealed class Controller : IDisposable
         if (duplex == null) live.SetDuplexActive(false);
         if (!wantDuplex || duplex != null) return;
 
-        var session = new Duplex(voice, share ? () => live.Frame : null);
+        var session = new Duplex(voice, share ? () => live.Frame : null, share ? live : null);
         long epoch = ++duplexEpoch;
         duplexUsesScreen = share;
         duplex = session;
         reply = duplexText = "";
         duplexSpoken = 0;
+        duplexTurnClosed = false;
 
         session.Error += message => PostUi(() =>
         {
@@ -318,11 +551,13 @@ internal sealed class Controller : IDisposable
             if (session != duplex || epoch != duplexEpoch) return;
             FlushDuplexSpeech(true);
             if (reply.Length > 0) overlay.Heard(reply, true);
+            duplexTurnClosed = true;
         });
         session.ReadyChanged += value => PostUi(() =>
         {
             if (session != duplex || epoch != duplexEpoch) return;
             live.SetDuplexActive(value);
+            if (!value) duplexTurnClosed = true;
         });
         _ = session.RunAsync();
     }
@@ -334,6 +569,7 @@ internal sealed class Controller : IDisposable
         duplexEpoch++;
         reply = duplexText = "";
         duplexSpoken = 0;
+        duplexTurnClosed = false;
         live.SetDuplexActive(false);
         old?.Dispose();
     }
@@ -341,6 +577,13 @@ internal sealed class Controller : IDisposable
     void AppendDuplexReply(string delta)
     {
         if (delta.Length == 0) return;
+        if (duplexTurnClosed)
+        {
+            duplexTurnClosed = false;
+            reply = "";
+            duplexText = "";
+            duplexSpoken = 0;
+        }
         reply += delta;
         duplexText += delta;
         if (reply.Length > 600) reply = reply[^600..];
@@ -375,7 +618,9 @@ internal sealed class Controller : IDisposable
         if (stopping || disposed) return;
         stopping = true;
         autoStart = false;
-        inputEpoch++;
+        restoreOverlayAfterInput = false;
+        restoreOverlaySawBusy = false;
+        Interlocked.Increment(ref inputEpoch);
         try
         {
             StandbyWake.Stop();
@@ -386,6 +631,9 @@ internal sealed class Controller : IDisposable
             voice.Pause();
             FeatherCursor.Restore();
             overlay.SetMic(MicState.Paused, false);
+            overlay.ClearLiveAction();
+            AnnotationBoard.I?.Clear();
+            if (!overlay.Visible && !overlay.IsDisposed && !overlay.Disposing) overlay.Show();
             heard = "";
             playbackLevel = 0;
             SetFeedback(message);
@@ -404,6 +652,99 @@ internal sealed class Controller : IDisposable
             Refresh();
         }
         finally { stopping = false; }
+    }
+
+    void OnStreamerModeChanged(bool value)
+    {
+        if (disposed) return;
+        wantsStreamer = value;
+        var cfg = FeatherConfig.Current;
+        if (cfg.EnableStreamerMode != value)
+        {
+            cfg.EnableStreamerMode = value;
+            FeatherConfig.Save(cfg);
+        }
+        if (value) StartStreamer(userToggle: true);
+        else StopStreamer();
+        Refresh();
+    }
+
+    void StartStreamer(bool userToggle)
+    {
+        var server = StreamerModeServer.I;
+        var pendingStop = streamerStopTask;
+        if (pendingStop != null && !pendingStop.IsCompleted)
+        {
+            // A background stop is still winding down; start as soon as it finishes instead of racing it.
+            _ = pendingStop.ContinueWith(_ => PostUi(() =>
+            {
+                if (disposed || !wantsStreamer) return;
+                StartStreamer(userToggle);
+            }), TaskScheduler.Default);
+            return;
+        }
+        try
+        {
+            var cfg = FeatherConfig.Current;
+            int port = cfg.StreamerModePort;
+            string envPort = Environment.GetEnvironmentVariable("FEATHER_STREAMER_PORT");
+            if (int.TryParse(envPort, out int parsedPort) && parsedPort >= 1024 && parsedPort <= 65535) port = parsedPort;
+            if (port < 1024 || port > 65535) port = 17845;
+            bool pixelate = cfg.StreamerPixelate ||
+                string.Equals(Environment.GetEnvironmentVariable("FEATHER_STREAMER_PIXELATE"), "1", StringComparison.OrdinalIgnoreCase);
+            server.Pixelate = pixelate;
+            if (!server.IsRunning)
+            {
+                if (!server.Start(port, pixelate))
+                {
+                    wantsStreamer = false;
+                    if (cfg.EnableStreamerMode) { cfg.EnableStreamerMode = false; FeatherConfig.Save(cfg); }
+                    Launcher.SetStreamerModeChecked(false);
+                    SetFeedback("Streamer feed unavailable on 127.0.0.1:" + port);
+                    Program.Log("StreamerMode start failed on port " + port);
+                    return;
+                }
+                Program.Log("StreamerMode URL: " + server.ViewerUrl);
+            }
+            int activePort = server.Port > 0 ? server.Port : port;
+            server.ShowPreviewWindow();
+            if (userToggle)
+            {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(server.ViewerUrl))
+                        System.Windows.Forms.Clipboard.SetText(server.ViewerUrl);
+                }
+                catch { }
+            }
+            SetFeedback("Clean Share ready (Discord/Zoom/Teams/OBS) + 127.0.0.1:" + activePort);
+        }
+        catch (Exception ex)
+        {
+            Program.Log("StreamerMode start error: " + ex.Message);
+            wantsStreamer = false;
+            var cfg = FeatherConfig.Current;
+            if (cfg.EnableStreamerMode) { cfg.EnableStreamerMode = false; FeatherConfig.Save(cfg); }
+            Launcher.SetStreamerModeChecked(false);
+            SetFeedback("Streamer feed unavailable");
+        }
+    }
+
+    void StopStreamer(bool background = true)
+    {
+        var server = StreamerModeServer.I;
+        if (!background)
+        {
+            try { server.Stop(); }
+            catch (Exception ex) { Program.Log("StreamerMode stop error: " + ex.Message); }
+            return;
+        }
+        // Stopping waits up to 1.5 s for a slow MJPEG client; never block the UI thread on a toggle.
+        streamerStopTask = Task.Run(() =>
+        {
+            try { server.Stop(); }
+            catch (Exception ex) { Program.Log("StreamerMode stop error: " + ex.Message); }
+        });
     }
 
     void Quit()
@@ -438,39 +779,67 @@ internal sealed class Controller : IDisposable
 
     async Task SubmitTargetedInputAsync(string text)
     {
-        long epoch = inputEpoch;
+        long epoch = Interlocked.Increment(ref inputEpoch);
+        Interlocked.Increment(ref targetedInputActive);
+        bool hidOverlay = false;
         try
         {
-            if (!await PrepareTargetForInput())
+            if (!await PrepareTargetForInput(epoch))
             {
-                RefuseTargetedInput();
+                if (!disposed && epoch == Interlocked.Read(ref inputEpoch)) RefuseTargetedInput();
                 return;
             }
-            if (disposed || epoch != inputEpoch) return;
+            if (disposed || epoch != Interlocked.Read(ref inputEpoch)) return;
             restoreOverlayAfterInput = true;
-            if (overlay.Visible) overlay.Hide();
+            restoreOverlaySawBusy = false;
+            restoreOverlayNotBeforeTick = Environment.TickCount64 + 450;
+            if (overlay.Visible) { overlay.Hide(); hidOverlay = true; }
             if (Launcher.Visible) Launcher.Hide();
             live.SubmitTyped(text);
+            if (Busy) restoreOverlaySawBusy = true;
         }
         catch (Exception ex)
         {
+            restoreOverlayAfterInput = false;
+            restoreOverlaySawBusy = false;
+            if (hidOverlay && !disposed && !stopping && !overlay.Visible)
+                PostUi(() => { if (!disposed && !stopping && !overlay.Visible) overlay.Show(); });
             string message = "Input command not run: " + ex.Message.Split('\n')[0];
             SetFeedback(message);
             overlay.Log(message, 0, false);
         }
+        finally
+        {
+            Interlocked.Decrement(ref targetedInputActive);
+        }
         Refresh();
     }
 
-    async Task<bool> PrepareTargetForInput()
+    async Task<bool> PrepareTargetForInput(long epoch)
     {
-        var target = targetWindow;
+        if (disposed) return false;
+        IntPtr current = GetForegroundWindow();
+        // Fail closed when a third-party privacy-shielded app (password manager, security dialog) is focused:
+        // never type into it. Feather's own launcher/widget are not a security surface, so a targeted command
+        // submitted from our own UI resumes the last non-Feather target window instead of being refused.
+        if (current != IntPtr.Zero && PrivacyAppPolicy.IsForegroundSensitive(current, includeSelf: false)) return false;
+        IntPtr target;
+        if (Actions.IsCandidateTargetWindow(current))
+        {
+            target = current;
+            targetWindow = current;
+        }
+        else target = targetWindow;
         if (!IsTargetWindow(target)) return false;
         if (IsIconic(target)) ShowWindow(target, RestoreWindow);
         if (GetForegroundWindow() != target) Actions.ForceForegroundWindow(target);
+        if (GetForegroundWindow() == target) return true;
         for (int i = 0; i < 8; i++)
         {
+            if (disposed || epoch != Interlocked.Read(ref inputEpoch)) return false;
+            await Task.Delay(15);
+            if (!IsTargetWindow(target)) return false;
             if (GetForegroundWindow() == target) return true;
-            await Task.Delay(25);
         }
         return false;
     }
@@ -487,15 +856,16 @@ internal sealed class Controller : IDisposable
     void TrackTargetWindow()
     {
         var foreground = GetForegroundWindow();
-        if (IsTargetWindow(foreground)) targetWindow = foreground;
-        if (targetWindow != IntPtr.Zero && !IsWindow(targetWindow)) targetWindow = IntPtr.Zero;
+        // Skip the per-tick process lookup when the tracked target is still the foreground window.
+        if (foreground != IntPtr.Zero && foreground != targetWindow && Actions.IsTrackableForegroundWindow(foreground)) targetWindow = foreground;
+        if (targetWindow != IntPtr.Zero && !IsTargetWindow(targetWindow)) targetWindow = IntPtr.Zero;
     }
 
     static bool IsTargetWindow(IntPtr window)
     {
         if (window == IntPtr.Zero || !IsWindow(window)) return false;
         GetWindowThreadProcessId(window, out uint pid);
-        return pid != Environment.ProcessId;
+        return pid != 0 && pid != Environment.ProcessId;
     }
 
     static string StripLeadingControl(string text)
@@ -592,6 +962,23 @@ internal sealed class Controller : IDisposable
         FeatherCursor.SetActive(controlling, brain.SpeedMode);
     }
 
+    void OnLocalWatcherStateChanged() => PostUi(SyncOverlayActivity);
+
+    void OnLiveStateChanged() => PostUi(() => { SyncOverlayActivity(); Refresh(); });
+
+    void SyncOverlayActivity()
+    {
+        if (disposed) return;
+        bool busy = Busy;
+        bool speaking = voice.Speaking;
+        string watch = LocalWatcher.IsWatching ? LocalWatcher.ActiveLabel ?? "" : "";
+        if (busy == lastActivityBusy && speaking == lastActivitySpeaking && watch == lastActivityWatch) return;
+        lastActivityBusy = busy;
+        lastActivitySpeaking = speaking;
+        lastActivityWatch = watch;
+        overlay.NotifyActivityChanged();
+    }
+
     long lastReminderCheck;
 
     void CheckReminders()
@@ -611,22 +998,126 @@ internal sealed class Controller : IDisposable
         }
     }
 
-    void PostUi(Action action)
+    void HandlePhysicalUserInput()
     {
-        if (disposed || Launcher.IsDisposed || Launcher.Disposing) return;
+        Interlocked.Increment(ref inputEpoch);
+        try { duplex?.Interrupt(); } catch (ObjectDisposedException) { }
+        if (duplex != null) { duplexTurnClosed = true; duplexSpoken = duplexText.Length; }
+        // Hide Feather's companion cursor AND restore the OS cursor in the same moment so two cursors never appear together.
+        FeatherCursor.Restore();
+        if (disposed) return;
+        bool activeWork = Busy || AgentLoop.IsRunning || Volatile.Read(ref targetedInputActive) > 0;
+        if (activeWork || voice.Speaking)
+        {
+            if (activeWork)
+            {
+                if (!string.IsNullOrWhiteSpace(brain.CurrentTask)) PausePolicy.Save(brain.CurrentTask);
+                Program.Log("physical user input interrupted active work");
+            }
+            brain.Interrupt();
+        }
+        SyncOverlayActivity();
+    }
+
+    // Runs on the WH_KEYBOARD_LL hook thread (the UI thread). It must only read flags and queue work:
+    // any blocking call here risks LowLevelHooksTimeout, after which Windows silently removes the hook.
+    void OnSingleEscape()
+    {
+        if (disposed) return;
+        // Idle single-Esc is left alone so normal app Esc presses (exiting fullscreen video, dialogs) still work.
+        if (!Busy && !AgentLoop.IsRunning && Volatile.Read(ref targetedInputActive) == 0 && !voice.Speaking) return;
+        Program.Log("EscHook single-Esc while active");
+        ThreadPool.UnsafeQueueUserWorkItem(_ => CancelWorkFromEscape("EscHook single-Esc interrupted active work"), null);
+    }
+
+    void OnDoubleEscape()
+    {
+        if (disposed) return;
+        Program.Log("EscHook double-Esc emergency stop");
+        // 1) Cancel active agent work immediately on a worker thread; independent of any window handle or UI pump.
+        ThreadPool.UnsafeQueueUserWorkItem(_ => CancelWorkFromEscape("EscHook double-Esc canceled active work"), null);
+        // 2) Queue the full Stop() to the UI thread; BeginInvoke never blocks the hook callback.
+        PostEmergencyUi(() =>
+        {
+            if (disposed) return;
+            Program.Log("EscHook double-Esc Stop() running on UI thread");
+            try { Stop(); }
+            catch (Exception ex) { Program.Log("EscHook double-Esc Stop error: " + ex.Message); }
+        });
+    }
+
+    void CancelWorkFromEscape(string reason)
+    {
+        if (disposed) return;
         try
         {
-            if (!Launcher.IsHandleCreated) Launcher.CreateControl();
-            if (Launcher.InvokeRequired) Launcher.BeginInvoke(action);
-            else action();
+            bool activeWork = Busy || AgentLoop.IsRunning || Volatile.Read(ref targetedInputActive) > 0;
+            if (!activeWork && !voice.Speaking) return;
+            Interlocked.Increment(ref inputEpoch);
+            if (activeWork && !string.IsNullOrWhiteSpace(brain.CurrentTask)) PausePolicy.Save(brain.CurrentTask);
+            try { duplex?.Interrupt(); } catch (ObjectDisposedException) { }
+            brain.Interrupt();
+            Program.Log(reason);
+            PostEmergencyUi(() => { if (disposed) return; duplexTurnClosed = true; duplexSpoken = duplexText.Length; SyncOverlayActivity(); });
         }
+        catch (Exception ex) { Program.Log("EscHook cancel error: " + ex.Message); }
+    }
+
+    // UI dispatch for the emergency stop: overlay first, then launcher, then the captured WinForms context.
+    // Always asynchronous so Stop() can never execute inside the low-level hook callback.
+    void PostEmergencyUi(Action action)
+    {
+        if (disposed) return;
+        if (BeginPost(overlay, action)) return;
+        if (BeginPost(Launcher, action)) return;
+        var context = uiContext;
+        if (context != null)
+        {
+            try
+            {
+                context.Post(_ => { if (!disposed) action(); }, null);
+                Program.Log("EscHook UI dispatch via SynchronizationContext");
+                return;
+            }
+            catch (InvalidOperationException) { }
+        }
+        Program.Log("EscHook UI dispatch unavailable: no overlay/launcher handle or UI context");
+    }
+
+    static bool BeginPost(System.Windows.Forms.Control control, Action action)
+    {
+        if (control == null || control.IsDisposed || control.Disposing || !control.IsHandleCreated) return false;
+        try { control.BeginInvoke(action); return true; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    void PostUi(Action action)
+    {
+        if (disposed) return;
+        if (TryPostTo(Launcher, action)) return;
+        if (TryPostTo(overlay, action)) return;
+        var context = uiContext;
+        if (context == null) return;
+        try { context.Post(_ => { if (!disposed) action(); }, null); }
         catch (InvalidOperationException) { }
+    }
+
+    static bool TryPostTo(System.Windows.Forms.Control control, Action action)
+    {
+        if (control == null || control.IsDisposed || control.Disposing || !control.IsHandleCreated) return false;
+        try
+        {
+            if (control.InvokeRequired) control.BeginInvoke(action);
+            else action();
+            return true;
+        }
+        catch (InvalidOperationException) { return false; }
     }
 
     void SetFeedback(string message)
     {
-        feedback = message;
-        feedbackAt = Environment.TickCount64;
+        feedback = message ?? "";
+        Interlocked.Exchange(ref feedbackAt, Environment.TickCount64);
     }
 
     static string Clip(string text, int width) =>
@@ -635,10 +1126,18 @@ internal sealed class Controller : IDisposable
     void Refresh()
     {
         if (disposed) return;
-        if (restoreOverlayAfterInput && !Busy)
+        SyncOverlayActivity();
+        SyncMenu();
+        if (restoreOverlayAfterInput)
         {
-            restoreOverlayAfterInput = false;
-            if (!overlay.Visible) overlay.Show();
+            bool busyNow = Busy;
+            if (busyNow) restoreOverlaySawBusy = true;
+            if (!busyNow && (restoreOverlaySawBusy || Environment.TickCount64 >= restoreOverlayNotBeforeTick))
+            {
+                restoreOverlayAfterInput = false;
+                restoreOverlaySawBusy = false;
+                if (!stopping && !overlay.Visible) overlay.Show();
+            }
         }
         if (duplex != null && duplexText.Length > duplexSpoken &&
             Environment.TickCount64 - duplexReplyAt > 650)
@@ -646,6 +1145,8 @@ internal sealed class Controller : IDisposable
         if (!Launcher.Visible) return;
 
         string status = duplex == null ? live.Status : duplex.Ready ? "Duplex live" : "Connecting to MiniCPM-o";
+        string telemetry = live.LiveTelemetrySummary;
+        if (telemetry.Length > 0) status += " · " + telemetry;
         if (playback && voice.Listening)
         {
             status += " · computer audio " + playbackLevel + "%";
@@ -653,13 +1154,14 @@ internal sealed class Controller : IDisposable
             if (context.Length > 0) status += " · \"" + Clip(context, 42) + "\"";
         }
 
+        string feedbackNow = feedback ?? "";
         long answerAt = live.Answer.Length > 0 ? live.AnswerAt : 0;
         long duplexAt = reply.Length > 0 ? duplexReplyAt : 0;
-        long noteAt = feedback.Length > 0 ? feedbackAt : 0;
+        long noteAt = feedbackNow.Length > 0 ? Interlocked.Read(ref feedbackAt) : 0;
         string text;
         if (answerAt >= duplexAt && answerAt >= noteAt && answerAt > 0) text = live.Answer;
         else if (duplexAt >= noteAt && duplexAt > 0) text = reply;
-        else text = feedback;
+        else text = feedbackNow;
 
         Launcher.Update(new UiState(voice.Listening, voice.Listening ? MicState.Listening : MicState.Paused,
             brain.SpeedMode, Busy, voice.Speaking, screen, playback, speak, voice.Status, Model.Status,
@@ -676,6 +1178,8 @@ internal sealed class Controller : IDisposable
             PostUi(() =>
             {
                 if (voice.Listening) { pausedBySystem = true; Stop("Paused (locked)", armStandby: false); }
+                else if (autoStart) { pausedBySystem = true; Stop("", armStandby: false); }
+                else if (Busy || voice.Speaking) Stop("", armStandby: false);
             });
         }
         else if (e.Reason is Microsoft.Win32.SessionSwitchReason.SessionUnlock or Microsoft.Win32.SessionSwitchReason.ConsoleConnect)
@@ -691,7 +1195,12 @@ internal sealed class Controller : IDisposable
     {
         if (disposed) return;
         if (e.Mode == Microsoft.Win32.PowerModes.Suspend)
-            PostUi(() => { if (voice.Listening) { pausedBySystem = true; Stop("Paused (sleep)", armStandby: false); } });
+            PostUi(() =>
+            {
+                if (voice.Listening) { pausedBySystem = true; Stop("Paused (sleep)", armStandby: false); }
+                else if (autoStart) { pausedBySystem = true; Stop("", armStandby: false); }
+                else if (Busy || voice.Speaking) Stop("", armStandby: false);
+            });
         else if (e.Mode == Microsoft.Win32.PowerModes.Resume)
             PostUi(() => { if (pausedBySystem && !disposed && !voice.Listening && !stopping) { pausedBySystem = false; StartListening(); } });
     }
@@ -700,20 +1209,33 @@ internal sealed class Controller : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        try { menu?.Dispose(); } catch { }
+        menu = null;
+        menuCallbacks = null;
         try
         {
             Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
             Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         }
         catch { }
-        inputEpoch++;
+        Interlocked.Increment(ref inputEpoch);
         lifetime.Cancel();
         ui.Dispose();
         interrupt.Dispose();
+        LocalWatcher.StateChanged -= OnLocalWatcherStateChanged;
+        live.StateChanged -= OnLiveStateChanged;
+        Launcher.StreamerModeChanged -= OnStreamerModeChanged;
+        StopStreamer(background: false);
+        SpeculativeCache.StopForegroundWatcher();
+        Actions.StopForegroundTracker();
+        StandbyWake.Stop();
         var oldDuplex = duplex;
         duplex = null;
         duplexEpoch++;
         oldDuplex?.Dispose();
+        // Stop audio capture before disposing live/brain so late callbacks never hit disposed targets.
+        voice.AudioLevel -= overlay.SetLevel;
+        voice.Dispose();
         live.Dispose();
         brain.StopAll();
         DexterClient.Shutdown();
@@ -723,8 +1245,6 @@ internal sealed class Controller : IDisposable
         SwoopletClient.Shutdown();
         EchoVisionClient.Shutdown();
         WhisperServer.Shutdown();
-        StandbyWake.Stop();
-        voice.Dispose();
         DxgiCapture.Shutdown();
         try { CdpBrowserClient.Shared.Dispose(); } catch { }
         FeatherCursor.Dispose();

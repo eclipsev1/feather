@@ -1,6 +1,9 @@
 ﻿#nullable enable
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Lightning.Earlybird;
 
@@ -37,20 +40,49 @@ public static partial class EarlybirdMath
         {
             return;
         }
+        if (dst.Length < n)
+        {
+            throw new ArgumentException("Destination span is shorter than the frame.", nameof(dst));
+        }
 
         fixed (float* srcPtr = frame)
         fixed (float* dstPtr = dst)
         {
             float invN = 1.0f / n;
             float mean = SumPtr(srcPtr, n) * invN;
-            float sqSum = 0.0f;
-            for (int i = 0; i < n; i++)
+            if (!float.IsFinite(mean))
             {
-                float d = srcPtr[i] - mean;
-                dstPtr[i] = d;
-                sqSum += d * d;
+                dst.Slice(0, n).Clear();
+                return;
+            }
+            float sqSum = 0.0f;
+            {
+                int i = 0;
+                if (Fma.IsSupported && Avx.IsSupported)
+                {
+                    Vector256<float> vMean = Vector256.Create(mean);
+                    Vector256<float> vSq = Vector256<float>.Zero;
+                    for (; i + 8 <= n; i += 8)
+                    {
+                        Vector256<float> d = Avx.Subtract(Avx.LoadVector256(srcPtr + i), vMean);
+                        Avx.Store(dstPtr + i, d);
+                        vSq = Fma.MultiplyAdd(d, d, vSq);
+                    }
+                    sqSum = Vector256.Sum(vSq);
+                }
+                for (; i < n; i++)
+                {
+                    float d = srcPtr[i] - mean;
+                    dstPtr[i] = d;
+                    sqSum += d * d;
+                }
             }
 
+            if (!float.IsFinite(sqSum))
+            {
+                dst.Slice(0, n).Clear();
+                return;
+            }
             float invRms = 1.0f / MathF.Sqrt(sqSum * invN + eps);
             for (int i = 0; i < n; i++)
             {
@@ -74,6 +106,11 @@ public static partial class EarlybirdMath
         {
             return;
         }
+        long needed = (long)numFrames * frameLen;
+        if (frames.Length < needed || dst.Length < needed)
+        {
+            throw new ArgumentException("Frame or destination span is too short for the requested frame count.");
+        }
 
         float invF = 1.0f / frameLen;
         fixed (float* xBase = frames)
@@ -86,15 +123,45 @@ public static partial class EarlybirdMath
                 float* fRow = fBase + rowOff;
 
                 float mean = SumPtr(xRow, frameLen) * invF;
-                float sqSum = 0.0f;
-                for (int j = 0; j < frameLen; j++)
+                if (!float.IsFinite(mean))
                 {
-                    float d = xRow[j] - mean;
-                    fRow[j] = d;
-                    sqSum += d * d;
+                    dst.Slice(rowOff, frameLen).Clear();
+                    continue;
+                }
+                float sqSum = 0.0f;
+                {
+                    int j = 0;
+                    if (Fma.IsSupported && Avx.IsSupported)
+                    {
+                        Vector256<float> vMean = Vector256.Create(mean);
+                        Vector256<float> vSq = Vector256<float>.Zero;
+                        for (; j + 8 <= frameLen; j += 8)
+                        {
+                            Vector256<float> d = Avx.Subtract(Avx.LoadVector256(xRow + j), vMean);
+                            Avx.Store(fRow + j, d);
+                            vSq = Fma.MultiplyAdd(d, d, vSq);
+                        }
+                        sqSum = Vector256.Sum(vSq);
+                    }
+                    for (; j < frameLen; j++)
+                    {
+                        float d = xRow[j] - mean;
+                        fRow[j] = d;
+                        sqSum += d * d;
+                    }
                 }
 
+                if (!float.IsFinite(sqSum))
+                {
+                    dst.Slice(rowOff, frameLen).Clear();
+                    continue;
+                }
                 float scale = compK / MathF.Sqrt(sqSum * invF + eps);
+                if (!float.IsFinite(scale))
+                {
+                    dst.Slice(rowOff, frameLen).Clear();
+                    continue;
+                }
                 for (int j = 0; j < frameLen; j++)
                 {
                     fRow[j] = MathF.Asinh(fRow[j] * scale);
@@ -120,6 +187,10 @@ public static partial class EarlybirdMath
         {
             return Array.Empty<float>();
         }
+        if (x.Length < (long)rows * dim || weight.Length < dim)
+        {
+            throw new ArgumentException("Input or weight span is too short for the requested LayerNorm shape.");
+        }
 
         var output = new float[rows * dim];
         float invDim = 1.0f / dim;
@@ -137,6 +208,11 @@ public static partial class EarlybirdMath
                 float* oRow = oBase + rowOff;
 
                 float mean = SumPtr(xRow, dim) * invDim;
+                if (!float.IsFinite(mean))
+                {
+                    for (int k = 0; k < dim; k++) oRow[k] = 0.0f;
+                    continue;
+                }
                 float varSum = 0.0f;
                 int j = 0;
                 var vMean = new Vector<float>(mean);
@@ -157,6 +233,11 @@ public static partial class EarlybirdMath
                 }
 
                 float invStd = 1.0f / MathF.Sqrt(varSum * invDim + eps);
+                if (!float.IsFinite(invStd) || invStd <= 0.0f)
+                {
+                    for (int k = 0; k < dim; k++) oRow[k] = 0.0f;
+                    continue;
+                }
                 var vInvStd = new Vector<float>(invStd);
 
                 j = 0;
@@ -212,8 +293,12 @@ public static partial class EarlybirdMath
         {
             return Array.Empty<float>();
         }
-
         int stride = half * 2;
+        if (up.Length < (long)rows * stride)
+        {
+            throw new ArgumentException("Input span is too short for the requested gated SiLU shape.", nameof(up));
+        }
+
         var output = new float[rows * half];
 
         fixed (float* upBase = up)
@@ -227,8 +312,14 @@ public static partial class EarlybirdMath
                 for (int j = 0; j < half; j++)
                 {
                     float g = gatePtr[j];
+                    float val = valPtr[j];
+                    if (!float.IsFinite(g) || !float.IsFinite(val) || g <= -88.0f)
+                    {
+                        dstPtr[j] = 0.0f;
+                        continue;
+                    }
                     float denom = 1.0f + MathF.Exp(-g);
-                    dstPtr[j] = (valPtr[j] * g) / denom;
+                    dstPtr[j] = (val * g) / denom;
                 }
             }
         }
@@ -245,6 +336,11 @@ public static partial class EarlybirdMath
         for (int i = 0; i < x.Length; i++)
         {
             float v = x[i];
+            if (!float.IsFinite(v))
+            {
+                x[i] = 0.0f;
+                continue;
+            }
             x[i] = 0.5f * v * (1.0f + ErfF(v * InvSqrt2));
         }
     }
@@ -293,7 +389,8 @@ public static partial class EarlybirdMath
         for (int i = 0; i < x.Length; i++)
         {
             float v = x[i];
-            x[i] = v / (1.0f + MathF.Exp(-v));
+            if (!float.IsFinite(v)) { x[i] = 0.0f; continue; }
+            x[i] = v <= -88.0f ? 0.0f : v / (1.0f + MathF.Exp(-v));
         }
     }
 
@@ -310,27 +407,44 @@ public static partial class EarlybirdMath
 
         fixed (float* ptr = scores)
         {
-            float maxVal = ptr[0];
-            for (int i = 1; i < n; i++)
+            float maxVal = float.NegativeInfinity;
+            for (int i = 0; i < n; i++)
             {
-                if (ptr[i] > maxVal)
+                float v = ptr[i];
+                if (float.IsFinite(v) && v > maxVal)
                 {
-                    maxVal = ptr[i];
+                    maxVal = v;
                 }
+            }
+
+            if (!float.IsFinite(maxVal))
+            {
+                for (int i = 0; i < n; i++) ptr[i] = 0.0f;
+                return;
             }
 
             float sumExp = 0.0f;
             for (int i = 0; i < n; i++)
             {
-                float e = MathF.Exp(ptr[i] - maxVal);
+                float v = ptr[i];
+                float e = float.IsFinite(v) ? MathF.Exp(v - maxVal) : 0.0f;
                 ptr[i] = e;
                 sumExp += e;
             }
 
             float invSum = 1.0f / MathF.Max(sumExp, 1e-12f);
-            for (int i = 0; i < n; i++)
+            int iScale = 0;
+            if (Avx.IsSupported)
             {
-                ptr[i] *= invSum;
+                Vector256<float> vInv = Vector256.Create(invSum);
+                for (; iScale + 8 <= n; iScale += 8)
+                {
+                    Avx.Store(ptr + iScale, Avx.Multiply(Avx.LoadVector256(ptr + iScale), vInv));
+                }
+            }
+            for (; iScale < n; iScale++)
+            {
+                ptr[iScale] *= invSum;
             }
         }
     }
@@ -347,6 +461,8 @@ public static partial class EarlybirdMath
         ReadOnlySpan<float> cosRow,
         ReadOnlySpan<float> sinRow)
     {
+        if (rotaryPairs <= 0 || offset < 0 || offset + (rotaryPairs << 1) > vec.Length ||
+            cosRow.Length < rotaryPairs || sinRow.Length < rotaryPairs) return;
         for (int k = 0; k < rotaryPairs; k++)
         {
             int i0 = offset + (k << 1);
@@ -369,11 +485,12 @@ public static partial class EarlybirdMath
         int vocabSize,
         EarlybirdWorkspace? workspace = null)
     {
-        if (vocabSize <= 0)
+        if (vocabSize <= 0 || rowOffset < 0 || rowOffset > logits.Length - vocabSize)
         {
             return (0, 1.0f);
         }
 
+        _ = workspace;
         int bestIdx = 0;
         float maxVal;
         float sumExp = 0.0f;
@@ -381,38 +498,44 @@ public static partial class EarlybirdMath
         fixed (float* basePtr = logits)
         {
             float* lPtr = basePtr + rowOffset;
-            maxVal = lPtr[0];
-            for (int i = 1; i < vocabSize; i++)
+            maxVal = float.NegativeInfinity;
+            for (int i = 0; i < vocabSize; i++)
             {
                 float v = lPtr[i];
-                if (v > maxVal)
+                if (float.IsFinite(v) && v > maxVal)
                 {
                     maxVal = v;
                     bestIdx = i;
                 }
             }
 
-            if (workspace is not null)
+            if (!float.IsFinite(maxVal))
             {
-                workspace.EnsureExpCapacity(vocabSize);
-                fixed (float* ePtr = workspace.ExpBuf)
-                {
-                    for (int i = 0; i < vocabSize; i++)
-                    {
-                        float e = MathF.Exp(lPtr[i] - maxVal);
-                        ePtr[i] = e;
-                    }
+                return (0, 0.0f);
+            }
 
-                    sumExp = SumPtr(ePtr, vocabSize);
-                }
-            }
-            else
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            int iExp = 0;
+            for (; iExp + 3 < vocabSize; iExp += 4)
             {
-                for (int i = 0; i < vocabSize; i++)
-                {
-                    sumExp += MathF.Exp(lPtr[i] - maxVal);
-                }
+                float v0 = lPtr[iExp], v1 = lPtr[iExp + 1], v2 = lPtr[iExp + 2], v3 = lPtr[iExp + 3];
+                if (float.IsFinite(v0)) s0 += MathF.Exp(v0 - maxVal);
+                if (float.IsFinite(v1)) s1 += MathF.Exp(v1 - maxVal);
+                if (float.IsFinite(v2)) s2 += MathF.Exp(v2 - maxVal);
+                if (float.IsFinite(v3)) s3 += MathF.Exp(v3 - maxVal);
             }
+
+            sumExp = (s0 + s1) + (s2 + s3);
+            for (; iExp < vocabSize; iExp++)
+            {
+                float v = lPtr[iExp];
+                if (float.IsFinite(v)) sumExp += MathF.Exp(v - maxVal);
+            }
+        }
+
+        if (!float.IsFinite(sumExp) || sumExp <= 0.0f)
+        {
+            return (bestIdx, 0.0f);
         }
 
         float prob = 1.0f / MathF.Max(sumExp, 1e-12f);
@@ -442,7 +565,7 @@ public static partial class EarlybirdMath
     /// </summary>
     public static unsafe void Add(ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> dst)
     {
-        int n = dst.Length;
+        int n = Math.Min(dst.Length, Math.Min(a.Length, b.Length));
         if (n == 0)
         {
             return;
@@ -485,53 +608,87 @@ public static partial class EarlybirdMath
         EarlybirdWorkspace? workspace = null)
     {
         _ = outCh;
+        long bufElemsLong = (long)bufLen * inCh;
+        long newElemsLong = (long)newLen * inCh;
+        long xLenLong = (long)bufLen + newLen;
+        if (inCh <= 0 || outCh <= 0 || kernel <= 0 || stride <= 0 || bufLen < 0 || newLen < 0 || nSeen < 0 ||
+            bufElemsLong > buf.Length || newElemsLong > newData.Length ||
+            xLenLong > int.MaxValue || bufElemsLong + newElemsLong > int.MaxValue ||
+            (long)nSeen + newLen > int.MaxValue)
+        {
+            return (Array.Empty<float>(), 0, Math.Max(0, nSeen), Array.Empty<float>(), 0);
+        }
         int total = nSeen + newLen;
-        int xLen = bufLen + newLen;
-        int bufElems = bufLen * inCh;
-        int newElems = newLen * inCh;
-        var x = new float[xLen * inCh];
-        if (bufElems > 0)
+        int xLen = (int)xLenLong;
+        int bufElems = (int)bufElemsLong;
+        int newElems = (int)newElemsLong;
+        int xElems = bufElems + newElems;
+        float[] x = xElems > 0 ? ArrayPool<float>.Shared.Rent(xElems) : Array.Empty<float>();
+        float[]? im2col = null;
+        try
         {
-            buf.Slice(0, bufElems).CopyTo(x.AsSpan(0, bufElems));
-        }
+            if (bufElems > 0)
+            {
+                buf.Slice(0, bufElems).CopyTo(x.AsSpan(0, bufElems));
+            }
 
-        if (newElems > 0)
+            if (newElems > 0)
+            {
+                newData.Slice(0, newElems).CopyTo(x.AsSpan(bufElems, newElems));
+            }
+
+            int first = total - xLen;
+            int i0 = (nSeen + stride - 1) / stride;
+            int i1 = total > 0 ? ((total - 1) / stride + 1) : 0;
+            if (i1 <= i0)
+            {
+                float[] held = xElems > 0 ? new float[xElems] : Array.Empty<float>();
+                if (xElems > 0)
+                {
+                    Array.Copy(x, held, xElems);
+                }
+                return (held, xLen, total, Array.Empty<float>(), 0);
+            }
+
+            int outLen = i1 - i0;
+            int colWidth = inCh * kernel;
+            int im2colElems = outLen * colWidth;
+            im2col = ArrayPool<float>.Shared.Rent(im2colElems);
+            Array.Clear(im2col, 0, im2colElems);
+
+            BuildCausalIm2Col(x, im2col, inCh, kernel, stride, first, total, i0, outLen, colWidth);
+
+            float[] y = LinearPacked(im2col, outLen, colWidth, weight, bias, workspace);
+
+            int keepGlobal = stride * i1 - (kernel - 1);
+            int keepRel = Math.Max(0, keepGlobal - first);
+            int nextLen = Math.Max(0, xLen - keepRel);
+            float[] nextBuf;
+            if (nextLen > 0)
+            {
+                int nextElems = nextLen * inCh;
+                nextBuf = new float[nextElems];
+                Array.Copy(x, keepRel * inCh, nextBuf, 0, nextElems);
+            }
+            else
+            {
+                nextBuf = Array.Empty<float>();
+            }
+
+            return (nextBuf, nextLen, total, y, outLen);
+        }
+        finally
         {
-            newData.Slice(0, newElems).CopyTo(x.AsSpan(bufElems, newElems));
+            if (im2col is not null)
+            {
+                ArrayPool<float>.Shared.Return(im2col);
+            }
+
+            if (xElems > 0)
+            {
+                ArrayPool<float>.Shared.Return(x);
+            }
         }
-
-        int first = total - xLen;
-        int i0 = (nSeen + stride - 1) / stride;
-        int i1 = total > 0 ? ((total - 1) / stride + 1) : 0;
-        if (i1 <= i0)
-        {
-            return (x, xLen, total, Array.Empty<float>(), 0);
-        }
-
-        int outLen = i1 - i0;
-        int colWidth = inCh * kernel;
-        var im2col = new float[outLen * colWidth];
-
-        BuildCausalIm2Col(x, im2col, inCh, kernel, stride, first, total, i0, outLen, colWidth);
-
-        float[] y = LinearPacked(im2col, outLen, colWidth, weight, bias, workspace);
-
-        int keepGlobal = stride * i1 - (kernel - 1);
-        int keepRel = Math.Max(0, keepGlobal - first);
-        int nextLen = Math.Max(0, xLen - keepRel);
-        float[] nextBuf;
-        if (nextLen > 0)
-        {
-            int nextElems = nextLen * inCh;
-            nextBuf = new float[nextElems];
-            Array.Copy(x, keepRel * inCh, nextBuf, 0, nextElems);
-        }
-        else
-        {
-            nextBuf = Array.Empty<float>();
-        }
-
-        return (nextBuf, nextLen, total, y, outLen);
     }
 
     private static unsafe void BuildCausalIm2Col(

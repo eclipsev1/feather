@@ -87,7 +87,7 @@ public class LayerWindow : Form
     internal void SetAlpha(byte opacity)
     {
         ThrowIfDisposed();
-        if (!hasFrame || surface == null || !IsHandleCreated) return;
+        if (!hasFrame || surface == null || !IsHandleCreated || opacity == alpha) return;
         PushFrame(frameBounds, opacity);
         alpha = opacity;
     }
@@ -160,7 +160,11 @@ public class LayerWindow : Form
 
         if (!UpdateLayeredWindow(Handle, IntPtr.Zero, ref destination, ref size,
                 target.DeviceContext, ref source, 0, ref blend, ULW_ALPHA))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+        {
+            int err = Marshal.GetLastWin32Error();
+            if ((err is 1400 or 87) && (IsDisposed || Disposing || !IsHandleCreated)) return;
+            throw new Win32Exception(err);
+        }
     }
 
     static void ResetGraphics(Graphics g)
@@ -180,6 +184,34 @@ public class LayerWindow : Form
     void ThrowIfDisposed()
     {
         if (IsDisposed || Disposing) throw new ObjectDisposedException(nameof(LayerWindow));
+    }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("shcore.dll")]
+    static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    /// <summary>Returns the effective DPI scale (96 = 1.0) of the monitor containing the physical point, or 0 when unavailable.</summary>
+    internal static float DpiScaleAt(float x, float y)
+    {
+        if (!float.IsFinite(x) || !float.IsFinite(y)) return 0f;
+        try
+        {
+            IntPtr mon = MonitorFromPoint(new POINT { X = RoundToInt(x), Y = RoundToInt(y) }, 2);
+            if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out uint dpiX, out _) == 0 && dpiX > 0)
+                return Math.Clamp(dpiX / 96f, 0.5f, 4f);
+        }
+        catch { }
+        return 0f;
+    }
+
+    static int RoundToInt(float value)
+    {
+        double rounded = Math.Round((double)value);
+        if (rounded <= int.MinValue) return int.MinValue;
+        if (rounded >= int.MaxValue) return int.MaxValue;
+        return (int)rounded;
     }
 
     sealed class LayeredSurface : IDisposable

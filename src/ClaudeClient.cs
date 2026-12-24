@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -102,8 +101,30 @@ internal static class ClaudeClient
         return sb.ToString();
     }
 
-    static string QuoteArg(string value) =>
-        "\"" + (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", " ").Replace("\n", " ") + "\"";
+    static string QuoteArg(string value)
+    {
+        string s = (value ?? "").Replace("\r", " ").Replace("\n", " ");
+        var sb = new StringBuilder(s.Length + 2);
+        sb.Append('"');
+        int backslashes = 0;
+        foreach (char ch in s)
+        {
+            if (ch == '\\') { backslashes++; continue; }
+            if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1).Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0) { sb.Append('\\', backslashes); backslashes = 0; }
+                sb.Append(ch);
+            }
+        }
+        if (backslashes > 0) sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
 
     internal static string BuildUserMessageJson(string user, byte[] jpeg)
     {
@@ -142,9 +163,9 @@ internal static class ClaudeClient
             var root = doc.RootElement;
             if (!root.TryGetProperty("type", out var tEl)) return false;
             string typ = tEl.GetString() ?? "";
-            if (typ == "stream_event" && root.TryGetProperty("event", out var ev) &&
+            if (typ == "stream_event" && root.TryGetProperty("event", out var ev) && ev.ValueKind == JsonValueKind.Object &&
                 ev.TryGetProperty("type", out var et) && et.GetString() == "content_block_delta" &&
-                ev.TryGetProperty("delta", out var d) &&
+                ev.TryGetProperty("delta", out var d) && d.ValueKind == JsonValueKind.Object &&
                 d.TryGetProperty("type", out var dt) && dt.GetString() == "text_delta" &&
                 d.TryGetProperty("text", out var tx) && tx.ValueKind == JsonValueKind.String)
             {
@@ -169,7 +190,12 @@ internal static class ClaudeClient
         lock (ProcGate) KillLocked();
     }
 
-    internal static void Shutdown() => ResetSession();
+    internal static void Shutdown()
+    {
+        bool got = TurnGate.Wait(1500);
+        try { ResetSession(); }
+        finally { if (got) TurnGate.Release(); }
+    }
 
     internal static Task PrewarmAsync(CancellationToken ct = default)
     {
@@ -204,12 +230,15 @@ internal static class ClaudeClient
         string effort = Effort;
 
         bool acquired = false;
+        var sw = Stopwatch.StartNew();
+        var sb = new StringBuilder();
+        double ttftMs = -1;
         try
         {
             acquired = await TurnGate.WaitAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
             if (!acquired) return ("", 0);
 
-            var sw = Stopwatch.StartNew();
+            sw.Restart();
             bool reused = EnsureProcess(exe, effectiveSystem, model, effort);
             string payload = BuildUserMessageJson(user, jpeg);
             StreamWriter w;
@@ -221,20 +250,21 @@ internal static class ClaudeClient
             }
             if (w == null || r == null) return ("", 0);
 
-            await w.WriteLineAsync(payload.AsMemory(), ct).ConfigureAwait(false);
-            await w.FlushAsync(ct).ConfigureAwait(false);
-
-            var sb = new StringBuilder();
-            double ttftMs = -1;
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadlineCts.CancelAfter(TimeSpan.FromSeconds(30));
 
-            while (!deadlineCts.IsCancellationRequested)
+            await w.WriteLineAsync(payload.AsMemory(), deadlineCts.Token).ConfigureAwait(false);
+            await w.FlushAsync(deadlineCts.Token).ConfigureAwait(false);
+
+            while (true)
             {
+                ct.ThrowIfCancellationRequested();
+                if (deadlineCts.IsCancellationRequested) break;
                 string line = await r.ReadLineAsync(deadlineCts.Token).ConfigureAwait(false);
                 if (line == null)
                 {
                     ResetSession();
+                    Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 10_000);
                     return ("", 0);
                 }
                 if (!TryParseEvent(line, out string delta, out bool isResult, out bool isError, out string resText))
@@ -243,7 +273,7 @@ internal static class ClaudeClient
                 {
                     if (ttftMs < 0) ttftMs = sw.Elapsed.TotalMilliseconds;
                     sb.Append(delta);
-                    onDelta?.Invoke(delta);
+                    EmitDelta(onDelta, delta);
                 }
                 if (isResult)
                 {
@@ -258,6 +288,11 @@ internal static class ClaudeClient
                         }
                         else
                         {
+                            long cd = (resText.Contains("rate", StringComparison.OrdinalIgnoreCase) ||
+                                       resText.Contains("quota", StringComparison.OrdinalIgnoreCase) ||
+                                       resText.Contains("429", StringComparison.OrdinalIgnoreCase) ||
+                                       resText.Contains("overload", StringComparison.OrdinalIgnoreCase)) ? 15_000 : 10_000;
+                            Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + cd);
                             Program.Log("claude planner error: " + Clip(resText, 180));
                         }
                         return ("", 0);
@@ -274,12 +309,34 @@ internal static class ClaudeClient
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            ResetSession();
+            // Only tear down the CLI process if this turn actually owned it; a waiter canceled
+            // before acquiring TurnGate must not kill another turn's in-flight subprocess.
+            if (acquired) ResetSession();
             throw;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            if (acquired) ResetSession();
+            string partial = sb.ToString().Trim();
+            if (partial.Length > 0)
+            {
+                Program.Log($"claude planner timeout partial ({model}, chars={partial.Length}, total={sw.Elapsed.TotalMilliseconds:0} ms)");
+                return (partial, sw.Elapsed.TotalMilliseconds);
+            }
+            Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 5_000);
+            Program.Log("claude planner timeout");
+            return ("", 0);
         }
         catch (Exception ex)
         {
-            ResetSession();
+            if (acquired) ResetSession();
+            string partial = sb.ToString().Trim();
+            if (partial.Length > 0)
+            {
+                Program.Log("claude planner partial after error: " + ex.Message);
+                return (partial, sw.Elapsed.TotalMilliseconds);
+            }
+            Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 10_000);
             Program.Log("claude planner fallback: " + ex.Message);
             return ("", 0);
         }
@@ -322,14 +379,20 @@ internal static class ClaudeClient
             foreach (var kv in BuildChildEnv()) psi.Environment[kv.Key] = kv.Value;
 
             var p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start claude.exe");
-            JobObject.Assign(p);
+            try { JobObject.Assign(p); }
+            catch (Exception ex)
+            {
+                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+                try { p.Dispose(); } catch { }
+                throw new InvalidOperationException("Failed to attach claude.exe to job object: " + ex.Message, ex);
+            }
+            proc = p;
             p.ErrorDataReceived += (_, e) =>
             {
                 if (!string.IsNullOrWhiteSpace(e.Data))
-                    Program.Log("[claude] " + Clip(e.Data, 160));
+                    Program.Log("[claude] " + Clip(PrivacyRedactor.RedactText(e.Data), 160));
             };
             p.BeginErrorReadLine();
-            proc = p;
             stdin = p.StandardInput;
             stdout = p.StandardOutput;
             sessionSystem = effectiveSystem;
@@ -343,9 +406,9 @@ internal static class ClaudeClient
 
     static void KillLocked()
     {
+        try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
         try { stdin?.Dispose(); } catch { }
         try { stdout?.Dispose(); } catch { }
-        try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
         try { proc?.Dispose(); } catch { }
         stdin = null;
         stdout = null;
@@ -355,6 +418,12 @@ internal static class ClaudeClient
         sessionEffort = "";
         sessionTurns = 0;
         sessionLastUsedTick = 0;
+    }
+
+    static void EmitDelta(Action<string> onDelta, string delta)
+    {
+        if (onDelta == null || string.IsNullOrEmpty(delta)) return;
+        try { onDelta(delta); } catch { }
     }
 
     static string Clip(string s, int max) =>

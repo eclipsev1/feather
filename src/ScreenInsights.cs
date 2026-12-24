@@ -1,5 +1,7 @@
 // Adapted from yiss/parachute (Apache-2.0): ParachuteCore/ScreenInsights.swift.
 using System.Drawing;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Lightning;
 
@@ -36,7 +38,7 @@ internal static class ScreenInsights
             var parts = key.Split([' ', '+'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (parts.Length == 0) return false;
             foreach (string p in parts)
-                if (p.ToLowerInvariant() is not ("up" or "down" or "left" or "right"))
+                if (p.ToLowerInvariant() is not ("up" or "down" or "left" or "right" or "pageup" or "pagedown"))
                     return false;
             return true;
         }
@@ -58,6 +60,105 @@ internal static class ScreenInsights
         }
     }
 
+    sealed class IntArrayComparer : IEqualityComparer<int[]>
+    {
+        internal static readonly IntArrayComparer Instance = new();
+        public bool Equals(int[] a, int[] b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            return a.AsSpan().SequenceEqual(b);
+        }
+        public int GetHashCode(int[] obj)
+        {
+            if (obj == null) return 0;
+            int h = 17;
+            for (int i = 0; i < obj.Length; i++) h = h * 31 + obj[i];
+            return h;
+        }
+    }
+
+    readonly struct ElementKey : IEquatable<ElementKey>
+    {
+        readonly string _type;
+        readonly string _name;
+        internal ElementKey(string type, string name)
+        {
+            _type = type ?? "";
+            _name = (name ?? "").Trim();
+        }
+        public bool Equals(ElementKey other) =>
+            string.Equals(_type, other._type, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(_name, other._name, StringComparison.OrdinalIgnoreCase);
+        public override bool Equals(object obj) => obj is ElementKey k && Equals(k);
+        public override int GetHashCode() => HashCode.Combine(
+            StringComparer.OrdinalIgnoreCase.GetHashCode(_type),
+            StringComparer.OrdinalIgnoreCase.GetHashCode(_name));
+    }
+
+    static readonly Regex ErrorSignalRx = new(
+        @"\b(?:error|failed|failure|invalid|denied|rejected|blocked|warning|alert|not\s+allowed|unavailable|couldn'?t|cannot|can'?t)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    static readonly Regex ModalSignalRx = new(
+        @"\b(?:dialog|modal|popup|pop-?up|alert|confirm|are\s+you\s+sure|cookie|consent|permission|allow|deny|update\s+available|restore\s+pages?)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // Generic gate walls: captcha, login/registration, consent/cookie, expired session.
+    static readonly Regex WallSignalRx = new(
+        @"\b(?:captcha|i'?m\s+not\s+a\s+robot|verify\s+(?:you(?:'?re|\s+are)\s+human|your\s+identity|your\s+email)|sign\s+in|log\s+in|login|sign\s+up|create\s+(?:an?\s+)?account|authentication\s+required|session\s+expired|two[- ]factor|2fa|verification\s+code|accept\s+(?:all\s+)?cookies|cookie\s+(?:banner|settings)|privacy\s+(?:consent|preferences)|age\s+verification)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // Transient busy states that should be reported as loading instead of as a new control.
+    static readonly Regex LoadingSignalRx = new(
+        @"\b(?:loading|please\s+wait|connecting|reconnecting|signing\s+in|processing|fetching|initializing|starting\s+up|buffering)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // Media playback cues: "1:23 / 4:56" progress labels and active-playback toggle labels.
+    static readonly Regex MediaTimeRx = new(
+        @"^\d{1,2}:\d{2}(?::\d{2})?\s*(?:/|of)\s*\d{1,2}:\d{2}(?::\d{2})?$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    static readonly Regex MediaToggleRx = new(
+        @"^(?:pause|resume|unmute)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    static bool IsModalRole(string type)
+    {
+        string t = (type ?? "").Trim().ToLowerInvariant();
+        return t is "dialog" or "window" or "alert" or "popup";
+    }
+
+    static string ClipLabel(string label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return "";
+        string s = label.Trim();
+        if (s.Length > 28)
+        {
+            int cut = 27;
+            if (cut > 0 && char.IsHighSurrogate(s[cut - 1])) cut--;
+            s = s[..cut] + "…";
+        }
+        // Keep notes comma/semicolon-safe for compact prompt serialization.
+        if (s.IndexOfAny([',', ';', '\r', '\n']) >= 0)
+        {
+            var sb = new StringBuilder(s.Length);
+            foreach (char c in s) sb.Append(c is ',' or ';' or '\r' or '\n' ? ' ' : c);
+            s = sb.ToString().Trim();
+        }
+        return s;
+    }
+
+    // Prompt-safe label: withhold sensitive field names, mask secrets, then clip for compact serialization.
+    static string PromptLabel(string label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return "";
+        string s = label.Trim();
+        if (AgentLoop.IsSensitiveFieldName(s)) return "";
+        if (PrivacyRedactor.HasSecret(s)) return "[redacted]";
+        return ClipLabel(s);
+    }
+
     static readonly HashSet<string> InteractiveTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         "Button", "Hyperlink", "Link", "Edit", "TextField", "CheckBox"
@@ -72,7 +173,7 @@ internal static class ScreenInsights
         Rectangle windowRect)
     {
         if (cur == null || cur.Count == 0) return null;
-        var notes = new List<string>(8);
+        var notes = new List<string>(10);
         bool hasWin = windowRect.Width > 0 && windowRect.Height > 0;
         var positioned = new List<(int id, UiaBridge.ElementInfo el, Rectangle r)>(cur.Count);
         var labelCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -92,7 +193,7 @@ internal static class ScreenInsights
         foreach (var (id, el, r) in positioned)
         {
             if (notes.Count >= 6) break;
-            if (!InteractiveTypes.Contains(el.Type ?? "")) continue;
+            if (!InteractiveTypes.Contains(el.Type ?? "") && !TargetResolver.IsInteractive(el.Type)) continue;
             string lbl = (el.Name ?? "").Trim();
             if (lbl.Length == 0 || labelCounts.GetValueOrDefault(lbl) <= 1) continue;
             double midY = r.Y + r.Height * 0.5;
@@ -132,7 +233,7 @@ internal static class ScreenInsights
         }
         if (numbers.Count is >= 3 and <= 36)
         {
-            numbers.Sort((a, b) => (a.r.Y + a.r.Height * 0.5).CompareTo(b.r.Y + b.r.Height * 0.5));
+            numbers.Sort(static (a, b) => (a.r.Y + a.r.Height * 0.5).CompareTo(b.r.Y + b.r.Height * 0.5));
             var rows = new List<List<(int id, string val, Rectangle r)>>();
             foreach (var num in numbers)
             {
@@ -152,59 +253,181 @@ internal static class ScreenInsights
             if (rows.Count > 1 && rows.Any(row => row.Count > 1))
             {
                 int originX = hasWin ? windowRect.Left : Actions.VirtualScreen.Left;
-                var rowTexts = new List<string>(rows.Count);
-                foreach (var row in rows)
+                var rowSb = new StringBuilder(96);
+                for (int ri = 0; ri < rows.Count; ri++)
                 {
-                    row.Sort((a, b) => (a.r.X + a.r.Width * 0.5).CompareTo(b.r.X + b.r.Width * 0.5));
-                    rowTexts.Add(string.Join(" ", row.Select(n => $"[{n.id}]={n.val}@{(int)Math.Round(n.r.X + n.r.Width * 0.5 - originX)}")));
+                    var row = rows[ri];
+                    row.Sort(static (a, b) => (a.r.X + a.r.Width * 0.5).CompareTo(b.r.X + b.r.Width * 0.5));
+                    if (ri > 0) rowSb.Append(" / ");
+                    for (int ci = 0; ci < row.Count; ci++)
+                    {
+                        if (ci > 0) rowSb.Append(' ');
+                        var n = row[ci];
+                        rowSb.Append('[').Append(n.id).Append("]=").Append(n.val).Append('@')
+                             .Append((int)Math.Round(n.r.X + n.r.Width * 0.5 - originX));
+                    }
                 }
-                notes.Add("numbers by row (id=val@x): " + string.Join(" / ", rowTexts));
+                notes.Add("numbers by row (id=val@x): " + rowSb.ToString());
             }
         }
 
-        // 3. Elements that moved or resized within the same window title.
+        // 3. Same-window deltas: moved/resized controls plus crisp appeared/error/enabled/focus signals.
         if (prev != null && prev.Count > 0 && string.Equals(curTitle ?? "", prevTitle ?? "", StringComparison.Ordinal))
         {
-            var prevByRid = new Dictionary<string, Rectangle>(StringComparer.Ordinal);
-            var prevByKey = new Dictionary<string, Rectangle>(StringComparer.OrdinalIgnoreCase);
-            var prevKeyCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var prevByRid = new Dictionary<int[], UiaBridge.ElementInfo>(IntArrayComparer.Instance);
+            var prevByKey = new Dictionary<ElementKey, UiaBridge.ElementInfo>();
+            var prevKeyCounts = new Dictionary<ElementKey, int>();
             foreach (var pel in prev)
             {
                 if (pel == null || pel.W <= 0 || pel.H <= 0) continue;
-                var pr = new Rectangle(pel.X, pel.Y, pel.W, pel.H);
                 if (pel.RuntimeId is { Length: > 0 })
-                    prevByRid.TryAdd(string.Join('.', pel.RuntimeId), pr);
-                string key = $"{pel.Type}|{(pel.Name ?? "").Trim()}";
+                    prevByRid.TryAdd(pel.RuntimeId, pel);
+                var key = new ElementKey(pel.Type, pel.Name);
                 prevKeyCounts[key] = prevKeyCounts.GetValueOrDefault(key) + 1;
-                prevByKey.TryAdd(key, pr);
+                prevByKey.TryAdd(key, pel);
+            }
+            // A key-based match is only safe when the key is unique in both frames; otherwise a second
+            // identical current control would be mistaken for the previous one and never reported as appeared.
+            var curKeyCounts = new Dictionary<ElementKey, int>();
+            foreach (var (_, cel, _) in positioned)
+            {
+                var ck = new ElementKey(cel.Type, cel.Name);
+                curKeyCounts[ck] = curKeyCounts.GetValueOrDefault(ck) + 1;
             }
             var moved = new List<string>(10);
+            var appeared = new List<string>(4);
+            var errors = new List<string>(3);
+            var walls = new List<string>(2);
+            var loading = new List<string>(2);
+            var media = new List<string>(2);
+            var enabledNow = new List<string>(3);
+            var focusNow = new List<string>(3);
             foreach (var (id, el, r) in positioned)
             {
-                if (moved.Count >= 10) break;
-                Rectangle pr;
+                UiaBridge.ElementInfo pel = null;
                 bool matched = false;
-                if (el.RuntimeId is { Length: > 0 } && prevByRid.TryGetValue(string.Join('.', el.RuntimeId), out pr))
+                if (el.RuntimeId is { Length: > 0 } && prevByRid.TryGetValue(el.RuntimeId, out pel))
                     matched = true;
                 else
                 {
-                    string key = $"{el.Type}|{(el.Name ?? "").Trim()}";
-                    if (prevKeyCounts.GetValueOrDefault(key) == 1 && prevByKey.TryGetValue(key, out pr))
+                    var key = new ElementKey(el.Type, el.Name);
+                    if (prevKeyCounts.GetValueOrDefault(key) == 1 && curKeyCounts.GetValueOrDefault(key) == 1 &&
+                        prevByKey.TryGetValue(key, out pel))
                         matched = true;
-                    else
-                        continue;
                 }
-                if (matched && (Math.Abs(r.X - pr.X) > 2 || Math.Abs(r.Y - pr.Y) > 2 ||
-                                Math.Abs(r.Width - pr.Width) > 2 || Math.Abs(r.Height - pr.Height) > 2))
+                if (!matched)
+                {
+                    string lbl = (el.Name ?? "").Trim();
+                    string typeName = el.Type ?? "";
+                    bool sensitive = lbl.Length > 0 && AgentLoop.IsSensitiveFieldName(lbl);
+                    bool looksError = lbl.Length > 0 && !sensitive && ErrorSignalRx.IsMatch(lbl);
+                    bool looksWall = lbl.Length > 0 && !sensitive && WallSignalRx.IsMatch(lbl);
+                    bool looksLoading = typeName.Equals("ProgressBar", StringComparison.OrdinalIgnoreCase) ||
+                                        (lbl.Length > 0 && !sensitive && LoadingSignalRx.IsMatch(lbl));
+                    bool looksMedia = lbl.Length > 0 && !sensitive && (MediaTimeRx.IsMatch(lbl) || MediaToggleRx.IsMatch(lbl));
+                    bool looksModal = IsModalRole(typeName) || (lbl.Length > 0 && !sensitive && ModalSignalRx.IsMatch(lbl));
+                    bool interactive = InteractiveTypes.Contains(typeName) || TargetResolver.IsInteractive(typeName);
+                    string shownLabel = lbl.Length > 0 && !sensitive ? PromptLabel(lbl) : "";
+                    if (looksError)
+                    {
+                        if (errors.Count < 3) errors.Add($"[{id}] '{shownLabel}'");
+                    }
+                    else if (looksWall)
+                    {
+                        if (walls.Count < 2) walls.Add($"[{id}] '{shownLabel}'");
+                    }
+                    else if (looksLoading)
+                    {
+                        if (loading.Count < 2)
+                            loading.Add(shownLabel.Length > 0 ? $"[{id}] '{shownLabel}'" : $"[{id}] ({(typeName.Length > 0 ? typeName : "control")})");
+                    }
+                    else if (looksMedia)
+                    {
+                        if (media.Count < 2) media.Add($"[{id}] '{shownLabel}'");
+                    }
+                    else if ((interactive || looksModal) && appeared.Count < 4)
+                    {
+                        string shown = shownLabel.Length > 0 ? $"'{shownLabel}'" : $"({(typeName.Length > 0 ? typeName : "control")})";
+                        appeared.Add($"[{id}] {shown}{(looksModal ? " (modal)" : "")}");
+                    }
+                    continue;
+                }
+                if (moved.Count < 10 && (Math.Abs(r.X - pel.X) > 2 || Math.Abs(r.Y - pel.Y) > 2 ||
+                                        Math.Abs(r.Width - pel.W) > 2 || Math.Abs(r.Height - pel.H) > 2))
                     moved.Add($"[{id}]");
+                if (!pel.Enabled && el.Enabled && enabledNow.Count < 3)
+                {
+                    string nl = PromptLabel((el.Name ?? "").Trim());
+                    if (nl.Length > 0) enabledNow.Add($"[{id}] '{nl}'");
+                }
+                if (el.Selected == true && pel.Selected != true && focusNow.Count < 3)
+                {
+                    string fl = PromptLabel((el.Name ?? "").Trim());
+                    if (fl.Length > 0) focusNow.Add($"[{id}] '{fl}'");
+                }
             }
             if (moved.Count > 0)
                 notes.Add("moved or resized: " + string.Join(" ", moved));
+            if (appeared.Count > 0)
+                notes.Add("appeared: " + string.Join(", ", appeared));
+            if (errors.Count > 0)
+                notes.Add("error: " + string.Join(", ", errors));
+            if (walls.Count > 0)
+                notes.Add("wall: " + string.Join(", ", walls));
+            if (loading.Count > 0)
+                notes.Add("loading: " + string.Join(", ", loading));
+            if (media.Count > 0)
+                notes.Add("media: " + string.Join(", ", media));
+            if (enabledNow.Count > 0)
+                notes.Add("enabled: " + string.Join(", ", enabledNow));
+            if (focusNow.Count > 0)
+                notes.Add("focus: " + string.Join(", ", focusNow));
         }
 
         if (notes.Count == 0) return null;
         string joined = "[screen relationships] " + string.Join("; ", notes);
-        return joined.Length > 420 ? joined[..417] + "..." : joined;
+        if (joined.Length <= 420) return joined;
+        int cut = 417;
+        if (cut > 0 && char.IsHighSurrogate(joined[cut - 1])) cut--;
+        return joined[..cut] + "...";
+    }
+
+    /// <summary>
+    /// Maps a normalized [0..1000] screen-change region (e.g. from ScreenHistory.TryGetRecentChangeRegion)
+    /// onto UIA elements whose centers fall inside it, producing compact labels for "what changed?" grounding.
+    /// </summary>
+    internal static string DescribeElementsInNormalizedRegion(
+        Rectangle normRegion, IReadOnlyList<UiaBridge.ElementInfo> elements, Rectangle virtualScreen, int maxLabels = 4)
+    {
+        if (elements == null || elements.Count == 0 || maxLabels <= 0 ||
+            normRegion.Width <= 0 || normRegion.Height <= 0 ||
+            virtualScreen.Width <= 0 || virtualScreen.Height <= 0)
+            return "";
+        int nx0 = Math.Clamp(normRegion.X, 0, 1000);
+        int ny0 = Math.Clamp(normRegion.Y, 0, 1000);
+        int nx1 = Math.Clamp(normRegion.X + normRegion.Width, 0, 1000);
+        int ny1 = Math.Clamp(normRegion.Y + normRegion.Height, 0, 1000);
+        if (nx1 <= nx0 || ny1 <= ny0) return "";
+        double x0 = virtualScreen.Left + nx0 * virtualScreen.Width / 1000.0;
+        double y0 = virtualScreen.Top + ny0 * virtualScreen.Height / 1000.0;
+        double x1 = virtualScreen.Left + nx1 * virtualScreen.Width / 1000.0;
+        double y1 = virtualScreen.Top + ny1 * virtualScreen.Height / 1000.0;
+        var labels = new List<string>(maxLabels);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var el in elements)
+        {
+            if (el == null || el.W <= 0 || el.H <= 0) continue;
+            string lbl = (el.Name ?? "").Trim();
+            if (lbl.Length == 0) continue;
+            double cx = el.X + el.W / 2.0;
+            double cy = el.Y + el.H / 2.0;
+            if (cx < x0 || cx > x1 || cy < y0 || cy > y1) continue;
+            string clipped = PromptLabel(lbl);
+            if (clipped.Length == 0 || !seen.Add(clipped)) continue;
+            labels.Add(clipped);
+            if (labels.Count >= maxLabels) break;
+        }
+        return labels.Count == 0 ? "" : "changed near: " + string.Join(", ", labels);
     }
 
     /// <summary>Detects alternating drag-pan (horizontal or vertical) or zoom-in/out thrashing (A -> B -> A -> B).</summary>

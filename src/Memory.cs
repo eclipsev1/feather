@@ -21,7 +21,8 @@ public enum MemoryEncodeStatus
     RejectedSecret = 3,
     RejectedEmpty = 4,
     NotObserved = 5,
-    RejectedTooLarge = 6
+    RejectedTooLarge = 6,
+    RejectedUntrustedSource = 7
 }
 
 public sealed class MemoryItem
@@ -119,6 +120,13 @@ public sealed class MemoryStore : IDisposable
     public const int CurrentSchemaVersion = 1;
     public const int DefaultCapacity = 1000;
     public const int MaxTextChars = 2000;
+    const int MaxMetadataChars = 512;
+    const int MaxCueChars = 128;
+    const int MaxSourceChars = 128;
+    const int MaxIdChars = 128;
+    const long MaxFileBytes = 64L * 1024 * 1024;
+    const int MaxCorruptCopies = 3;
+    static readonly TimeSpan SaveRetryDelay = TimeSpan.FromMilliseconds(2000);
 
     const double MaxStrength = 1.4;
     const double ArchiveStrengthThreshold = 0.08;
@@ -138,6 +146,42 @@ public sealed class MemoryStore : IDisposable
     };
 
     static readonly Regex TokenRegex = new("[a-z0-9]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex MyNameIsRegex = new(@"\bmy\s+name\s+is\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex RelationPossessiveRegex = new(@"\bmy\s+([a-z][a-z\s-]{0,35}?)'s\s+name\s+is\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex RelationNameIsRegex = new(@"\bmy\s+([a-z][a-z\s-]{0,35}?)\s+name\s+is\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex FavoriteRegex = new(@"\bmy\s+(?:favorite|favourite|preferred)\s+([a-z][a-z\s-]{0,30}?)\s+is\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex WorkingOnRegex1 = new(@"\bi\s+(?:am|')\s*working\s+on\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex WorkingOnRegex2 = new(@"\bi'm\s+working\s+on\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex WorkAtRegex = new(@"\bi\s+work\s+(?:at|for)\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex LiveInRegex = new(@"\bi\s+live\s+in\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex PreferenceRegex = new(@"\bi\s+(prefer|like|love|hate)\s+(.+)$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex MyIsRegex = new(@"\bmy\s+([a-z][a-z\s-]{0,25}?)\s+is\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex NonAlnumDashRegex = new(@"[^a-z0-9]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex WhitespaceDashRegex = new(@"\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex NonSubjectCharsRegex = new(@"[^a-z0-9:-]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    static readonly Regex NonAlnumSpaceRegex = new(@"[^a-z0-9]+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    const string KeyNames = @"api[-_ ]?key|api[-_ ]?secret|access[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth(?:entication)?[-_ ]?token|bearer\s+token|client[-_ ]?secret|secret[-_ ]?key|secret[-_ ]?access[-_ ]?key|aws[-_ ]?secret|private[-_ ]?token|token|secret";
+    const RegexOptions SecretOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
+    static readonly TimeSpan SecretRxTimeout = TimeSpan.FromMilliseconds(50);
+    static readonly Regex SecretPrivateKeyRegex = new(@"-----begin\s+[a-z ]*private\s+key-----", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretPasswordIsRegex = new(@"\b(?:password|passphrase|passwd|passcode|pwd)\b\s*(?:is|are|was|=|:|-)\s*\S+", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretPasswordLongRegex = new(@"\b(?:password|passphrase|passwd|passcode|pwd)\b\s+(?=\S{6,}\b)(?=\S*\d)\S+", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretPasswordAfterRegex = new(@"\S+\s+(?:is|=|:)\s+(?:my\s+)?(?:password|passphrase|passwd|passcode|pwd)\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretKeyIsRegex = new(@"\b(?:" + KeyNames + @")\b\s*(?:is|=|:)\s*(?=[a-z0-9_+/=-]{8,}\b)(?=(?:[a-z0-9_+/=-]*\d|[a-z0-9_+/=-]{12,}))[a-z0-9_+/=-]+\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretKeyLongRegex = new(@"\b(?:" + KeyNames + @")\b\s+(?=[a-z0-9_+/=-]{8,}\b)(?=[a-z0-9_+/=-]*\d)[a-z0-9_+/=-]+\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretKeyAfterRegex = new(@"\b[a-z0-9_+/=-]{8,}\s+(?:is|=|:)\s+(?:my\s+)?(?:" + KeyNames + @")\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretBearerRegex = new(@"\bbearer\s+[a-z0-9_+/=-]{12,}", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretOtpRegex = new(@"\b(?:otp|one[- ]time\s+(?:code|passcode)|2fa\s+code|verification\s+code|security\s+code)\b\s*(?:is|=|:)?\s*\d{4,8}\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretOtpAfterRegex = new(@"\b\d{4,8}\s+(?:is|=|:)\s+(?:my\s+)?(?:otp|one[- ]time\s+(?:code|passcode)|2fa\s+code|verification\s+code|security\s+code)\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretSsnLabelRegex = new(@"\b(?:ssn|social\s+security\s+number)\b\s*(?:is|=|:)?\s*\d{3}-?\d{2}-?\d{4}\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretSsnShapeRegex = new(@"\b\d{3}-\d{2}-\d{4}\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretBankRegex = new(@"\b(?:bank|account|acct|routing|iban|credit\s+card|debit\s+card|card)(?:\s+number)?\b\s*(?:is|=|:)?\s*\d[0-9 -]{5,}\d", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretIbanRegex = new(@"\biban\b\s*(?:is|=|:)?\s*[a-z]{2}\d{2}[a-z0-9]{10,30}\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretCardDigitsRegex = new(@"\d[0-9 -]{11,31}\d", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretJwtRegex = new(@"\b[a-z0-9_-]{8,}\.[a-z0-9_-]{12,}\.[a-z0-9_-]{8,}\b", SecretOptions, SecretRxTimeout);
+    static readonly Regex SecretHighEntropyRegex = new(@"\b[A-Za-z0-9_+/=-]{24,}\b", RegexOptions.CultureInvariant | RegexOptions.Compiled, SecretRxTimeout);
 
     static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
     {
@@ -162,12 +206,18 @@ public sealed class MemoryStore : IDisposable
     readonly Dictionary<string, MemoryItem> _items = new(StringComparer.Ordinal);
     readonly Dictionary<string, MemoryAnalysis> _analysisCache = new(StringComparer.Ordinal);
     readonly Dictionary<string, int> _cueDocumentFrequency = new(StringComparer.Ordinal);
+    // Indexes keep encode/recall lookups proportional to matching items instead of the whole store.
+    readonly Dictionary<string, List<string>> _byExact = new(StringComparer.Ordinal);
+    readonly Dictionary<string, List<string>> _bySubject = new(StringComparer.Ordinal);
+    readonly Dictionary<string, HashSet<string>> _cueIndex = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> _normalizedById = new(StringComparer.Ordinal);
     readonly List<string> _workingIds = new();
     readonly Dictionary<string, DateTime> _workingSince = new(StringComparer.Ordinal);
     readonly System.Threading.Timer _saveTimer;
 
     bool _dirty;
     bool _disposed;
+    int _saveRetryAttempts;
     string _lastPersistenceError = "";
     string _lastStoredId = "";
     string _lastReferencedId = "";
@@ -225,6 +275,17 @@ public sealed class MemoryStore : IDisposable
         return created;
     }
 
+    /// <summary>Flushes the process-wide store when it has already been created; never loads or creates one.</summary>
+    internal static void FlushSharedIfLoaded()
+    {
+        MemoryStore shared;
+        lock (SharedGate) shared = Shared;
+        if (shared == null) return;
+        try { shared.Flush(); }
+        catch (ObjectDisposedException) { }
+        catch { }
+    }
+
     public string Path => _path;
 
     public DateTime NowUtc => NormalizeUtc(_clock());
@@ -234,7 +295,8 @@ public sealed class MemoryStore : IDisposable
         get
         {
             DateTime utc = NowUtc;
-            return TimeZoneInfo.ConvertTimeFromUtc(utc, TimeZoneInfo.Local);
+            try { return TimeZoneInfo.ConvertTimeFromUtc(utc, TimeZoneInfo.Local); }
+            catch (ArgumentException) { return DateTime.SpecifyKind(utc, DateTimeKind.Local); }
         }
     }
 
@@ -262,6 +324,22 @@ public sealed class MemoryStore : IDisposable
         }
     }
 
+    public bool HasLiveSubject(string subject)
+    {
+        string key = NormalizeSubjectKey(subject ?? "");
+        if (key.Length == 0) return false;
+        lock (_gate)
+        {
+            if (!_bySubject.TryGetValue(key, out var ids)) return false;
+            for (int i = 0; i < ids.Count; i++)
+            {
+                if (_items.TryGetValue(ids[i], out MemoryItem item) && item.Subject == key && string.IsNullOrEmpty(item.SupersededBy))
+                    return true;
+            }
+            return false;
+        }
+    }
+
     public MemoryEncodeResult Remember(
         string text,
         MemoryKind kind = MemoryKind.Semantic,
@@ -274,15 +352,34 @@ public sealed class MemoryStore : IDisposable
         DateTime? expiresUtc = null,
         string trigger = null,
         bool pinned = false,
-        bool correction = false)
+        bool correction = false,
+        bool untrustedSource = false)
     {
+        if (text != null && text.Length > MaxTextChars * 8)
+            return MemoryEncodeResult.Rejected(MemoryEncodeStatus.RejectedTooLarge, "That memory is too long to store safely; keep it under " + MaxTextChars + " characters.");
         string canonical = CanonicalizeText(text);
         if (canonical.Length == 0)
             return MemoryEncodeResult.Rejected(MemoryEncodeStatus.RejectedEmpty, "There was nothing to remember.");
         if (canonical.Length > MaxTextChars)
             return MemoryEncodeResult.Rejected(MemoryEncodeStatus.RejectedTooLarge, "That memory is too long to store safely; keep it under " + MaxTextChars + " characters.");
-        var cueList = cues?.Take(25).ToList() ?? new List<string>();
-        if (ContainsSecret(canonical, out _) || MetadataContainsSecret(subject, cueList, context, trigger))
+        subject = TrimMetadata(subject, MaxMetadataChars);
+        context = TrimMetadata(context, MaxMetadataChars);
+        trigger = TrimMetadata(trigger, MaxMetadataChars);
+        source = TrimMetadata(source, MaxSourceChars);
+        if (!untrustedSource && IsUntrustedMemorySource(source))
+            return RejectedUntrustedSourceResult();
+        var cueList = new List<string>();
+        if (cues != null)
+        {
+            foreach (string cue in cues)
+            {
+                if (cueList.Count >= 25) break;
+                string trimmedCue = TrimMetadata(cue, MaxCueChars);
+                if (trimmedCue.Length != 0) cueList.Add(trimmedCue);
+            }
+        }
+        if (ContainsSecret(canonical, out _) || PrivacyRedactor.HasSecret(canonical) || MetadataContainsSecret(subject, cueList, context, trigger) ||
+            ContainsSecret(source, out _) || PrivacyRedactor.HasSecret(source))
             return SecretRejected();
 
         importance = Clamp01(importance);
@@ -296,11 +393,17 @@ public sealed class MemoryStore : IDisposable
             HousekeepingLocked(now);
             string key = !string.IsNullOrWhiteSpace(subject) ? NormalizeSubjectKey(subject) : InferSubject(canonical);
 
-            MemoryItem exact = _items.Values
-                .Where(i => string.IsNullOrEmpty(i.SupersededBy) && i.Kind == kind && NormalizeForCompare(i.Text) == compare)
-                .Where(i => kind != MemoryKind.Prospective || !i.ReminderFired)
-                .OrderByDescending(i => i.LastReinforcedUtc)
-                .FirstOrDefault();
+            MemoryItem exact = null;
+            if (_byExact.TryGetValue(compare, out var exactIds))
+            {
+                for (int index = 0; index < exactIds.Count; index++)
+                {
+                    if (!_items.TryGetValue(exactIds[index], out MemoryItem candidate)) continue;
+                    if (!string.IsNullOrEmpty(candidate.SupersededBy) || candidate.Kind != kind) continue;
+                    if (kind == MemoryKind.Prospective && candidate.ReminderFired) continue;
+                    if (exact == null || candidate.LastReinforcedUtc > exact.LastReinforcedUtc) exact = candidate;
+                }
+            }
             if (exact != null)
             {
                 bool revived = exact.Archived && string.IsNullOrEmpty(exact.SupersededBy);
@@ -331,12 +434,17 @@ public sealed class MemoryStore : IDisposable
             }
 
             var superseded = new List<MemoryItem>();
-            if (!string.IsNullOrEmpty(key))
+            if (!string.IsNullOrEmpty(key) && _bySubject.TryGetValue(key, out var subjectIds))
             {
-                superseded = _items.Values
-                    .Where(i => string.IsNullOrEmpty(i.SupersededBy) && i.Subject == key && NormalizeForCompare(i.Text) != compare)
-                    .OrderByDescending(i => i.LastReinforcedUtc)
-                    .ToList();
+                for (int index = 0; index < subjectIds.Count; index++)
+                {
+                    if (!_items.TryGetValue(subjectIds[index], out MemoryItem candidate)) continue;
+                    if (!string.IsNullOrEmpty(candidate.SupersededBy) || candidate.Subject != key) continue;
+                    if (_normalizedById.TryGetValue(candidate.Id, out string candidateNormalized) && candidateNormalized == compare) continue;
+                    superseded.Add(candidate);
+                }
+                if (superseded.Count > 1)
+                    superseded.Sort((a, b) => b.LastReinforcedUtc.CompareTo(a.LastReinforcedUtc));
             }
 
             var item = new MemoryItem
@@ -368,6 +476,7 @@ public sealed class MemoryStore : IDisposable
             };
 
             _items.Add(item.Id, item);
+            IndexItemLocked(item, compare);
             foreach (var old in superseded)
             {
                 old.SupersededBy = item.Id;
@@ -437,7 +546,7 @@ public sealed class MemoryStore : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
-            HousekeepingLocked(now);
+            bool changed = HousekeepingLocked(now);
             var due = _items.Values
                 .Where(i => i.Kind == MemoryKind.Prospective && !i.Archived && !i.ReminderFired && i.ExpiresUtc != null && i.ExpiresUtc.Value <= now)
                 .OrderBy(i => i.ExpiresUtc)
@@ -447,7 +556,7 @@ public sealed class MemoryStore : IDisposable
                 item.ReminderFired = true;
                 item.FiredUtc = now;
             }
-            if (due.Count != 0) MutationLocked(immediate: true);
+            if (due.Count != 0 || changed) MutationLocked(immediate: true);
             return due.Select(CopyItem).ToList();
         }
     }
@@ -460,6 +569,7 @@ public sealed class MemoryStore : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            bool changed = HousekeepingLocked(now);
             var fired = new List<MemoryItem>();
             foreach (var item in _items.Values.Where(i => i.Kind == MemoryKind.Prospective && !i.Archived && !i.ReminderFired && i.Trigger.Length != 0).ToList())
             {
@@ -468,7 +578,7 @@ public sealed class MemoryStore : IDisposable
                 item.FiredUtc = now;
                 fired.Add(item);
             }
-            if (fired.Count != 0) MutationLocked(immediate: true);
+            if (fired.Count != 0 || changed) MutationLocked(immediate: true);
             return fired.Select(CopyItem).ToList();
         }
     }
@@ -493,7 +603,7 @@ public sealed class MemoryStore : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
-            HousekeepingLocked(now);
+            bool changed = HousekeepingLocked(now);
             var scored = ScoreItemsLocked(query, now, null, includeArchived: true)
                 .Where(s => s.Direct)
                 .OrderByDescending(s => s.Score)
@@ -508,7 +618,8 @@ public sealed class MemoryStore : IDisposable
                     foreach (var item in _items.Values.OrderByDescending(i => i.LastReinforcedUtc))
                     {
                         if (chosen.Count >= maxResults) break;
-                        if (NormalizeForCompare(item.Text).Contains(normalized, StringComparison.Ordinal) ||
+                        string itemNormalized = _normalizedById.TryGetValue(item.Id, out string cached) ? cached : NormalizeForCompare(item.Text);
+                        if (itemNormalized.Contains(normalized, StringComparison.Ordinal) ||
                             item.Cues.Any(c => NormalizeForCompare(c) == normalized))
                             chosen.Add(item.Id);
                     }
@@ -524,6 +635,10 @@ public sealed class MemoryStore : IDisposable
             {
                 MutationLocked(immediate: true);
                 RefreshBackupToCurrentLocked();
+            }
+            else if (changed)
+            {
+                MutationLocked(immediate: false);
             }
             return count;
         }
@@ -642,15 +757,18 @@ public sealed class MemoryStore : IDisposable
         int used = 0;
         foreach (var hit in hits)
         {
-            if (ContainsSecret(hit.Item.Text, out _)) continue;
+            if (ContainsSecret(hit.Item.Text, out _) || PrivacyRedactor.HasSecret(hit.Item.Text)) continue;
+            string safeText = PrivacyRedactor.SanitizeUntrustedScreenData(hit.Item.Text);
             string line = "\n- [" + hit.Item.Kind.ToString().ToLowerInvariant() + ", " + hit.Age + ", confidence " +
-                          Math.Round(hit.Item.Confidence * 100).ToString("0") + "%] " + hit.Item.Text;
+                          Math.Round(hit.Item.Confidence * 100).ToString("0") + "%] " + safeText;
             if (builder.Length + line.Length > maxChars)
             {
                 int remaining = maxChars - builder.Length;
                 if (remaining >= 48)
                 {
-                    builder.Append(line, 0, remaining - 1);
+                    int take = remaining - 1;
+                    if (take > 0 && take <= line.Length && char.IsHighSurrogate(line[take - 1])) take--;
+                    if (take > 0) builder.Append(line, 0, take);
                     builder.Append('…');
                     used++;
                 }
@@ -668,7 +786,9 @@ public sealed class MemoryStore : IDisposable
         DateTime now = NowUtc;
         lock (_gate)
         {
-            var active = _items.Values.Where(i => !i.Archived && !ContainsSecret(i.Text, out _)).ToList();
+            var active = _items.Values.Where(i => !i.Archived &&
+                !ContainsSecret(i.Text, out _) && !PrivacyRedactor.HasSecret(i.Text) &&
+                !ContainsSecret(i.Trigger, out _) && !PrivacyRedactor.HasSecret(i.Trigger)).ToList();
             var archivedCount = _items.Values.Count(i => i.Archived);
             var builder = new StringBuilder();
             builder.Append("Feather memory summary — ").Append(active.Count).Append(" active");
@@ -679,6 +799,7 @@ public sealed class MemoryStore : IDisposable
             const int maxLines = 100;
             foreach (var group in active.GroupBy(i => i.Kind).OrderBy(g => g.Key))
             {
+                if (lines >= maxLines) break;
                 builder.AppendLine(group.Key + ":");
                 foreach (var item in group.OrderByDescending(i => i.Pinned).ThenByDescending(i => i.Importance).ThenByDescending(i => EffectiveStrength(i, now)))
                 {
@@ -710,6 +831,7 @@ public sealed class MemoryStore : IDisposable
             ThrowIfDisposed();
             LoadLocked();
             _dirty = false;
+            _lastPersistenceError = "";
             _lastStoredId = "";
             _lastReferencedId = "";
             _lastStoredSequence = 0;
@@ -739,10 +861,19 @@ public sealed class MemoryStore : IDisposable
         try { _saveTimer.Dispose(); } catch { }
     }
 
+    static string TrimMetadata(string value, int max)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        if (value.Length <= max) return value;
+        int cut = max;
+        if (cut > 0 && char.IsHighSurrogate(value[cut - 1])) cut--;
+        return value[..cut];
+    }
+
     internal static string CanonicalizeText(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return "";
-        string canonical = Regex.Replace(text.Replace('’', '\''), "\\s+", " ").Trim();
+        string canonical = WhitespaceRegex.Replace(text.Replace('’', '\''), " ").Trim();
         return canonical;
     }
 
@@ -751,18 +882,18 @@ public sealed class MemoryStore : IDisposable
         string n = CanonicalizeText(text).ToLowerInvariant().Replace('’', '\'');
         if (n.Length == 0) return "";
 
-        if (Regex.IsMatch(n, @"\bmy\s+name\s+is\b")) return "user:name";
+        if (MyNameIsRegex.IsMatch(n)) return "user:name";
 
-        var relation = Regex.Match(n, @"\bmy\s+([a-z][a-z\s-]{0,35}?)'s\s+name\s+is\b", RegexOptions.CultureInvariant);
+        var relation = RelationPossessiveRegex.Match(n);
         if (!relation.Success)
-            relation = Regex.Match(n, @"\bmy\s+([a-z][a-z\s-]{0,35}?)\s+name\s+is\b", RegexOptions.CultureInvariant);
+            relation = RelationNameIsRegex.Match(n);
         if (relation.Success)
         {
             string who = NormalizeRelationKey(relation.Groups[1].Value);
             if (who.Length != 0 && who != "name") return "name:" + who;
         }
 
-        var favorite = Regex.Match(n, @"\bmy\s+(?:favorite|favourite|preferred)\s+([a-z][a-z\s-]{0,30}?)\s+is\b", RegexOptions.CultureInvariant);
+        var favorite = FavoriteRegex.Match(n);
         if (favorite.Success)
         {
             string topic = KeyPart(favorite.Groups[1].Value);
@@ -770,11 +901,11 @@ public sealed class MemoryStore : IDisposable
             return "favorite:" + topic;
         }
 
-        if (Regex.IsMatch(n, @"\bi\s+(?:am|')\s*working\s+on\b") || Regex.IsMatch(n, @"\bi'm\s+working\s+on\b")) return "user:current-project";
-        if (Regex.IsMatch(n, @"\bi\s+work\s+(?:at|for)\b")) return "user:work";
-        if (Regex.IsMatch(n, @"\bi\s+live\s+in\b")) return "user:home";
+        if (WorkingOnRegex1.IsMatch(n) || WorkingOnRegex2.IsMatch(n)) return "user:current-project";
+        if (WorkAtRegex.IsMatch(n)) return "user:work";
+        if (LiveInRegex.IsMatch(n)) return "user:home";
 
-        var preference = Regex.Match(n, @"\bi\s+(prefer|like|love|hate)\s+(.+)$", RegexOptions.CultureInvariant);
+        var preference = PreferenceRegex.Match(n);
         if (preference.Success)
         {
             string verb = preference.Groups[1].Value.ToLowerInvariant();
@@ -783,7 +914,7 @@ public sealed class MemoryStore : IDisposable
             return tokens.Count == 0 ? "" : verb + ":" + KeyPart(string.Join("-", tokens));
         }
 
-        var mine = Regex.Match(n, @"\bmy\s+([a-z][a-z\s-]{0,25}?)\s+is\b", RegexOptions.CultureInvariant);
+        var mine = MyIsRegex.Match(n);
         if (mine.Success)
         {
             string what = KeyPart(mine.Groups[1].Value);
@@ -794,11 +925,12 @@ public sealed class MemoryStore : IDisposable
 
     static bool MetadataContainsSecret(string subject, IEnumerable<string> cues, string context, string trigger)
     {
-        if (ContainsSecret(subject, out _) || ContainsSecret(context, out _) || ContainsSecret(trigger, out _)) return true;
+        if (ContainsSecret(subject, out _) || ContainsSecret(context, out _) || ContainsSecret(trigger, out _) ||
+            PrivacyRedactor.HasSecret(subject) || PrivacyRedactor.HasSecret(context) || PrivacyRedactor.HasSecret(trigger)) return true;
         if (cues == null) return false;
         foreach (string cue in cues)
         {
-            if (ContainsSecret(cue, out _)) return true;
+            if (ContainsSecret(cue, out _) || PrivacyRedactor.HasSecret(cue)) return true;
         }
         return false;
     }
@@ -807,75 +939,78 @@ public sealed class MemoryStore : IDisposable
     {
         reason = "";
         if (string.IsNullOrWhiteSpace(text)) return false;
-        string n = text.Replace('’', '\'').ToLowerInvariant();
-        const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-
-        if (Regex.IsMatch(n, @"-----begin\s+[a-z ]*private\s+key-----", options))
+        string scanText = PrivacyRedactor.NormalizeForScan(text);
+        string n = scanText.Replace('’', '\'').ToLowerInvariant();
+        try
         {
-            reason = "private key material";
-            return true;
-        }
-        if (Regex.IsMatch(n, @"\b(?:password|passphrase|passwd|passcode|pwd)\b\s*(?:is|are|was|=|:|-)\s*\S+", options) ||
-            Regex.IsMatch(n, @"\b(?:password|passphrase|passwd|passcode|pwd)\b\s+(?=\S{6,}\b)(?=\S*\d)\S+", options) ||
-            Regex.IsMatch(n, @"\S+\s+(?:is|=|:)\s+(?:my\s+)?(?:password|passphrase|passwd|passcode|pwd)\b", options))
-        {
-            reason = "a password or passcode";
-            return true;
-        }
-        const string keyNames = @"api[-_ ]?key|api[-_ ]?secret|access[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth(?:entication)?[-_ ]?token|bearer\s+token|client[-_ ]?secret|secret[-_ ]?key|secret[-_ ]?access[-_ ]?key|aws[-_ ]?secret|private[-_ ]?token";
-        if (Regex.IsMatch(n, @"\b(?:" + keyNames + @")\b\s*(?:is|=|:)\s*[a-z0-9_+/=-]{8,}", options) ||
-            Regex.IsMatch(n, @"\b(?:" + keyNames + @")\b\s+(?=[a-z0-9_+/=-]{8,}\b)(?=[a-z0-9_+/=-]*\d)[a-z0-9_+/=-]+\b", options) ||
-            Regex.IsMatch(n, @"\b[a-z0-9_+/=-]{8,}\s+(?:is|=|:)\s+(?:my\s+)?(?:" + keyNames + @")\b", options) ||
-            Regex.IsMatch(n, @"\bbearer\s+[a-z0-9_+/=-]{12,}", options))
-        {
-            reason = "an access token or API key";
-            return true;
-        }
-        if (Regex.IsMatch(n, @"\b(?:otp|one[- ]time\s+(?:code|passcode)|2fa\s+code|verification\s+code|security\s+code)\b\s*(?:is|=|:)?\s*\d{4,8}\b", options) ||
-            Regex.IsMatch(n, @"\b\d{4,8}\s+(?:is|=|:)\s+(?:my\s+)?(?:otp|one[- ]time\s+(?:code|passcode)|2fa\s+code|verification\s+code|security\s+code)\b", options))
-        {
-            reason = "a one-time or verification code";
-            return true;
-        }
-        if (Regex.IsMatch(n, @"\b(?:ssn|social\s+security\s+number)\b\s*(?:is|=|:)?\s*\d{3}-?\d{2}-?\d{4}\b", options) ||
-            Regex.IsMatch(n, @"\b\d{3}-\d{2}-\d{4}\b", options))
-        {
-            reason = "a national identifier";
-            return true;
-        }
-        if (Regex.IsMatch(n, @"\b(?:bank|account|acct|routing|iban|credit\s+card|debit\s+card|card)(?:\s+number)?\b\s*(?:is|=|:)?\s*\d[0-9 -]{5,}\d", options) ||
-            Regex.IsMatch(n, @"\biban\b\s*(?:is|=|:)?\s*[a-z]{2}\d{2}[a-z0-9]{10,30}\b", options))
-        {
-            reason = "a bank, account, or card number";
-            return true;
-        }
-        foreach (Match digits in Regex.Matches(n, @"\d[0-9 -]{11,31}\d", options))
-        {
-            string compact = new(digits.Value.Where(char.IsDigit).ToArray());
-            if (compact.Length >= 13 && compact.Length <= 19 && PassesLuhn(compact))
+            if (SecretPrivateKeyRegex.IsMatch(n))
             {
-                reason = "a payment card number";
+                reason = "private key material";
                 return true;
             }
-        }
-        if (Regex.IsMatch(n, @"\b[a-z0-9_-]{8,}\.[a-z0-9_-]{12,}\.[a-z0-9_-]{8,}\b", options))
-        {
-            reason = "a bearer token";
-            return true;
-        }
-        foreach (Match token in Regex.Matches(text, @"\b[A-Za-z0-9_+/=-]{24,}\b", RegexOptions.CultureInvariant))
-        {
-            string value = token.Value;
-            int upper = value.Count(char.IsUpper);
-            int lower = value.Count(char.IsLower);
-            int digit = value.Count(char.IsDigit);
-            if (upper > 0 && lower > 0 && digit > 0 && value.Distinct().Count() >= 12)
+            if (SecretPasswordIsRegex.IsMatch(n) ||
+                SecretPasswordLongRegex.IsMatch(n) ||
+                SecretPasswordAfterRegex.IsMatch(n))
             {
-                reason = "a high-entropy key or token";
+                reason = "a password or passcode";
                 return true;
             }
+            if (SecretKeyIsRegex.IsMatch(n) ||
+                SecretKeyLongRegex.IsMatch(n) ||
+                SecretKeyAfterRegex.IsMatch(n) ||
+                SecretBearerRegex.IsMatch(n))
+            {
+                reason = "an access token or API key";
+                return true;
+            }
+            if (SecretOtpRegex.IsMatch(n) || SecretOtpAfterRegex.IsMatch(n))
+            {
+                reason = "a one-time or verification code";
+                return true;
+            }
+            if (SecretSsnLabelRegex.IsMatch(n) || SecretSsnShapeRegex.IsMatch(n))
+            {
+                reason = "a national identifier";
+                return true;
+            }
+            if (SecretBankRegex.IsMatch(n) || SecretIbanRegex.IsMatch(n))
+            {
+                reason = "a bank, account, or card number";
+                return true;
+            }
+            foreach (Match digits in SecretCardDigitsRegex.Matches(n))
+            {
+                string compact = new(digits.Value.Where(char.IsDigit).ToArray());
+                if (compact.Length >= 13 && compact.Length <= 19 && PassesLuhn(compact))
+                {
+                    reason = "a payment card number";
+                    return true;
+                }
+            }
+            if (SecretJwtRegex.IsMatch(n))
+            {
+                reason = "a bearer token";
+                return true;
+            }
+            foreach (Match token in SecretHighEntropyRegex.Matches(scanText))
+            {
+                string value = token.Value;
+                int upper = value.Count(char.IsUpper);
+                int lower = value.Count(char.IsLower);
+                int digit = value.Count(char.IsDigit);
+                if (upper > 0 && lower > 0 && digit > 0 && value.Distinct().Count() >= 12)
+                {
+                    reason = "a high-entropy key or token";
+                    return true;
+                }
+            }
+            return false;
         }
-        return false;
+        catch (RegexMatchTimeoutException)
+        {
+            reason = "a secret";
+            return true;
+        }
     }
 
     internal static string DescribeAge(DateTime thenUtc, DateTime nowUtc)
@@ -912,10 +1047,54 @@ public sealed class MemoryStore : IDisposable
     }
 
     internal const string SecretRejectionMessage = "I can't store passwords, payment or account numbers, national identifiers, one-time codes, or access keys and tokens.";
+    internal const string UntrustedSourceRejectionMessage = "I can't store content captured from screen, OCR, browser, web page, or clipboard sources unless you explicitly opt in.";
 
     static MemoryEncodeResult SecretRejected()
     {
         return MemoryEncodeResult.Rejected(MemoryEncodeStatus.RejectedSecret, SecretRejectionMessage);
+    }
+
+    static MemoryEncodeResult RejectedUntrustedSourceResult()
+    {
+        return MemoryEncodeResult.Rejected(MemoryEncodeStatus.RejectedUntrustedSource, UntrustedSourceRejectionMessage);
+    }
+
+    internal static bool IsUntrustedMemorySource(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return false;
+        string normalized = source.Trim().ToLowerInvariant();
+        foreach (string token in normalized.Split(new[] { '-', '_', ' ', '.', '/', ':', '|', ',', ';', '(', ')', '[', ']' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            switch (token)
+            {
+                case "screen":
+                case "ocr":
+                case "dom":
+                case "browser":
+                case "web":
+                case "page":
+                case "clipboard":
+                case "untrusted":
+                case "webpage":
+                case "webscreen":
+                case "screencapture":
+                case "screenocr":
+                case "clipboardtext":
+                    return true;
+            }
+            if (token.StartsWith("screen", StringComparison.Ordinal) ||
+                token.StartsWith("ocr", StringComparison.Ordinal) ||
+                token.StartsWith("clipboard", StringComparison.Ordinal) ||
+                token.StartsWith("browser", StringComparison.Ordinal) ||
+                token.StartsWith("webpage", StringComparison.Ordinal) ||
+                token.StartsWith("webcontent", StringComparison.Ordinal) ||
+                token.StartsWith("websearch", StringComparison.Ordinal) ||
+                token.StartsWith("webresult", StringComparison.Ordinal) ||
+                token.StartsWith("domtree", StringComparison.Ordinal) ||
+                token.StartsWith("domtext", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
     }
 
     static double InitialStrength(MemoryKind kind, double importance, string source)
@@ -973,12 +1152,92 @@ public sealed class MemoryStore : IDisposable
         item.LastRecalledUtc = nowUtc;
     }
 
+    void IndexItemLocked(MemoryItem item, string normalizedText = null)
+    {
+        string normalized = normalizedText ?? NormalizeForCompare(item.Text);
+        _normalizedById[item.Id] = normalized;
+        if (!_byExact.TryGetValue(normalized, out var exactList))
+        {
+            exactList = new List<string>(2);
+            _byExact[normalized] = exactList;
+        }
+        if (!exactList.Contains(item.Id)) exactList.Add(item.Id);
+        if (!string.IsNullOrEmpty(item.Subject))
+        {
+            if (!_bySubject.TryGetValue(item.Subject, out var subjectList))
+            {
+                subjectList = new List<string>(2);
+                _bySubject[item.Subject] = subjectList;
+            }
+            if (!subjectList.Contains(item.Id)) subjectList.Add(item.Id);
+        }
+        if (item.Cues != null)
+        {
+            for (int i = 0; i < item.Cues.Count; i++)
+            {
+                string cue = item.Cues[i];
+                if (string.IsNullOrEmpty(cue)) continue;
+                if (!_cueIndex.TryGetValue(cue, out var ids))
+                {
+                    ids = new HashSet<string>(StringComparer.Ordinal);
+                    _cueIndex[cue] = ids;
+                }
+                ids.Add(item.Id);
+            }
+        }
+    }
+
+    void UnindexItemLocked(MemoryItem item)
+    {
+        if (_normalizedById.Remove(item.Id, out string normalized) &&
+            _byExact.TryGetValue(normalized, out var exactList))
+        {
+            exactList.Remove(item.Id);
+            if (exactList.Count == 0) _byExact.Remove(normalized);
+        }
+        if (!string.IsNullOrEmpty(item.Subject) && _bySubject.TryGetValue(item.Subject, out var subjectList))
+        {
+            subjectList.Remove(item.Id);
+            if (subjectList.Count == 0) _bySubject.Remove(item.Subject);
+        }
+        if (item.Cues != null)
+        {
+            for (int i = 0; i < item.Cues.Count; i++)
+            {
+                string cue = item.Cues[i];
+                if (string.IsNullOrEmpty(cue)) continue;
+                if (_cueIndex.TryGetValue(cue, out var ids))
+                {
+                    ids.Remove(item.Id);
+                    if (ids.Count == 0) _cueIndex.Remove(cue);
+                }
+            }
+        }
+    }
+
     bool RemoveMemoryLocked(string id)
     {
+        if (string.IsNullOrEmpty(id)) return false;
         _analysisCache.Remove(id);
         RemoveWorkingLocked(id);
-        if (_items.TryGetValue(id, out MemoryItem item)) AddCueFrequencyLocked(item, -1);
-        return _items.Remove(id);
+        bool existed = _items.TryGetValue(id, out MemoryItem item);
+        if (existed)
+        {
+            UnindexItemLocked(item);
+            AddCueFrequencyLocked(item, -1);
+            _items.Remove(id);
+        }
+        if (id == _lastStoredId)
+        {
+            _lastStoredId = "";
+            _lastStoredSequence = 0;
+        }
+        if (id == _lastReferencedId)
+        {
+            _lastReferencedId = "";
+            _lastReferencedSequence = 0;
+        }
+        return existed;
     }
 
     bool HousekeepingLocked(DateTime nowUtc)
@@ -1009,18 +1268,52 @@ public sealed class MemoryStore : IDisposable
     {
         var active = _items.Values.Where(i => !i.Archived).ToList();
         int overflow = active.Count - _capacity;
-        if (overflow <= 0) return;
-        var candidates = active
-            .Where(i => !i.Pinned)
-            .OrderBy(i => EffectiveStrength(i, nowUtc))
-            .ThenBy(i => i.CreatedUtc)
-            .ToList();
-        foreach (var item in candidates)
+        if (overflow > 0)
         {
-            if (overflow <= 0) break;
-            item.Archived = true;
-            overflow--;
+            var candidates = active
+                .Where(i => !i.Pinned)
+                .OrderBy(i => EffectiveStrength(i, nowUtc))
+                .ThenBy(i => i.CreatedUtc)
+                .ToList();
+            foreach (var item in candidates)
+            {
+                if (overflow <= 0) break;
+                item.Archived = true;
+                overflow--;
+            }
         }
+
+        // Bloat eviction: keep archived history bounded, including old superseded chain entries,
+        // while never evicting pinned memories.
+        int pruneThreshold = Math.Max(256, _capacity * 4);
+        if (_items.Count > pruneThreshold)
+        {
+            int excess = _items.Count - pruneThreshold;
+            var removable = _items.Values
+                .Where(i => i.Archived && !i.Pinned)
+                .OrderBy(i => i.LastReinforcedUtc)
+                .Take(excess)
+                .Select(i => i.Id)
+                .ToList();
+            for (int i = 0; i < removable.Count; i++)
+                RemoveMemoryLocked(removable[i]);
+        }
+    }
+
+    int PruneForSizeLocked(int desiredCount)
+    {
+        if (desiredCount <= 0) return 0;
+        var removable = _items.Values
+            .Where(i => !i.Pinned)
+            .OrderBy(i => i.Archived ? 0 : 1)
+            .ThenBy(i => i.LastReinforcedUtc)
+            .Take(desiredCount)
+            .Select(i => i.Id)
+            .ToList();
+        int removed = 0;
+        for (int i = 0; i < removable.Count; i++)
+            if (RemoveMemoryLocked(removable[i])) removed++;
+        return removed;
     }
 
     List<ScoredMemory> ScoreItemsLocked(string query, DateTime nowUtc, string context, bool includeArchived)
@@ -1262,12 +1555,33 @@ public sealed class MemoryStore : IDisposable
 
     void LinkAssociationsLocked(MemoryItem item)
     {
-        var activeOthers = _items.Values.Where(i => i.Id != item.Id && !i.Archived).ToList();
-        if (activeOthers.Count == 0) return;
-        int frequencyCeiling = Math.Max(3, (int)Math.Ceiling(activeOthers.Count * 0.25));
-        var itemTokens = new HashSet<string>(item.Cues, StringComparer.Ordinal);
-        foreach (var other in activeOthers)
+        var candidates = new HashSet<string>(StringComparer.Ordinal);
+        if (item.Cues != null)
         {
+            for (int i = 0; i < item.Cues.Count; i++)
+            {
+                string cue = item.Cues[i];
+                if (string.IsNullOrEmpty(cue)) continue;
+                if (!_cueIndex.TryGetValue(cue, out var ids)) continue;
+                foreach (string id in ids)
+                {
+                    if (id != item.Id) candidates.Add(id);
+                }
+            }
+        }
+        if (candidates.Count == 0) return;
+
+        int activeCount = 0;
+        foreach (var other in _items.Values)
+        {
+            if (other.Id != item.Id && !other.Archived) activeCount++;
+        }
+        if (activeCount == 0) return;
+        int frequencyCeiling = Math.Max(3, (int)Math.Ceiling(activeCount * 0.25));
+        var itemTokens = new HashSet<string>(item.Cues, StringComparer.Ordinal);
+        foreach (string candidateId in candidates)
+        {
+            if (!_items.TryGetValue(candidateId, out MemoryItem other) || other.Archived) continue;
             var shared = itemTokens.Intersect(other.Cues, StringComparer.Ordinal)
                 .Where(t => !WeakAssociationTokens.Contains(t))
                 .ToList();
@@ -1281,7 +1595,7 @@ public sealed class MemoryStore : IDisposable
 
     static void AddRelationshipLocked(MemoryItem item, string relatedId)
     {
-        if (string.IsNullOrWhiteSpace(relatedId) || item.RelatedIds.Contains(relatedId)) return;
+        if (string.IsNullOrWhiteSpace(relatedId) || relatedId == item.Id || item.RelatedIds.Contains(relatedId)) return;
         if (item.RelatedIds.Count >= MaxRelatedIds) item.RelatedIds.RemoveAt(0);
         item.RelatedIds.Add(relatedId);
     }
@@ -1328,6 +1642,7 @@ public sealed class MemoryStore : IDisposable
     void MutationLocked(bool immediate)
     {
         _dirty = true;
+        _saveRetryAttempts = 0;
         if (immediate)
         {
             SaveLocked();
@@ -1343,7 +1658,11 @@ public sealed class MemoryStore : IDisposable
         if (_dirty) return;
         try
         {
-            if (File.Exists(_path)) File.Copy(_path, _path + ".bak", overwrite: true);
+            if (File.Exists(_path))
+            {
+                RemoveReparsePointIfPresent(_path + ".bak");
+                File.Copy(_path, _path + ".bak", overwrite: true);
+            }
         }
         catch
         {
@@ -1370,21 +1689,51 @@ public sealed class MemoryStore : IDisposable
         {
             string directory = System.IO.Path.GetDirectoryName(_path);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-            var data = new MemoryFileData
+            byte[] bytes = null;
+            for (int guard = 0; guard < 64; guard++)
             {
-                SchemaVersion = CurrentSchemaVersion,
-                SavedUtc = DateTime.UtcNow,
-                Items = _items.Values.OrderBy(i => i.CreatedUtc).Select(CopyItem).ToList()
-            };
-            string json = JsonSerializer.Serialize(data, JsonOptions);
-            WriteAtomic(_path, json);
+                var data = new MemoryFileData
+                {
+                    SchemaVersion = CurrentSchemaVersion,
+                    SavedUtc = DateTime.UtcNow,
+                    Items = _items.Values.OrderBy(i => i.CreatedUtc).Select(CopyItem).ToList()
+                };
+                string json = JsonSerializer.Serialize(data, JsonOptions);
+                bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(json);
+                if (bytes.Length <= MaxFileBytes) break;
+                long over = (long)bytes.Length - MaxFileBytes;
+                int avg = Math.Max(128, bytes.Length / Math.Max(1, _items.Count));
+                int removeCount = (int)Math.Clamp((long)Math.Ceiling(over / (double)avg), 1L, 512L);
+                if (PruneForSizeLocked(removeCount) == 0)
+                    throw new InvalidOperationException("Memory file exceeds " + MaxFileBytes + " bytes and only pinned memories remain.");
+                bytes = null;
+            }
+            if (bytes == null)
+                throw new InvalidOperationException("Memory file size could not be bounded.");
+            WriteAtomic(_path, bytes);
             _dirty = false;
+            _saveRetryAttempts = 0;
             _lastPersistenceError = "";
         }
         catch (Exception ex)
         {
             _dirty = true;
             _lastPersistenceError = ex.GetType().Name + ": " + ex.Message;
+            bool retryable = ex is IOException || ex is UnauthorizedAccessException;
+            if (retryable && _saveRetryAttempts < 6)
+            {
+                _saveRetryAttempts++;
+                try
+                {
+                    if (!_disposed && _saveTimer != null)
+                    {
+                        int delayMs = Math.Min(30_000, (int)SaveRetryDelay.TotalMilliseconds * (1 << _saveRetryAttempts));
+                        _saveTimer.Change(TimeSpan.FromMilliseconds(delayMs), Timeout.InfiniteTimeSpan);
+                    }
+                }
+                catch (ObjectDisposedException) { }
+                catch (ArgumentOutOfRangeException) { }
+            }
         }
     }
 
@@ -1393,6 +1742,16 @@ public sealed class MemoryStore : IDisposable
         _items.Clear();
         _analysisCache.Clear();
         _cueDocumentFrequency.Clear();
+        _byExact.Clear();
+        _bySubject.Clear();
+        _cueIndex.Clear();
+        _normalizedById.Clear();
+        _workingIds.Clear();
+        _workingSince.Clear();
+        _lastStoredId = "";
+        _lastReferencedId = "";
+        _lastStoredSequence = 0;
+        _lastReferencedSequence = 0;
         MemoryFileData data = null;
         bool mainWasCorrupt = false;
         bool loadedBackup = false;
@@ -1414,23 +1773,51 @@ public sealed class MemoryStore : IDisposable
             PreserveCorruptCopy();
             if (loadedBackup)
             {
+                RemoveReparsePointIfPresent(_path);
                 try { File.Copy(_path + ".bak", _path, overwrite: true); } catch { }
             }
         }
 
-        foreach (MemoryItem raw in data.Items ?? new List<MemoryItem>())
+        int maxItems = Math.Min(Math.Max(_capacity * 4, 2000), 50000);
+        List<MemoryItem> rawItems = data.Items ?? new List<MemoryItem>();
+        if (rawItems.Count > maxItems)
         {
+            rawItems = rawItems.OrderByDescending(i => i == null ? DateTime.MinValue : NormalizeUtc(i.LastReinforcedUtc))
+                .ThenByDescending(i => i == null ? DateTime.MinValue : NormalizeUtc(i.CreatedUtc))
+                .Take(maxItems)
+                .ToList();
+        }
+        foreach (MemoryItem raw in rawItems)
+        {
+            if (_items.Count >= maxItems) break;
             if (raw == null || string.IsNullOrWhiteSpace(raw.Text)) continue;
             if (!Enum.IsDefined(typeof(MemoryKind), raw.Kind)) continue;
-            if (ContainsSecret(raw.Text, out _) || MetadataContainsSecret(raw.Subject, raw.Cues, raw.Context, raw.Trigger)) continue;
+            if (raw.Text.Length > MaxTextChars * 8) continue;
+            string rawSubject = TrimMetadata(raw.Subject, MaxMetadataChars);
+            string rawContext = TrimMetadata(raw.Context, MaxMetadataChars);
+            string rawTrigger = TrimMetadata(raw.Trigger, MaxMetadataChars);
+            string rawSource = TrimMetadata(raw.Source, MaxSourceChars);
+            var rawCues = raw.Cues == null
+                ? new List<string>()
+                : raw.Cues.Where(c => !string.IsNullOrWhiteSpace(c)).Take(25).Select(c => TrimMetadata(c, MaxCueChars)).ToList();
+            var rawRelated = raw.RelatedIds == null
+                ? new List<string>()
+                : raw.RelatedIds.Where(id => !string.IsNullOrWhiteSpace(id)).Take(MaxRelatedIds * 4)
+                    .Select(id => TrimMetadata(id.Trim(), MaxIdChars)).Where(id => id.Length != 0).ToList();
+            raw.Cues = rawCues;
+            raw.RelatedIds = rawRelated;
             MemoryItem item = CopyItem(raw);
             item.Text = CanonicalizeText(item.Text);
-            if (item.Text.Length == 0) continue;
+            if (item.Text.Length == 0 || item.Text.Length > MaxTextChars) continue;
+            if (ContainsSecret(item.Text, out _) || PrivacyRedactor.HasSecret(item.Text) ||
+                MetadataContainsSecret(rawSubject, rawCues, rawContext, rawTrigger) ||
+                ContainsSecret(rawSource, out _) || PrivacyRedactor.HasSecret(rawSource)) continue;
+            item.Id = TrimMetadata(item.Id, MaxIdChars);
             if (string.IsNullOrWhiteSpace(item.Id) || _items.ContainsKey(item.Id)) item.Id = NewId();
-            item.Subject = NormalizeSubjectKey(item.Subject);
-            item.Cues = (item.Cues ?? new List<string>()).Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim().ToLowerInvariant()).Distinct(StringComparer.Ordinal).Take(24).ToList();
+            item.Subject = NormalizeSubjectKey(rawSubject);
+            item.Cues = rawCues.Select(c => c.Trim().ToLowerInvariant()).Where(c => c.Length != 0).Distinct(StringComparer.Ordinal).Take(24).ToList();
             if (item.Cues.Count == 0) item.Cues = MergeCues(item.Text, item.Subject, null);
-            item.RelatedIds = (item.RelatedIds ?? new List<string>()).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).Take(MaxRelatedIds).ToList();
+            item.RelatedIds = rawRelated.Where(id => id != item.Id).Distinct(StringComparer.Ordinal).Take(MaxRelatedIds).ToList();
             item.Importance = Clamp01(item.Importance);
             item.Confidence = Clamp01(item.Confidence);
             item.Strength = double.IsNaN(item.Strength) || double.IsInfinity(item.Strength)
@@ -1439,18 +1826,35 @@ public sealed class MemoryStore : IDisposable
             item.HalfLifeDays = double.IsNaN(item.HalfLifeDays) || double.IsInfinity(item.HalfLifeDays) || item.HalfLifeDays <= 0
                 ? InitialHalfLifeDays(item.Kind, item.Importance)
                 : Math.Clamp(item.HalfLifeDays, 0.05, 365);
+            item.RecallCount = Math.Max(0, item.RecallCount);
+            item.ReinforceCount = Math.Max(0, item.ReinforceCount);
             item.CreatedUtc = NormalizeUtc(item.CreatedUtc);
             item.LastRecalledUtc = NormalizeUtc(item.LastRecalledUtc);
             item.LastReinforcedUtc = item.LastReinforcedUtc == DateTime.MinValue ? item.CreatedUtc : NormalizeUtc(item.LastReinforcedUtc);
             item.ExpiresUtc = NormalizeNullableUtc(item.ExpiresUtc);
             item.FiredUtc = NormalizeNullableUtc(item.FiredUtc);
-            item.Trigger = NormalizeTrigger(item.Trigger);
-            item.Source = item.Source ?? "";
-            item.Context = item.Context ?? "";
-            item.SupersededBy = item.SupersededBy ?? "";
+            item.Trigger = NormalizeTrigger(TrimMetadata(item.Trigger, MaxMetadataChars));
+            item.Source = rawSource;
+            item.Context = TrimMetadata(item.Context, MaxMetadataChars);
+            item.SupersededBy = TrimMetadata(item.SupersededBy, MaxIdChars);
             _items[item.Id] = item;
+            IndexItemLocked(item);
+        }
+        foreach (MemoryItem item in _items.Values)
+        {
+            if (item.RelatedIds.Count != 0)
+            {
+                item.RelatedIds = item.RelatedIds
+                    .Where(id => id != item.Id && _items.ContainsKey(id))
+                    .Distinct(StringComparer.Ordinal)
+                    .Take(MaxRelatedIds)
+                    .ToList();
+            }
+            if (!string.IsNullOrEmpty(item.SupersededBy) && !_items.ContainsKey(item.SupersededBy))
+                item.SupersededBy = "";
         }
         RebuildCueFrequencyLocked();
+        EnforceCapacityLocked(NowUtc);
     }
 
     static bool TryReadData(string path, out MemoryFileData data)
@@ -1458,6 +1862,8 @@ public sealed class MemoryStore : IDisposable
         data = null;
         try
         {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length > MaxFileBytes || (info.Attributes & FileAttributes.ReparsePoint) != 0) return false;
             string json = File.ReadAllText(path);
             if (string.IsNullOrWhiteSpace(json)) return false;
             var parsed = JsonSerializer.Deserialize<MemoryFileData>(json, JsonOptions);
@@ -1475,20 +1881,53 @@ public sealed class MemoryStore : IDisposable
     {
         try
         {
-            if (!File.Exists(_path)) return;
+            var info = new FileInfo(_path);
+            if (!info.Exists || info.Length > MaxFileBytes || (info.Attributes & FileAttributes.ReparsePoint) != 0) return;
             string copy = _path + ".corrupt-" + Guid.NewGuid().ToString("N");
             File.Copy(_path, copy, overwrite: false);
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(_path);
+                string pattern = System.IO.Path.GetFileName(_path) + ".corrupt-*";
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    var stale = new DirectoryInfo(dir).GetFiles(pattern)
+                        .OrderByDescending(f => f.LastWriteTimeUtc)
+                        .Skip(MaxCorruptCopies)
+                        .ToList();
+                    for (int i = 0; i < stale.Count; i++)
+                    {
+                        try { stale[i].Delete(); } catch { }
+                    }
+                }
+            }
+            catch { }
         }
         catch { }
     }
 
-    static void WriteAtomic(string path, string json)
+    static void RemoveReparsePointIfPresent(string path)
+    {
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) File.Delete(path);
+        }
+        catch { }
+    }
+
+    static void WriteAtomic(string path, byte[] bytes)
     {
         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         string backup = path + ".bak";
         try
         {
-            File.WriteAllText(temp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 8192, FileOptions.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            RemoveReparsePointIfPresent(path);
+            RemoveReparsePointIfPresent(backup);
             if (!File.Exists(path))
             {
                 File.Move(temp, path);
@@ -1500,8 +1939,16 @@ public sealed class MemoryStore : IDisposable
             try
             {
                 File.Copy(path, backup, overwrite: true);
-                File.Move(temp, path, overwrite: true);
-                replaced = true;
+                for (int attempt = 0; attempt < 3 && !replaced; attempt++)
+                {
+                    try
+                    {
+                        File.Move(temp, path, overwrite: true);
+                        replaced = true;
+                    }
+                    catch (IOException) when (attempt < 2) { Thread.Sleep(10); }
+                    catch (UnauthorizedAccessException) when (attempt < 2) { Thread.Sleep(10); }
+                }
             }
             catch (Exception ex)
             {
@@ -1527,20 +1974,36 @@ public sealed class MemoryStore : IDisposable
         }
     }
 
+    static bool ContainsWord(string haystack, string needle)
+    {
+        if (string.IsNullOrEmpty(haystack) || string.IsNullOrEmpty(needle)) return false;
+        int start = 0;
+        while (true)
+        {
+            int idx = haystack.IndexOf(needle, start, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            bool leftOk = idx == 0 || !char.IsLetterOrDigit(haystack[idx - 1]);
+            int end = idx + needle.Length;
+            bool rightOk = end == haystack.Length || !char.IsLetterOrDigit(haystack[end]);
+            if (leftOk && rightOk) return true;
+            start = idx + 1;
+        }
+    }
+
     static bool TriggerMatches(string trigger, string normalizedInput)
     {
-        string t = NormalizeForCompare(trigger ?? "");
-        if (t.Length == 0) return false;
-        if (normalizedInput.Contains(t, StringComparison.Ordinal) || (normalizedInput.Length >= 4 && t.Contains(normalizedInput, StringComparison.Ordinal))) return true;
         string raw = (trigger ?? "").Trim().ToLowerInvariant();
         if (raw.StartsWith("open:", StringComparison.Ordinal))
         {
             string app = NormalizeForCompare(raw.Substring(5));
-            bool saysOpen = normalizedInput.Contains("open", StringComparison.Ordinal) || normalizedInput.Contains("launch", StringComparison.Ordinal) ||
-                            normalizedInput.Contains("start", StringComparison.Ordinal) || normalizedInput.StartsWith("open ", StringComparison.Ordinal);
-            return app.Length != 0 && normalizedInput.Contains(app, StringComparison.Ordinal) && (saysOpen || normalizedInput == "open " + app);
+            if (app.Length == 0 || normalizedInput.Length == 0) return false;
+            bool saysOpen = ContainsWord(normalizedInput, "open") || ContainsWord(normalizedInput, "launch") || ContainsWord(normalizedInput, "start");
+            return saysOpen && ContainsWord(normalizedInput, app);
         }
-        return false;
+        string t = NormalizeForCompare(raw);
+        if (t.Length == 0 || normalizedInput.Length == 0) return false;
+        if (normalizedInput == t || ContainsWord(normalizedInput, t)) return true;
+        return normalizedInput.Length >= 4 && ContainsWord(t, normalizedInput);
     }
 
     static MemoryItem CopyItem(MemoryItem item)
@@ -1613,7 +2076,7 @@ public sealed class MemoryStore : IDisposable
     static string KeyPart(string value)
     {
         string n = (value ?? "").ToLowerInvariant().Replace('’', '\'');
-        n = Regex.Replace(n, @"[^a-z0-9]+", "-").Trim('-');
+        n = NonAlnumDashRegex.Replace(n, "-").Trim('-');
         while (n.Contains("--", StringComparison.Ordinal)) n = n.Replace("--", "-");
         return n;
     }
@@ -1621,8 +2084,8 @@ public sealed class MemoryStore : IDisposable
     static string NormalizeSubjectKey(string subject)
     {
         string n = (subject ?? "").ToLowerInvariant().Replace('’', '\'');
-        n = Regex.Replace(n, @"\s+", "-");
-        n = Regex.Replace(n, @"[^a-z0-9:-]+", "");
+        n = WhitespaceDashRegex.Replace(n, "-");
+        n = NonSubjectCharsRegex.Replace(n, "");
         while (n.Contains("--", StringComparison.Ordinal)) n = n.Replace("--", "-");
         return n.Trim('-', ':');
     }
@@ -1636,8 +2099,8 @@ public sealed class MemoryStore : IDisposable
     {
         if (string.IsNullOrWhiteSpace(text)) return "";
         string n = text.Replace('’', '\'').ToLowerInvariant();
-        n = Regex.Replace(n, @"[^a-z0-9]+", " ");
-        return Regex.Replace(n, "\\s+", " ").Trim();
+        n = NonAlnumSpaceRegex.Replace(n, " ");
+        return WhitespaceRegex.Replace(n, " ").Trim();
     }
 
     static bool PassesLuhn(string digits)

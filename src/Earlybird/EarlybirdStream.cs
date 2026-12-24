@@ -341,8 +341,13 @@ public sealed class EarlybirdModel
     public EarlybirdUpdate Transcribe(ReadOnlySpan<float> pcm16kFloat, int guessWords = 0)
     {
         var stream = MakeStream(guessWords);
-        stream.StepRaw(pcm16kFloat, includeGuess: guessWords > 0);
-        return stream.CurrentUpdate();
+        if (!pcm16kFloat.IsEmpty)
+        {
+            // Feed in 80 ms steps so the decoder stays bounded and Finish() can flush the encoder tail.
+            stream.Feed(pcm16kFloat, includeGuess: guessWords > 0);
+        }
+
+        return stream.Finish();
     }
 
     private static bool HasRequiredAssets(string dir) =>
@@ -509,6 +514,11 @@ public sealed class EarlybirdStream
             }
 
             int d = numHeads * headDim;
+            if (numHeads != K.Length ||
+                kFlat.Length < (long)frames * d || vFlat.Length < (long)frames * d)
+            {
+                return;
+            }
             int startFrame = Len;
             EnsureCapacity(startFrame + frames, headDim);
 
@@ -546,6 +556,13 @@ public sealed class EarlybirdStream
 
     // Streaming audio & incremental model state
     private int _nSamples;
+    private int _voicedSamples;
+    private int _silenceSinceVoiced;
+    private float _utterancePeak;
+    private const float SpeechRmsFloor = 0.0012f;
+    private const float SpeechPeakFloor = 0.010f;
+    private const int TailFlushSamples = EarlybirdModel.SampleRate * 300 / 1000;
+    private const int MaxTrailingSilenceSamples = EarlybirdModel.SampleRate * 400 / 1000;
     private readonly FloatBuffer _buf = new(); // audio short of a whole 80 ms (1280-sample) step
     private readonly FloatBuffer _rem = new(); // audio short of a whole 5 ms (80-sample) frame
     private float[] _c0 = Array.Empty<float>(); // time-major [T, 320]
@@ -660,6 +677,9 @@ public sealed class EarlybirdStream
     public void Reset()
     {
         _nSamples = 0;
+        _voicedSamples = 0;
+        _silenceSinceVoiced = 0;
+        _utterancePeak = 0f;
         _buf.Clear();
         _rem.Clear();
         _c0 = Array.Empty<float>();
@@ -703,7 +723,7 @@ public sealed class EarlybirdStream
         }
 
         _buf.Append(samples);
-        var updates = new List<EarlybirdUpdate>();
+        List<EarlybirdUpdate>? updates = null;
         const int step = EarlybirdModel.StepSamples;
         int consumed = 0;
 
@@ -713,6 +733,7 @@ public sealed class EarlybirdStream
             consumed += step;
             bool isLastStep = (_buf.Count - consumed) < step;
             StepRaw(chunk, includeGuess: includeGuess && isLastStep);
+            updates ??= new List<EarlybirdUpdate>(1);
             updates.Add(CurrentUpdate());
         }
 
@@ -721,7 +742,7 @@ public sealed class EarlybirdStream
             _buf.RemovePrefix(consumed);
         }
 
-        return updates;
+        return updates ?? (IReadOnlyList<EarlybirdUpdate>)Array.Empty<EarlybirdUpdate>();
     }
 
     /// <summary>
@@ -743,31 +764,70 @@ public sealed class EarlybirdStream
         }
 
         int consumed = fullSteps * step;
-        float[] batchChunk = _buf.AsSpan(0, consumed).ToArray();
+        StepRaw(_buf.AsSpan(0, consumed), includeGuess: includeGuess);
         _buf.RemovePrefix(consumed);
-        StepRaw(batchChunk, includeGuess: includeGuess);
         return CurrentUpdate();
     }
 
     /// <summary>
-    /// Decode any remaining samples (&lt; 80 ms) and return the final <see cref="EarlybirdUpdate"/> (skips guess decoding).
+    /// Decode any remaining samples (&lt; 80 ms), flush the encoder's provisional lookahead tail,
+    /// and return the final <see cref="EarlybirdUpdate"/> (skips guess decoding).
     /// </summary>
     public EarlybirdUpdate Finish()
     {
         if (_buf.Count > 0)
         {
-            float[] chunk = _buf.ToArray();
+            StepRaw(_buf.AsSpan(0, _buf.Count), includeGuess: false);
             _buf.Clear();
-            StepRaw(chunk, includeGuess: false);
-        }
-        else
-        {
-            _guessToks.Clear();
-            _guessProbs.Clear();
         }
 
+        FlushEncoderTailAndDecode();
+        _guessToks.Clear();
+        _guessProbs.Clear();
         return CurrentUpdate();
     }
+
+    private void FlushEncoderTailAndDecode()
+    {
+        if (_nSamples <= 0) return;
+        var zeros = new float[TailFlushSamples];
+        (float[] embedded, int embLen) = Embed(zeros);
+        if (embLen <= 0) return;
+        (int nFin, float[] prov, int provLen) = Encode(embedded, embLen);
+        const int d = EarlybirdModel.HiddenSize;
+        int finAllLen = _finLen[6];
+        if (nFin > 0)
+        {
+            int startFrame = finAllLen - nFin;
+            AppendCrossKVInPlace(_fin[6].AsSpan(startFrame * d, nFin * d), nFin, startFrame);
+        }
+
+        if (!HasSpeechEnergy()) return;
+        int savedCrossLen = _cross[0].Len;
+        try
+        {
+            if (provLen > 0) AppendCrossKVInPlace(prov.AsSpan(0, provLen * d), provLen, finAllLen);
+            double t = (double)_nSamples / EarlybirdModel.SampleRate;
+            int maxNew = Math.Max(_hyp.Count + 2, (int)(t * _tokPerSecond) + 8);
+            if (maxNew < 1) maxNew = 1;
+            Decode(maxNew, includeGuess: false);
+        }
+        finally
+        {
+            if (provLen > 0)
+            {
+                for (int i = 0; i < EarlybirdModel.NumLayers; i++)
+                {
+                    _cross[i].Trim(savedCrossLen);
+                }
+            }
+        }
+    }
+
+    private bool HasSpeechEnergy() =>
+        _utterancePeak >= SpeechPeakFloor &&
+        _voicedSamples >= EarlybirdModel.SampleRate / 10 &&
+        _silenceSinceVoiced <= MaxTrailingSilenceSamples;
 
     public EarlybirdUpdate CurrentUpdate()
     {
@@ -775,17 +835,45 @@ public sealed class EarlybirdStream
             (double)_nSamples / EarlybirdModel.SampleRate * 1000.0,
             MidpointRounding.AwayFromZero) / 1000.0;
 
-        return new EarlybirdUpdate(
-            roundedTime,
-            _model.Tokenizer.DecodeTokens(_hyp),
-            _model.Tokenizer.DecodeWordsWithConfidences(_hyp, _probs),
-            _model.Tokenizer.DecodeWordsWithConfidences(_guessToks, _guessProbs));
+        IReadOnlyList<EarlybirdWord> rawWords = _model.Tokenizer.DecodeWordsWithConfidences(_hyp, _probs);
+        IReadOnlyList<EarlybirdWord> words = EarlybirdTranscript.DeduplicateWords(rawWords);
+        string text = words.Count > 0
+            ? EarlybirdTranscript.JoinWords(words)
+            : EarlybirdTranscript.CollapseImmediateRepeats(_model.Tokenizer.DecodeTokens(_hyp));
+        IReadOnlyList<EarlybirdWord> rawGuess = _model.Tokenizer.DecodeWordsWithConfidences(_guessToks, _guessProbs);
+        IReadOnlyList<EarlybirdWord> guess = EarlybirdTranscript.DeduplicateWords(rawGuess);
+
+        return new EarlybirdUpdate(roundedTime, text, words, guess);
     }
 
     // MARK: - Core Step
 
     internal void StepRaw(ReadOnlySpan<float> chunk, bool includeGuess = true)
     {
+        _guessToks.Clear();
+        _guessProbs.Clear();
+        float stepPeak = 0f;
+        double sumSq = 0;
+        for (int i = 0; i < chunk.Length; i++)
+        {
+            float v = chunk[i];
+            if (!float.IsFinite(v)) continue;
+            float a = MathF.Abs(v);
+            if (a > stepPeak) stepPeak = a;
+            sumSq += (double)v * v;
+        }
+
+        float stepRms = chunk.Length > 0 ? (float)Math.Sqrt(sumSq / chunk.Length) : 0f;
+        if (stepPeak > _utterancePeak) _utterancePeak = stepPeak;
+        if (stepRms >= SpeechRmsFloor && stepPeak >= SpeechPeakFloor * 0.5f)
+        {
+            _voicedSamples += chunk.Length;
+            _silenceSinceVoiced = 0;
+        }
+        else
+        {
+            _silenceSinceVoiced += chunk.Length;
+        }
         _nSamples += chunk.Length;
         (float[] embedded, int embLen) = Embed(chunk);
         (int nFin, float[] prov, int provLen) = Encode(embedded, embLen);
@@ -799,19 +887,19 @@ public sealed class EarlybirdStream
         }
 
         double t = (double)_nSamples / EarlybirdModel.SampleRate;
-        if (t < _minSeconds || (finAllLen + provLen) == 0)
+        if (t < _minSeconds || (finAllLen + provLen) == 0 || !HasSpeechEnergy())
         {
             return;
         }
 
         int savedCrossLen = _cross[0].Len;
-        if (provLen > 0)
-        {
-            AppendCrossKVInPlace(prov.AsSpan(0, provLen * d), provLen, finAllLen);
-        }
-
         try
         {
+            if (provLen > 0)
+            {
+                AppendCrossKVInPlace(prov.AsSpan(0, provLen * d), provLen, finAllLen);
+            }
+
             int maxNew = (int)(t * _tokPerSecond) + 4;
             Decode(maxNew, includeGuess);
         }
@@ -1050,31 +1138,18 @@ public sealed class EarlybirdStream
                     int hOff = head * hd;
                     float* qPtr = qBase + rowOff + hOff;
 
-                    float maxScore = float.NegativeInfinity;
                     for (int idx = 0; idx < winLen; idx++)
                     {
                         int ki = kStart + idx;
-                        float s = EarlybirdMath.DotPtr(qPtr, kBase + ki * d + hOff, hd) * scale;
-                        scBase[idx] = s;
-                        if (s > maxScore)
-                        {
-                            maxScore = s;
-                        }
+                        scBase[idx] = EarlybirdMath.DotPtr(qPtr, kBase + ki * d + hOff, hd) * scale;
                     }
 
-                    float sumExp = 0.0f;
-                    for (int idx = 0; idx < winLen; idx++)
-                    {
-                        float e = MathF.Exp(scBase[idx] - maxScore);
-                        scBase[idx] = e;
-                        sumExp += e;
-                    }
-
-                    float invSum = 1.0f / MathF.Max(sumExp, 1e-12f);
+                    EarlybirdMath.SoftmaxInPlace(new Span<float>(scBase, winLen));
                     float* oPtr = aBase + rowOff + hOff;
                     for (int idx = 0; idx < winLen; idx++)
                     {
-                        float w = scBase[idx] * invSum;
+                        float w = scBase[idx];
+                        if (w == 0.0f) continue;
                         int ki = kStart + idx;
                         EarlybirdMath.AxpyInPlacePtr(oPtr, w, vBase + ki * d + hOff, hd);
                     }
@@ -1203,12 +1278,16 @@ public sealed class EarlybirdStream
         const int hd = EarlybirdModel.HeadDim;
 
         float[] normed = EarlybirdMath.ApplyLayerNorm(x, frames, d, _model.EncoderFinalNormGammaBaked, unitOffset: 0.0f);
-        int maxIdx = _model.PosEmbFrames - 1;
         float[] posEmb = _model.PosEmb;
-        for (int t = 0; t < frames; t++)
+        if (posEmb.Length >= d)
         {
-            int posIdx = Math.Min(startPos + t, maxIdx);
-            EarlybirdMath.AddInPlace(normed.AsSpan(t * d, d), posEmb.AsSpan(posIdx * d, d));
+            int maxIdx = Math.Max(0, _model.PosEmbFrames - 1);
+            for (int t = 0; t < frames; t++)
+            {
+                int posIdx = Math.Min(Math.Max(0, startPos + t), maxIdx);
+                if ((posIdx + 1) * d <= posEmb.Length)
+                    EarlybirdMath.AddInPlace(normed.AsSpan(t * d, d), posEmb.AsSpan(posIdx * d, d));
+            }
         }
 
         for (int i = 0; i < EarlybirdModel.NumLayers; i++)
@@ -1360,30 +1439,18 @@ public sealed class EarlybirdStream
                         int validK = pastLen + qi + 1;
                         float* qPtr = qBase + qi * d + hOff;
 
-                        float maxS = float.NegativeInfinity;
                         for (int ki = 0; ki < validK; ki++)
                         {
-                            float s = EarlybirdMath.DotPtr(hkPtr + ki * hd, qPtr, hd) * scale;
-                            scBase[ki] = s;
-                            if (s > maxS)
-                            {
-                                maxS = s;
-                            }
+                            scBase[ki] = EarlybirdMath.DotPtr(hkPtr + ki * hd, qPtr, hd) * scale;
                         }
 
-                        float sumExp = 0.0f;
-                        for (int ki = 0; ki < validK; ki++)
-                        {
-                            float e = MathF.Exp(scBase[ki] - maxS);
-                            scBase[ki] = e;
-                            sumExp += e;
-                        }
-
-                        float invSum = 1.0f / MathF.Max(sumExp, 1e-12f);
+                        EarlybirdMath.SoftmaxInPlace(new Span<float>(scBase, validK));
                         float* oPtr = oBase + qi * d + hOff;
                         for (int ki = 0; ki < validK; ki++)
                         {
-                            EarlybirdMath.AxpyInPlacePtr(oPtr, scBase[ki] * invSum, hvPtr + ki * hd, hd);
+                            float w = scBase[ki];
+                            if (w == 0.0f) continue;
+                            EarlybirdMath.AxpyInPlacePtr(oPtr, w, hvPtr + ki * hd, hd);
                         }
                     }
                 }
@@ -1417,30 +1484,18 @@ public sealed class EarlybirdStream
                     {
                         float* qPtr = qBase + qi * d + hOff;
 
-                        float maxS = float.NegativeInfinity;
                         for (int ki = 0; ki < encLen; ki++)
                         {
-                            float s = EarlybirdMath.DotPtr(ekPtr + ki * hd, qPtr, hd) * scale;
-                            scBase[ki] = s;
-                            if (s > maxS)
-                            {
-                                maxS = s;
-                            }
+                            scBase[ki] = EarlybirdMath.DotPtr(ekPtr + ki * hd, qPtr, hd) * scale;
                         }
 
-                        float sumExp = 0.0f;
-                        for (int ki = 0; ki < encLen; ki++)
-                        {
-                            float e = MathF.Exp(scBase[ki] - maxS);
-                            scBase[ki] = e;
-                            sumExp += e;
-                        }
-
-                        float invSum = 1.0f / MathF.Max(sumExp, 1e-12f);
+                        EarlybirdMath.SoftmaxInPlace(new Span<float>(scBase, encLen));
                         float* oPtr = oBase + qi * d + hOff;
                         for (int ki = 0; ki < encLen; ki++)
                         {
-                            EarlybirdMath.AxpyInPlacePtr(oPtr, scBase[ki] * invSum, evPtr + ki * hd, hd);
+                            float w = scBase[ki];
+                            if (w == 0.0f) continue;
+                            EarlybirdMath.AxpyInPlacePtr(oPtr, w, evPtr + ki * hd, hd);
                         }
                     }
                 }
@@ -1450,7 +1505,7 @@ public sealed class EarlybirdStream
 
     private void Decode(int maxNew, bool includeGuess)
     {
-        int[] prev = _hyp.ToArray();
+        int prevLen = _hyp.Count;
         int V = _model.VocabSize;
         for (int i = 0; i < EarlybirdModel.NumLayers; i++)
         {
@@ -1458,25 +1513,27 @@ public sealed class EarlybirdStream
         }
 
         // Check all prior hypothesis tokens in one batched parallel pass
-        var inputIds = new int[1 + prev.Length];
+        var inputIds = new int[1 + prevLen];
         inputIds[0] = EarlybirdModel.BosTokenId;
-        if (prev.Length > 0)
+        for (int i = 0; i < prevLen; i++)
         {
-            Array.Copy(prev, 0, inputIds, 1, prev.Length);
+            inputIds[i + 1] = _hyp[i];
         }
 
         float[] logits = RunDecoder(inputIds, pos0: 0);
 
         int keep = 0;
         int lastBiasedRow = -1;
-        var keptProbs = new List<float>(prev.Length);
-        while (keep < prev.Length && keep < maxNew)
+        (int Token, float Prob)? mismatchedChoice = null;
+        var keptProbs = new List<float>(prevLen);
+        while (keep < prevLen && keep < maxNew)
         {
             ApplyDormantWakeBias(logits, keep * V);
             lastBiasedRow = keep;
             (int bestTok, float prob) = EarlybirdMath.ArgmaxAndProb(logits, keep * V, V, _workspace);
-            if (bestTok != prev[keep])
+            if (bestTok != _hyp[keep])
             {
+                mismatchedChoice = (bestTok, prob);
                 break;
             }
 
@@ -1487,7 +1544,7 @@ public sealed class EarlybirdStream
         var toks = new List<int>(keep + 8);
         for (int i = 0; i < keep; i++)
         {
-            toks.Add(prev[i]);
+            toks.Add(_hyp[i]);
         }
 
         List<float> tokProbs = keptProbs;
@@ -1498,11 +1555,19 @@ public sealed class EarlybirdStream
 
         if (toks.Count < maxNew)
         {
-            if (lastBiasedRow < keep)
+            (int Token, float Prob) nextChoice;
+            if (mismatchedChoice.HasValue)
             {
-                ApplyDormantWakeBias(logits, keep * V);
+                nextChoice = mismatchedChoice.Value;
             }
-            (int Token, float Prob) nextChoice = EarlybirdMath.ArgmaxAndProb(logits, keep * V, V, _workspace);
+            else
+            {
+                if (lastBiasedRow < keep)
+                {
+                    ApplyDormantWakeBias(logits, keep * V);
+                }
+                nextChoice = EarlybirdMath.ArgmaxAndProb(logits, keep * V, V, _workspace);
+            }
             Span<int> singleTok = stackalloc int[1];
             while (toks.Count < maxNew)
             {
@@ -1541,8 +1606,6 @@ public sealed class EarlybirdStream
 
     private void DecodeGuess(int startPos)
     {
-        var g = new List<int>();
-        var p = new List<float>();
         int words = 0;
         int t = EarlybirdModel.EosTokenId;
         int pos = startPos;
@@ -1571,11 +1634,8 @@ public sealed class EarlybirdStream
                 }
             }
 
-            g.Add(t);
-            p.Add(choice.Prob);
+            _guessToks.Add(t);
+            _guessProbs.Add(choice.Prob);
         }
-
-        _guessToks.AddRange(g);
-        _guessProbs.AddRange(p);
     }
 }

@@ -1,4 +1,5 @@
 ﻿#nullable enable
+using System.Buffers;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -12,6 +13,203 @@ namespace Lightning.Earlybird;
 /// (product of its subword token probabilities).
 /// </summary>
 public sealed record EarlybirdWord(string Text, float Confidence);
+
+/// <summary>
+/// Shared transcript hygiene for Earlybird updates: whitespace/punctuation normalization, canonical
+/// comparison keys for partial stability, and immediate n-gram repeat collapse for window overlap.
+/// </summary>
+internal static class EarlybirdTranscript
+{
+    private static readonly HashSet<string> AllowedSingleWordRepeats = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "no", "nope", "wait", "go", "bye", "ha", "very", "really", "yes", "yeah", "ok", "okay",
+        "again", "stop", "please", "so", "too", "right", "well", "now", "there", "one", "more",
+    };
+
+    internal static string Normalize(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        var sb = new StringBuilder(text.Length);
+        bool pendingSpace = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsWhiteSpace(c))
+            {
+                pendingSpace = sb.Length > 0;
+                continue;
+            }
+
+            if (pendingSpace)
+            {
+                bool attachesToPrevious = c is '.' or ',' or '!' or '?' or ';' or ':' or ')' or ']' or '}' || c == '\'' || c == '\u2019';
+                if (!attachesToPrevious) sb.Append(' ');
+                pendingSpace = false;
+            }
+
+            sb.Append(c);
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    internal static string CanonicalKey(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return string.Empty;
+        var sb = new StringBuilder(text.Length);
+        bool pendingSpace = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsLetterOrDigit(c))
+            {
+                if (pendingSpace && sb.Length > 0) sb.Append(' ');
+                sb.Append(char.ToLowerInvariant(c));
+                pendingSpace = false;
+            }
+            else if (c == '\'' || c == '\u2019')
+            {
+                continue;
+            }
+            else
+            {
+                pendingSpace = true;
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    internal static string CollapseImmediateRepeats(string? text)
+    {
+        string normalized = Normalize(text);
+        if (normalized.Length == 0) return string.Empty;
+        string[] raw = normalized.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (raw.Length < 2) return normalized;
+        var tokens = new List<string>(raw.Length);
+        var keys = new List<string>(raw.Length);
+        for (int idx = 0; idx < raw.Length; idx++)
+        {
+            string tok = raw[idx];
+            string key = CanonicalKey(tok);
+            if (key.Length == 0)
+            {
+                if (tokens.Count > 0) tokens[^1] += tok;
+                continue;
+            }
+
+            tokens.Add(tok);
+            keys.Add(key);
+        }
+
+        if (tokens.Count < 2) return Normalize(string.Join(" ", tokens));
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            int count = keys.Count;
+            int maxRun = Math.Min(12, count / 2);
+            for (int n = maxRun; n >= 1 && !changed; n--)
+            {
+                for (int i = 0; i + n * 2 <= count; i++)
+                {
+                    bool same = true;
+                    for (int k = 0; k < n; k++)
+                    {
+                        if (!string.Equals(keys[i + k], keys[i + n + k], StringComparison.Ordinal))
+                        {
+                            same = false;
+                            break;
+                        }
+                    }
+
+                    if (!same) continue;
+                    if (n == 1 && AllowedSingleWordRepeats.Contains(keys[i])) continue;
+                    tokens.RemoveRange(i + n, n);
+                    keys.RemoveRange(i + n, n);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        return Normalize(string.Join(" ", tokens));
+    }
+
+    internal static IReadOnlyList<EarlybirdWord> DeduplicateWords(IReadOnlyList<EarlybirdWord> words)
+    {
+        if (words is null || words.Count == 0) return Array.Empty<EarlybirdWord>();
+        var tokens = new List<EarlybirdWord>(words.Count);
+        var keys = new List<string>(words.Count);
+        for (int idx = 0; idx < words.Count; idx++)
+        {
+            EarlybirdWord word = words[idx];
+            if (string.IsNullOrWhiteSpace(word.Text)) continue;
+            string key = CanonicalKey(word.Text);
+            if (key.Length == 0)
+            {
+                if (tokens.Count > 0)
+                {
+                    EarlybirdWord prev = tokens[^1];
+                    tokens[^1] = new EarlybirdWord(prev.Text + word.Text, prev.Confidence);
+                }
+                continue;
+            }
+
+            tokens.Add(word);
+            keys.Add(key);
+        }
+
+        if (tokens.Count < 2) return tokens;
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            int count = keys.Count;
+            int maxRun = Math.Min(12, count / 2);
+            for (int n = maxRun; n >= 1 && !changed; n--)
+            {
+                for (int i = 0; i + n * 2 <= count; i++)
+                {
+                    bool same = true;
+                    for (int k = 0; k < n; k++)
+                    {
+                        if (!string.Equals(keys[i + k], keys[i + n + k], StringComparison.Ordinal))
+                        {
+                            same = false;
+                            break;
+                        }
+                    }
+
+                    if (!same) continue;
+                    if (n == 1 && AllowedSingleWordRepeats.Contains(keys[i])) continue;
+                    for (int k = 0; k < n; k++)
+                    {
+                        EarlybirdWord first = tokens[i + k];
+                        EarlybirdWord dup = tokens[i + n + k];
+                        if (dup.Confidence > first.Confidence)
+                            tokens[i + k] = new EarlybirdWord(first.Text, dup.Confidence);
+                    }
+
+                    tokens.RemoveRange(i + n, n);
+                    keys.RemoveRange(i + n, n);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        return tokens;
+    }
+
+    internal static string JoinWords(IReadOnlyList<EarlybirdWord> words)
+    {
+        if (words is null || words.Count == 0) return string.Empty;
+        var parts = new string[words.Count];
+        for (int i = 0; i < words.Count; i++) parts[i] = words[i].Text;
+        return Normalize(string.Join(" ", parts));
+    }
+}
 
 /// <summary>
 /// Snapshot emitted after each 80 ms (1,280-sample) incremental audio step or utterance finish.
@@ -368,55 +566,89 @@ public sealed class EarlybirdTokenizer
             return string.Empty;
         }
 
-        var bytes = new List<byte>(tokenIds.Length * 4);
         string[] table = _idToToken;
-        Span<byte> tmp = stackalloc byte[256];
+        int initial = Math.Clamp(tokenIds.Length * 4, 64, 4096);
+        byte[] rented = ArrayPool<byte>.Shared.Rent(initial);
+        Span<char> chars = stackalloc char[256];
+        int length = 0;
 
-        for (int i = 0; i < tokenIds.Length; i++)
+        try
         {
-            int id = tokenIds[i];
-            if (id <= 2 || id >= table.Length)
+            for (int i = 0; i < tokenIds.Length; i++)
             {
-                continue;
-            }
-
-            string piece = table[id];
-            if (piece.Length == 6
-                && piece[0] == '<'
-                && piece[1] == '0'
-                && piece[2] == 'x'
-                && piece[5] == '>'
-                && byte.TryParse(piece.AsSpan(3, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte byteVal))
-            {
-                bytes.Add(byteVal);
-            }
-            else if (piece.Length > 0)
-            {
-                string replaced = piece.IndexOf(SentencePieceSpace) >= 0
-                    ? piece.Replace(SentencePieceSpace, ' ')
-                    : piece;
-                int maxByteCount = Encoding.UTF8.GetByteCount(replaced);
-                if (maxByteCount <= tmp.Length)
+                int id = tokenIds[i];
+                if (id <= 2 || id >= table.Length)
                 {
-                    int written = Encoding.UTF8.GetBytes(replaced.AsSpan(), tmp);
-                    for (int b = 0; b < written; b++)
+                    continue;
+                }
+
+                string piece = table[id];
+                if (piece.Length == 0)
+                {
+                    continue;
+                }
+
+                if (piece.Length == 6
+                    && piece[0] == '<'
+                    && piece[1] == '0'
+                    && piece[2] == 'x'
+                    && piece[5] == '>'
+                    && byte.TryParse(piece.AsSpan(3, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte byteVal))
+                {
+                    rented = EnsureDecodeCapacity(rented, length, length + 1);
+                    rented[length++] = byteVal;
+                    continue;
+                }
+
+                int maxBytes = Encoding.UTF8.GetMaxByteCount(piece.Length);
+                rented = EnsureDecodeCapacity(rented, length, length + maxBytes);
+                if (piece.Length <= chars.Length)
+                {
+                    int charCount = 0;
+                    for (int c = 0; c < piece.Length; c++)
                     {
-                        bytes.Add(tmp[b]);
+                        char ch = piece[c];
+                        chars[charCount++] = ch == SentencePieceSpace ? ' ' : ch;
                     }
+
+                    length += Encoding.UTF8.GetBytes(chars.Slice(0, charCount), rented.AsSpan(length));
                 }
                 else
                 {
-                    bytes.AddRange(Encoding.UTF8.GetBytes(replaced));
+                    string replaced = piece.Replace(SentencePieceSpace, ' ');
+                    length += Encoding.UTF8.GetBytes(replaced.AsSpan(), rented.AsSpan(length));
                 }
             }
-        }
 
-        if (bytes.Count == 0)
+            if (length == 0)
+            {
+                return string.Empty;
+            }
+
+            return EarlybirdTranscript.Normalize(Encoding.UTF8.GetString(rented, 0, length));
+        }
+        finally
         {
-            return string.Empty;
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static byte[] EnsureDecodeCapacity(byte[] rented, int length, int required)
+    {
+        if (required <= rented.Length)
+        {
+            return rented;
         }
 
-        return Encoding.UTF8.GetString(CollectionsMarshal.AsSpan(bytes)).Trim();
+        int nextSize = Math.Max(required, Math.Max(256, rented.Length * 2));
+        byte[] next = ArrayPool<byte>.Shared.Rent(nextSize);
+        if (length > 0)
+        {
+            rented.AsSpan(0, length).CopyTo(next);
+        }
+
+        ArrayPool<byte>.Shared.Return(rented);
+        return next;
     }
 
     /// <summary>
@@ -469,27 +701,42 @@ public sealed class EarlybirdTokenizer
         }
 
         var result = new List<EarlybirdWord>();
-        int start = 0;
-        for (int i = 1; i <= tokenIds.Length; i++)
-        {
-            if (i == tokenIds.Length || IsStart(tokenIds[i]))
-            {
-                string word = DecodeTokens(tokenIds.Slice(start, i - start));
-                if (word.Length > 0)
-                {
-                    float prod = 1.0f;
-                    for (int k = start; k < i; k++)
-                    {
-                        prod *= confidences[k];
-                    }
+        var wordIds = new List<int>(8);
+        var wordProbs = new List<float>(8);
 
-                    result.Add(new EarlybirdWord(word, prod));
+        void FlushWord()
+        {
+            if (wordIds.Count == 0) return;
+            string word = DecodeTokens(wordIds);
+            if (word.Length > 0)
+            {
+                float prod = 1.0f;
+                for (int k = 0; k < wordProbs.Count; k++)
+                {
+                    float c = wordProbs[k];
+                    if (!float.IsFinite(c)) c = 0.0f;
+                    prod *= Math.Clamp(c, 0.0f, 1.0f);
                 }
 
-                start = i;
+                result.Add(new EarlybirdWord(word, prod));
             }
+
+            wordIds.Clear();
+            wordProbs.Clear();
         }
 
+        for (int i = 0; i < tokenIds.Length; i++)
+        {
+            int id = tokenIds[i];
+            if (id <= 2 || id >= _idToToken.Length) continue;
+            if (IsStart(id) && wordIds.Count > 0) FlushWord();
+            wordIds.Add(id);
+            float c = confidences[i];
+            if (!float.IsFinite(c)) c = 0.0f;
+            wordProbs.Add(Math.Clamp(c, 0.0f, 1.0f));
+        }
+
+        FlushWord();
         return result;
     }
 
@@ -684,7 +931,7 @@ public sealed class EarlybirdConfig
         {
             return Load(configJsonPath);
         }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or ArgumentException)
         {
             return Default;
         }

@@ -80,6 +80,7 @@ public sealed class EarlybirdLocalStt : IDisposable
         public readonly float[]? Samples;
         public readonly string? Phrase;
         public readonly ulong Generation;
+        public readonly ulong NextGeneration;
         public readonly bool IsCommandActive;
         public readonly bool IncludeGuess;
         public readonly Guid RequestId;
@@ -89,6 +90,7 @@ public sealed class EarlybirdLocalStt : IDisposable
             float[]? samples,
             string? phrase,
             ulong generation,
+            ulong nextGeneration,
             bool isCommandActive,
             bool includeGuess,
             Guid requestId)
@@ -97,38 +99,54 @@ public sealed class EarlybirdLocalStt : IDisposable
             Samples = samples;
             Phrase = phrase;
             Generation = generation;
+            NextGeneration = nextGeneration;
             IsCommandActive = isCommandActive;
             IncludeGuess = includeGuess;
             RequestId = requestId;
         }
 
         public static EarlybirdStreamEvent CreateSamples(float[] samples, ulong generation, bool isCommandActive, bool includeGuess) =>
-            new(StreamEventKind.Samples, samples, null, generation, isCommandActive, includeGuess, Guid.Empty);
+            new(StreamEventKind.Samples, samples, null, generation, generation, isCommandActive, includeGuess, Guid.Empty);
 
         public static EarlybirdStreamEvent CreateSetDormantWakeBias(string? phrase) =>
-            new(StreamEventKind.SetDormantWakeBias, null, phrase, 0, false, false, Guid.Empty);
+            new(StreamEventKind.SetDormantWakeBias, null, phrase, 0, 0, false, false, Guid.Empty);
 
         public static EarlybirdStreamEvent CreateReset(ulong generation) =>
-            new(StreamEventKind.Reset, null, null, generation, false, false, Guid.Empty);
+            new(StreamEventKind.Reset, null, null, generation, generation, false, false, Guid.Empty);
 
-        public static EarlybirdStreamEvent CreateFinish(ulong generation, Guid requestId) =>
-            new(StreamEventKind.Finish, null, null, generation, false, false, requestId);
+        public static EarlybirdStreamEvent CreateFinish(ulong generation, ulong nextGeneration, Guid requestId) =>
+            new(StreamEventKind.Finish, null, null, generation, nextGeneration, false, false, requestId);
     }
 
     private sealed class FeedGate
     {
+        private const long MaxQueuedSamples = 16_000L * 12L;
         private readonly object _lock = new();
         private ChannelWriter<EarlybirdStreamEvent>? _writer;
         private ulong _generation;
+        private long _sessionId;
         private bool _isCommandActive;
         private bool _isGuessEnabled;
+        private long _queuedSamples;
 
-        public void Configure(ChannelWriter<EarlybirdStreamEvent>? writer, ulong generation)
+        public void Configure(ChannelWriter<EarlybirdStreamEvent>? writer, ulong generation, long sessionId)
         {
             lock (_lock)
             {
                 _writer = writer;
                 _generation = generation;
+                _sessionId = sessionId;
+                _queuedSamples = 0;
+            }
+        }
+
+        public void OnSamplesConsumed(long sessionId, int sampleCount)
+        {
+            lock (_lock)
+            {
+                if (_sessionId != sessionId) return;
+                _queuedSamples -= sampleCount;
+                if (_queuedSamples < 0) _queuedSamples = 0;
             }
         }
 
@@ -162,21 +180,26 @@ public sealed class EarlybirdLocalStt : IDisposable
             ulong gen;
             bool active;
             bool guessOn;
+            long sessionId;
             lock (_lock)
             {
                 writer = _writer;
                 gen = _generation;
                 active = _isCommandActive;
                 guessOn = _isGuessEnabled;
-            }
-
-            if (writer is null || pcm16k.IsEmpty)
-            {
-                return;
+                sessionId = _sessionId;
+                if (writer is null || pcm16k.IsEmpty || _queuedSamples >= MaxQueuedSamples) return;
             }
 
             float[] floats = ConvertPcm16ToFloat(pcm16k);
-            writer.TryWrite(EarlybirdStreamEvent.CreateSamples(floats, gen, active, active && guessOn));
+            lock (_lock)
+            {
+                if (!object.ReferenceEquals(_writer, writer) || _sessionId != sessionId ||
+                    _queuedSamples + floats.Length > MaxQueuedSamples)
+                    return;
+                if (writer.TryWrite(EarlybirdStreamEvent.CreateSamples(floats, gen, active, active && guessOn)))
+                    _queuedSamples += floats.Length;
+            }
         }
 
         public void PushFloat16k(ReadOnlySpan<float> samples)
@@ -185,21 +208,31 @@ public sealed class EarlybirdLocalStt : IDisposable
             ulong gen;
             bool active;
             bool guessOn;
+            long sessionId;
             lock (_lock)
             {
                 writer = _writer;
                 gen = _generation;
                 active = _isCommandActive;
                 guessOn = _isGuessEnabled;
+                sessionId = _sessionId;
+                if (writer is null || samples.IsEmpty || _queuedSamples >= MaxQueuedSamples) return;
             }
 
-            if (writer is null || samples.IsEmpty)
+            float[] copy = new float[samples.Length];
+            for (int i = 0; i < samples.Length; i++)
             {
-                return;
+                float v = samples[i];
+                copy[i] = float.IsFinite(v) ? Math.Clamp(v, -1.0f, 1.0f) : 0.0f;
             }
-
-            float[] copy = samples.ToArray();
-            writer.TryWrite(EarlybirdStreamEvent.CreateSamples(copy, gen, active, active && guessOn));
+            lock (_lock)
+            {
+                if (!object.ReferenceEquals(_writer, writer) || _sessionId != sessionId ||
+                    _queuedSamples + copy.Length > MaxQueuedSamples)
+                    return;
+                if (writer.TryWrite(EarlybirdStreamEvent.CreateSamples(copy, gen, active, active && guessOn)))
+                    _queuedSamples += copy.Length;
+            }
         }
     }
 
@@ -227,9 +260,12 @@ public sealed class EarlybirdLocalStt : IDisposable
     private ulong _activeGeneration;
     private string? _dormantWakePhrase;
     private int[] _dormantWakeTokenIds = Array.Empty<int>();
-    private string _lastReportedText = string.Empty;
+    private string _lastReportedCanonical = string.Empty;
     private string _lastReportedGuess = string.Empty;
+    private string _pendingStableText = string.Empty;
+    private int _pendingStableCount;
     private bool _isLoadedInRam;
+    private const int PartialStabilitySteps = 2;
 
     public EarlybirdLocalStt()
     {
@@ -303,8 +339,9 @@ public sealed class EarlybirdLocalStt : IDisposable
                 EnsureModelLoaded(overrideDir ?? OverrideModelDirectory);
                 return true;
             }
-            catch (Exception ex) when (ex is EarlybirdException or ObjectDisposedException or IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
+                Program.Log("Earlybird warm load failed: " + ex.Message);
                 return false;
             }
         }, ct);
@@ -327,59 +364,73 @@ public sealed class EarlybirdLocalStt : IDisposable
             return false;
         }
 
+        ChannelWriter<EarlybirdStreamEvent>? prevWriter = null;
+        CancellationTokenSource? prevCts = null;
+        Task? prevTask = null;
+        TaskCompletionSource<EarlybirdUpdate?>[]? staleFinishes = null;
+
         try
         {
-            EnsureModelLoaded(overrideDir);
+            // Hold _streamSync across model ensure + consumer publication so a concurrent
+            // UnloadFromMemoryAsync cannot null _stream between load and first event.
+            lock (_streamSync)
+            {
+                EnsureModelLoaded(overrideDir);
+                _lastReportedCanonical = string.Empty;
+                _lastReportedGuess = string.Empty;
+                _pendingStableText = string.Empty;
+                _pendingStableCount = 0;
+
+                lock (_stateLock)
+                {
+                    if (_disposed)
+                    {
+                        return false;
+                    }
+
+                    prevWriter = _writer;
+                    prevCts = _consumerCts;
+                    prevTask = _consumerTask;
+                    staleFinishes = TakePendingFinishes(sessionIdFilter: null);
+                    long sessionId = Interlocked.Increment(ref _activeSessionId);
+
+                    _streamGeneration = generation;
+                    _suppressedUpdateGeneration = null;
+                    _streamCallback = onUpdate;
+
+                    var channel = Channel.CreateUnbounded<EarlybirdStreamEvent>(new UnboundedChannelOptions
+                    {
+                        SingleReader = true,
+                        SingleWriter = false,
+                        AllowSynchronousContinuations = false,
+                    });
+                    var cts = new CancellationTokenSource();
+
+                    _writer = channel.Writer;
+                    _consumerCts = cts;
+                    channel.Writer.TryWrite(EarlybirdStreamEvent.CreateReset(generation));
+                    channel.Writer.TryWrite(EarlybirdStreamEvent.CreateSetDormantWakeBias(_currentDormantWakePhrase));
+                    _feedGate.Configure(channel.Writer, generation, sessionId);
+
+                    ChannelReader<EarlybirdStreamEvent> reader = channel.Reader;
+                    CancellationToken token = cts.Token;
+                    _consumerTask = Task.Run(() => ConsumeLoopAsync(reader, sessionId, token), CancellationToken.None);
+                    _loadGeneration = unchecked(_loadGeneration + 1);
+                }
+            }
         }
-        catch (Exception ex) when (ex is EarlybirdException or ObjectDisposedException or IOException or UnauthorizedAccessException)
+        catch (ObjectDisposedException)
         {
             return false;
         }
-
-        ChannelWriter<EarlybirdStreamEvent>? prevWriter;
-        CancellationTokenSource? prevCts;
-        TaskCompletionSource<EarlybirdUpdate?>[]? staleFinishes;
-        Channel<EarlybirdStreamEvent> channel;
-        CancellationTokenSource cts;
-        long sessionId;
-
-        lock (_stateLock)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            if (_disposed)
-            {
-                return false;
-            }
-
-            prevWriter = _writer;
-            prevCts = _consumerCts;
-            staleFinishes = TakePendingFinishes(sessionIdFilter: null);
-            sessionId = Interlocked.Increment(ref _activeSessionId);
-
-            _streamGeneration = generation;
-            _suppressedUpdateGeneration = null;
-            _streamCallback = onUpdate;
-
-            channel = Channel.CreateUnbounded<EarlybirdStreamEvent>(new UnboundedChannelOptions
-            {
-                SingleReader = true,
-                SingleWriter = false,
-                AllowSynchronousContinuations = false,
-            });
-            cts = new CancellationTokenSource();
-
-            _writer = channel.Writer;
-            _consumerCts = cts;
-            _feedGate.Configure(channel.Writer, generation);
-            channel.Writer.TryWrite(EarlybirdStreamEvent.CreateReset(generation));
-            channel.Writer.TryWrite(EarlybirdStreamEvent.CreateSetDormantWakeBias(_currentDormantWakePhrase));
-
-            ChannelReader<EarlybirdStreamEvent> reader = channel.Reader;
-            CancellationToken token = cts.Token;
-            _consumerTask = Task.Run(() => ConsumeLoopAsync(reader, sessionId, token), CancellationToken.None);
+            Program.Log("Earlybird load failed: " + ex.Message);
+            return false;
         }
 
         prevWriter?.TryComplete();
-        CancelAndDispose(prevCts);
+        CancelAndDisposeAfter(prevCts, prevTask);
         CancelFinishes(staleFinishes);
         return true;
     }
@@ -408,8 +459,8 @@ public sealed class EarlybirdLocalStt : IDisposable
 
             _streamGeneration = unchecked(_streamGeneration + 1);
             ulong gen = _streamGeneration;
-            _feedGate.UpdateGeneration(gen);
             _writer.TryWrite(EarlybirdStreamEvent.CreateReset(gen));
+            _feedGate.UpdateGeneration(gen);
         }
     }
 
@@ -418,7 +469,7 @@ public sealed class EarlybirdLocalStt : IDisposable
     /// Immediately advances generation so trailing partials cannot re-enter capture, and guarantees
     /// completion even on cancellation, stream restart, or unload.
     /// </summary>
-    public async Task<EarlybirdUpdate?> FinishCurrentUtteranceAsync(CancellationToken ct = default)
+    public async Task<EarlybirdUpdate?> FinishCurrentUtteranceAsync(CancellationToken ct = default, ulong? expectedGeneration = null)
     {
         if (ct.IsCancellationRequested || Volatile.Read(ref _disposed))
         {
@@ -438,22 +489,36 @@ public sealed class EarlybirdLocalStt : IDisposable
                 return null;
             }
 
+            if (expectedGeneration.HasValue && _streamGeneration != expectedGeneration.Value)
+            {
+                return null;
+            }
+
             finishGen = _streamGeneration;
             nextGen = unchecked(_streamGeneration + 1);
             _streamGeneration = nextGen;
             _suppressedUpdateGeneration = finishGen;
-            _feedGate.UpdateGeneration(nextGen);
 
             lock (_pendingLock)
             {
                 _pendingFinishes[reqId] = (Volatile.Read(ref _activeSessionId), tcs);
             }
 
-            enqueued = _writer.TryWrite(EarlybirdStreamEvent.CreateFinish(finishGen, reqId));
+            enqueued = _writer.TryWrite(EarlybirdStreamEvent.CreateFinish(finishGen, nextGen, reqId));
+            _feedGate.UpdateGeneration(nextGen);
         }
 
         if (!enqueued)
         {
+            lock (_stateLock)
+            {
+                if (_streamGeneration == nextGen)
+                {
+                    _streamGeneration = finishGen;
+                    if (_suppressedUpdateGeneration == finishGen) _suppressedUpdateGeneration = null;
+                    _feedGate.UpdateGeneration(finishGen);
+                }
+            }
             ResolvePendingFinish(reqId, null);
             return null;
         }
@@ -464,17 +529,7 @@ public sealed class EarlybirdLocalStt : IDisposable
             self.ResolvePendingFinish(id, null);
         }, (this, reqId));
 
-        EarlybirdUpdate? finalUpdate = await tcs.Task.ConfigureAwait(false);
-
-        lock (_stateLock)
-        {
-            if (!_disposed && _streamGeneration == nextGen && _writer is not null)
-            {
-                _writer.TryWrite(EarlybirdStreamEvent.CreateReset(nextGen));
-            }
-        }
-
-        return finalUpdate;
+        return await tcs.Task.ConfigureAwait(false);
     }
 
     /// <summary>
@@ -486,10 +541,10 @@ public sealed class EarlybirdLocalStt : IDisposable
         DetachConsumer(
             out ChannelWriter<EarlybirdStreamEvent>? prevWriter,
             out CancellationTokenSource? prevCts,
-            out _,
+            out Task? prevTask,
             out TaskCompletionSource<EarlybirdUpdate?>[]? staleFinishes);
         prevWriter?.TryComplete();
-        CancelAndDispose(prevCts);
+        CancelAndDisposeAfter(prevCts, prevTask);
         CancelFinishes(staleFinishes);
     }
 
@@ -506,7 +561,7 @@ public sealed class EarlybirdLocalStt : IDisposable
             out TaskCompletionSource<EarlybirdUpdate?>[]? staleFinishes);
 
         prevWriter?.TryComplete();
-        CancelAndDispose(prevCts);
+        CancelAndDisposeAfter(prevCts, prevTask);
         CancelFinishes(staleFinishes);
 
         if (prevTask is not null)
@@ -534,8 +589,10 @@ public sealed class EarlybirdLocalStt : IDisposable
                 _stream = null;
                 _model = null;
                 _dormantWakeTokenIds = Array.Empty<int>();
-                _lastReportedText = string.Empty;
+                _lastReportedCanonical = string.Empty;
                 _lastReportedGuess = string.Empty;
+                _pendingStableText = string.Empty;
+                _pendingStableCount = 0;
                 Volatile.Write(ref _isLoadedInRam, false);
             }
         }
@@ -576,7 +633,7 @@ public sealed class EarlybirdLocalStt : IDisposable
         string parakeetText,
         float confidenceThreshold = 0.88f)
     {
-        string trimmedParakeet = (parakeetText ?? string.Empty).Trim();
+        string trimmedParakeet = EarlybirdTranscript.CollapseImmediateRepeats(parakeetText);
         if (earlybirdWords is null || earlybirdWords.Count == 0)
         {
             return trimmedParakeet;
@@ -818,6 +875,12 @@ public sealed class EarlybirdLocalStt : IDisposable
             {
                 pkStart = singleIdx + 1;
             }
+            if (pkStart is int startClamp)
+            {
+                // A global fallback match must never move behind already-emitted Parakeet words.
+                if (startClamp < pkCursor) pkStart = pkCursor;
+                else if (startClamp > pkWords.Length) pkStart = pkWords.Length;
+            }
 
             // Resolve right boundary in pkWords
             int? pkEnd = null;
@@ -888,13 +951,14 @@ public sealed class EarlybirdLocalStt : IDisposable
             i = spanEnd;
         }
 
-        return string.Join(" ", outWords);
+        return EarlybirdTranscript.CollapseImmediateRepeats(string.Join(" ", outWords));
     }
 
     public void Dispose()
     {
         ChannelWriter<EarlybirdStreamEvent>? prevWriter;
         CancellationTokenSource? prevCts;
+        Task? prevTask;
 
         lock (_stateLock)
         {
@@ -903,16 +967,17 @@ public sealed class EarlybirdLocalStt : IDisposable
                 return;
             }
 
-            _disposed = true;
+            Volatile.Write(ref _disposed, true);
             Interlocked.Increment(ref _activeSessionId);
             _streamGeneration = unchecked(_streamGeneration + 1);
             _suppressedUpdateGeneration = _streamGeneration;
             _streamCallback = null;
             _feedGate.SetCommandActive(false);
             _feedGate.SetGuessEnabled(false);
-            _feedGate.Configure(null, _streamGeneration);
+            _feedGate.Configure(null, _streamGeneration, Volatile.Read(ref _activeSessionId));
             prevWriter = _writer;
             prevCts = _consumerCts;
+            prevTask = _consumerTask;
             _writer = null;
             _consumerCts = null;
             _consumerTask = null;
@@ -920,7 +985,7 @@ public sealed class EarlybirdLocalStt : IDisposable
 
         UpdateReceived = null;
         prevWriter?.TryComplete();
-        CancelAndDispose(prevCts);
+        CancelAndDisposeAfter(prevCts, prevTask);
         DrainAllPendingFinishes();
 
         lock (_streamSync)
@@ -928,8 +993,10 @@ public sealed class EarlybirdLocalStt : IDisposable
             _stream = null;
             _model = null;
             _dormantWakeTokenIds = Array.Empty<int>();
-            _lastReportedText = string.Empty;
+            _lastReportedCanonical = string.Empty;
             _lastReportedGuess = string.Empty;
+            _pendingStableText = string.Empty;
+            _pendingStableCount = 0;
             Volatile.Write(ref _isLoadedInRam, false);
         }
     }
@@ -977,7 +1044,7 @@ public sealed class EarlybirdLocalStt : IDisposable
             _streamCallback = null;
             _feedGate.SetCommandActive(false);
             _feedGate.SetGuessEnabled(false);
-            _feedGate.Configure(null, _streamGeneration);
+            _feedGate.Configure(null, _streamGeneration, Volatile.Read(ref _activeSessionId));
             prevWriter = _writer;
             prevCts = _consumerCts;
             prevTask = _consumerTask;
@@ -1026,8 +1093,10 @@ public sealed class EarlybirdLocalStt : IDisposable
                             if (ShouldAutoResetContext(_stream.DurationSeconds, ev.IsCommandActive))
                             {
                                 _stream.Reset();
-                                _lastReportedText = string.Empty;
+                                _lastReportedCanonical = string.Empty;
                                 _lastReportedGuess = string.Empty;
+                                _pendingStableText = string.Empty;
+                                _pendingStableCount = 0;
                             }
 
                             EarlybirdUpdate? latest;
@@ -1041,16 +1110,34 @@ public sealed class EarlybirdLocalStt : IDisposable
                                 latest = updates.Count > 0 ? updates[^1] : null;
                             }
 
-                            if (latest is not null)
+                            if (latest is not null && IsPlausibleUpdate(latest))
                             {
-                                string guessKey = JoinWordTexts(latest.Guess);
-                                if (!string.Equals(latest.Text, _lastReportedText, StringComparison.Ordinal)
-                                    || !string.Equals(guessKey, _lastReportedGuess, StringComparison.Ordinal))
+                                string canonicalText = EarlybirdTranscript.CanonicalKey(latest.Text);
+                                string guessKey = EarlybirdTranscript.CanonicalKey(JoinWordTexts(latest.Guess));
+                                if (canonicalText.Length > 0)
                                 {
-                                    _lastReportedText = latest.Text;
-                                    _lastReportedGuess = guessKey;
-                                    updateToEmit = latest;
-                                    updateGen = ev.Generation;
+                                    if (!string.Equals(canonicalText, _pendingStableText, StringComparison.Ordinal))
+                                    {
+                                        _pendingStableText = canonicalText;
+                                        _pendingStableCount = 1;
+                                    }
+                                    else if (_pendingStableCount < PartialStabilitySteps)
+                                    {
+                                        _pendingStableCount++;
+                                    }
+
+                                    bool textChanged = !string.Equals(canonicalText, _lastReportedCanonical, StringComparison.Ordinal);
+                                    bool guessChanged = !string.Equals(guessKey, _lastReportedGuess, StringComparison.Ordinal);
+                                    bool extendsReported = _lastReportedCanonical.Length > 0 &&
+                                        canonicalText.StartsWith(_lastReportedCanonical + " ", StringComparison.Ordinal);
+                                    bool stable = _pendingStableCount >= PartialStabilitySteps || extendsReported;
+                                    if ((textChanged || guessChanged) && stable)
+                                    {
+                                        _lastReportedCanonical = canonicalText;
+                                        _lastReportedGuess = guessKey;
+                                        updateToEmit = latest;
+                                        updateGen = ev.Generation;
+                                    }
                                 }
                             }
 
@@ -1067,19 +1154,36 @@ public sealed class EarlybirdLocalStt : IDisposable
                         case StreamEventKind.Reset:
                             _activeGeneration = ev.Generation;
                             _stream?.Reset();
-                            _lastReportedText = string.Empty;
+                            _lastReportedCanonical = string.Empty;
                             _lastReportedGuess = string.Empty;
+                            _pendingStableText = string.Empty;
+                            _pendingStableCount = 0;
                             break;
 
                         case StreamEventKind.Finish:
                             finishReqId = ev.RequestId;
-                            if (ev.Generation == _activeGeneration && _stream is not null)
+                            if (ev.Generation == _activeGeneration)
                             {
-                                finishResult = _stream.Finish();
+                                if (_stream is not null && HasPendingFinish(ev.RequestId))
+                                {
+                                    finishResult = _stream.Finish();
+                                }
+
+                                _activeGeneration = ev.NextGeneration;
+                                _stream?.Reset();
+                                _lastReportedCanonical = string.Empty;
+                                _lastReportedGuess = string.Empty;
+                                _pendingStableText = string.Empty;
+                                _pendingStableCount = 0;
                             }
 
                             break;
                     }
+                }
+
+                if (ev.Kind == StreamEventKind.Samples && ev.Samples is not null)
+                {
+                    _feedGate.OnSamplesConsumed(sessionId, ev.Samples.Length);
                 }
 
                 if (finishReqId.HasValue)
@@ -1100,13 +1204,17 @@ public sealed class EarlybirdLocalStt : IDisposable
                         }
                     }
 
-                    cb?.Invoke(updateToEmit);
-                    evt?.Invoke(updateToEmit);
+                    try { cb?.Invoke(updateToEmit); } catch { }
+                    try { evt?.Invoke(updateToEmit); } catch { }
                 }
             }
         }
         catch (OperationCanceledException)
         {
+        }
+        catch (Exception ex)
+        {
+            Program.Log("Earlybird consumer error: " + ex.Message);
         }
         finally
         {
@@ -1131,6 +1239,14 @@ public sealed class EarlybirdLocalStt : IDisposable
         !_disposed
         && _streamGeneration == eventGen
         && (!_suppressedUpdateGeneration.HasValue || eventGen != _suppressedUpdateGeneration.Value);
+
+    private bool HasPendingFinish(Guid requestId)
+    {
+        lock (_pendingLock)
+        {
+            return _pendingFinishes.ContainsKey(requestId);
+        }
+    }
 
     private void ResolvePendingFinish(Guid requestId, EarlybirdUpdate? update)
     {
@@ -1218,10 +1334,25 @@ public sealed class EarlybirdLocalStt : IDisposable
         const float scale = 1.0f / 32768.0f;
         for (int i = 0; i < pcm16k.Length; i++)
         {
-            floats[i] = Math.Clamp(pcm16k[i] * scale, -1.0f, 1.0f);
+            floats[i] = pcm16k[i] * scale;
         }
 
         return floats;
+    }
+
+    private static bool IsPlausibleUpdate(EarlybirdUpdate update)
+    {
+        if (string.IsNullOrWhiteSpace(update.Text)) return false;
+        if (update.Words.Count == 0) return true;
+        float maxConf = 0f;
+        for (int i = 0; i < update.Words.Count; i++)
+        {
+            float c = update.Words[i].Confidence;
+            if (float.IsFinite(c) && c > maxConf) maxConf = c;
+        }
+
+        // Drop single-token low-confidence noise partials while keeping multi-word growth and finals.
+        return update.Words.Count > 1 || maxConf >= 0.35f;
     }
 
     private static string JoinWordTexts(IReadOnlyList<EarlybirdWord> words)
@@ -1250,7 +1381,7 @@ public sealed class EarlybirdLocalStt : IDisposable
         return sb.ToString();
     }
 
-    private static void CancelAndDispose(CancellationTokenSource? cts)
+    private static void CancelAndDisposeAfter(CancellationTokenSource? cts, Task? task)
     {
         if (cts is null)
         {
@@ -1265,6 +1396,20 @@ public sealed class EarlybirdLocalStt : IDisposable
         {
         }
 
-        cts.Dispose();
+        if (task is null || task.IsCompleted)
+        {
+            cts.Dispose();
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static (_, state) =>
+            {
+                try { ((CancellationTokenSource)state!).Dispose(); } catch (ObjectDisposedException) { }
+            },
+            cts,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 }

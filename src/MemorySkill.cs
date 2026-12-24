@@ -5,13 +5,98 @@ namespace Lightning;
 /// <summary>Deterministic natural-language memory commands. No model calls and no desktop side effects.</summary>
 public static class MemorySkill
 {
-    const RegexOptions Rx = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    const RegexOptions Rx = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled;
+    const RegexOptions RxExact = RegexOptions.CultureInvariant | RegexOptions.Compiled;
+    const int MaxInputChars = 4000;
+
+    static readonly Regex CorrectionRx = new(@"^(?:(?:actually|wait|no)\s*[,:;\-]?\s+|correction\s*[,:;\-]?\s+|correct\s+that\s*[,:;\-]?\s+)(.+)$", Rx);
+    static readonly Regex RememberBareRx = new(@"^(?:please\s+)?(?:remember(?:\s+that)?|don'?t\s+forget(?:\s+that)?|do\s+not\s+forget(?:\s+that)?|make\s+a\s+note|note\s+that)$", Rx);
+    static readonly Regex RememberRx1 = new(@"^(?:please\s+)?remember\s+(?:that\s+)?(.+)$", Rx);
+    static readonly Regex RememberRx2 = new(@"^(?:please\s+)?don'?t\s+forget\s+(?:that\s+)?(.+)$", Rx);
+    static readonly Regex RememberRx3 = new(@"^(?:please\s+)?do\s+not\s+forget\s+(?:that\s+)?(.+)$", Rx);
+    static readonly Regex RememberRx4 = new(@"^(?:please\s+)?make\s+a\s+note\s+that\s+(.+)$", Rx);
+    static readonly Regex RememberRx5 = new(@"^(?:please\s+)?note\s+that\s+(.+)$", Rx);
+    static readonly Regex[] RememberPatterns = [RememberRx1, RememberRx2, RememberRx3, RememberRx4, RememberRx5];
+
+    static readonly Regex ForgetBareRx = new(@"^(?:please\s+)?forget(?:\s+about)?$", Rx);
+    static readonly Regex ForgetLastRx = new(@"^(?:please\s+)?forget\s+(?:that|this|it)$", Rx);
+    static readonly Regex ForgetAllRx = new(@"^(?:please\s+)?(?:forget\s+everything|forget\s+all\s+(?:memories|memory)|clear\s+(?:all\s+)?(?:memories|memory))$", Rx);
+    static readonly Regex ForgetQueryRx = new(@"^(?:please\s+)?forget\s+(?:about\s+|the\s+memory\s+about\s+)(.+)$", Rx);
+
+    static readonly Regex NameQuestionRx1 = new(@"^(?:what's|whats|what\s+is)\s+my\s+name$", Rx);
+    static readonly Regex NameQuestionRx2 = new(@"^who\s+am\s+i$", Rx);
+    static readonly Regex AboutMeRx = new(@"^(?:what\s+do\s+you\s+(?:remember|know)\s+about\s+me)$", Rx);
+    static readonly Regex RecallRx1 = new(@"^what\s+do\s+you\s+remember\s+about\s+(.+)$", Rx);
+    static readonly Regex RecallRx2 = new(@"^what\s+did\s+i\s+tell\s+you\s+about\s+(.+)$", Rx);
+    static readonly Regex RecallRx3 = new(@"^what\s+do\s+you\s+know\s+about\s+(.+)$", Rx);
+    static readonly Regex RecallRx4 = new(@"^what(?:'s|\s+is)\s+my\s+(.+)$", Rx);
+    static readonly Regex RecallRx5 = new(@"^do\s+you\s+remember\s+(?:about\s+)?(.+)$", Rx);
+    static readonly Regex[] RecallPatterns = [RecallRx1, RecallRx2, RecallRx3, RecallRx4, RecallRx5];
+
+    static readonly Regex RemindStartRx = new(@"^remind\s+me\b\s*(.*)$", Rx);
+    static readonly Regex TriggerRx = new(@"\bwhen\s+i\s+open\s+(.+)$", Rx);
+    static readonly Regex RelativeRx = new(@"^(.*?)\s+in\s+(a|an|\d+)\s*(minutes?|mins?|hours?|hrs?)\s*$", Rx);
+    static readonly Regex TomorrowRx = new(@"^(.*?)\s+tomorrow\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*$", Rx);
+    static readonly Regex AtRx = new(@"^(.*?)\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*$", Rx);
+    static readonly Regex TonightRx = new(@"^(.*?)\s+tonight\s*$", Rx);
+    static readonly Regex TimeCueRx = new(@"\b(?:at|in|tomorrow|tonight)\b", Rx);
+
+    static readonly Regex NonSlugRx = new(@"[^a-z0-9]+", RxExact);
+    static readonly Regex SecondMyNameRx = new(@"^my\s+name\s+is\s+", Rx);
+    static readonly Regex SecondPreferRx = new(@"^i\s+prefer\s+", Rx);
+    static readonly Regex SecondLikeRx = new(@"^i\s+(like|love|hate)\s+", Rx);
+    static readonly Regex SecondWorkRx = new(@"^i\s+work\s+", Rx);
+    static readonly Regex SecondLiveRx = new(@"^i\s+live\s+", Rx);
+    static readonly Regex SecondAmWorkingRx = new(@"^i\s+am\s+working\s+on\s+", Rx);
+    static readonly Regex SecondImWorkingRx = new(@"^i'm\s+working\s+on\s+", Rx);
+    static readonly Regex SecondAmRx = new(@"^i\s+am\s+", Rx);
+    static readonly Regex SecondImRx = new(@"^i'm\s+", Rx);
+    static readonly Regex SecondJustRx = new(@"^i\s+just\s+", Rx);
+    static readonly Regex SecondIx = new(@"^i\s+", Rx);
+    static readonly Regex SecondMyRx = new(@"^my\s+", Rx);
+    static readonly Regex QuestionOrCommandRx = new(@"^(?:what|when|where|who|why|how|do|does|did|can|could|would|should|is|are|was|were|please|open|launch|start|close|click|type|press|scroll|play|pause|search|find|go|remind|remember|forget|say|write|create|make)\b", Rx);
+    static readonly Regex WhitespaceRx = new(@"\s+", RxExact);
+
+    static readonly Regex ObserveMyNameRx = new(@"^my\s+name\s+is\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveRelationNameRx = new(@"^my\s+(?!name\b)(?:[a-z]+(?:\s+[a-z]+){0,2}?)(?:'s)?\s+name\s+is\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObservePreferenceRx = new(@"^i\s+(?:prefer|like|love|hate)\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveFavoriteRx = new(@"^my\s+(?:favorite|favourite|preferred)\s+.{2,}\s+is\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveCallMeRx = new(@"^(?:call\s+me|address\s+me\s+as|i\s+go\s+by|my\s+nickname\s+is)\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveWorkRx = new(@"^i\s+work\s+(?:at|for)\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveLiveRx = new(@"^i\s+live\s+in\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveWorkingRx = new(@"^(?:i\s+am|i'm)\s+working\s+on\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveAlwaysRx = new(@"^i\s+(?:always|usually|normally|often|tend\s+to)\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveEveryRx = new(@"^every\s+(?:day|morning|evening|night|week|weekend)\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveUseForRx = new(@"^i\s+use\s+(?<tail>.{2,})\s+for\s+(?<tail2>.{2,})$", Rx);
+    static readonly Regex ObserveFinishedRx = new(@"^i\s+(?:just\s+)?(?:finished|completed)\s+(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveImDoneRx = new(@"^i'm\s+done\s+(?:with\s+)?(?<tail>.{2,})$", Rx);
+    static readonly Regex ObserveAmDoneRx = new(@"^i\s+am\s+done\s+(?:with\s+)?(?<tail>.{2,})$", Rx);
+
+    static readonly Regex NoiseOnlyRx = new(@"^(?:yeah|yep|yup|ok|okay|alright|sure|thanks|thank\s+you|uh|um|uhh|umm|er|erm|hmm|hm|mm|mhm|huh|oh|ah|more|stop|open|close|next|back|again|repeat|wait|cancel|no|yes|nope|nah|maybe|fine|cool|nice|right|got\s+it|you\s+know|whatever|anyway|hello|hi|hey|goodbye|bye|pause|play|resume|continue|go|done|good|great|awesome|perfect|exactly|correct|wrong|what|why|how|who|when|where|which|there|here|this|that|it|one|same|too|also|please)$", Rx);
+    static readonly Regex RepeatedTokenRx = new(@"^(?<w>[a-z0-9']+)(?:[\s,.;!?\-]+\k<w>)+$", Rx);
+    static readonly Regex UrlWithQueryRx = new(@"(?:\b(?:https?|ftp)://|\bwww\.)[^\s<>""']+[?&][^\s<>""']*|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s<>""']*)?\?[^\s<>""']*", Rx);
+    static readonly Regex NonWordRx = new(@"[^a-z0-9']+", RxExact);
+    static readonly HashSet<string> LowSignalTokens = new(StringComparer.Ordinal)
+    {
+        "a","an","the","it","its","that","this","these","those","them","they","he","she","him","her","his","hers","i","me","my","we","us","our","you","your","yours",
+        "one","ones","more","less","again","now","here","there","then","so","very","really","just","like","ok","okay","yeah","yes","no","nope","nah","uh","um","uhh","umm",
+        "er","erm","ah","oh","hmm","hm","mm","mhm","huh","stuff","thing","things","something","anything","nothing","everything","someone","anyone","everyone","somebody",
+        "anybody","somewhere","anywhere","somehow","anyway","whatever","please","thanks","thank","done","finished","same","too","also","and","or","but","if","of","to","in",
+        "on","at","for","with","from","by","about","into","over","under","up","down","out","off","all","some","any","each","every","much","many","lot","lots","bit","little",
+        "kind","sort","part","way","time","day","morning","evening","night","week","weekend","today","tomorrow","yesterday","good","bad","fine","cool","nice","great","awesome",
+        "perfect","right","wrong","correct","sure","alright","open","close","stop","start","play","pause","resume","continue","go","back","next","previous","wait","cancel",
+        "repeat","do","does","did","make","made","get","got","have","has","had","be","is","are","was","were","am","will","would","can","could","should","may","might","must",
+        "not","dont","don't","never","always","usually","normally","often","tend","prefer","love","hate","want","need","work","working","live","living","use","using",
+        "favorite","favourite","preferred","name","called","call","address","nickname","completed","project","app","application","computer","pc","windows","feather",
+        "lightning","memory","remember","tell","told","know","think","feel"
+    };
 
     public static bool TryHandle(string text, bool final, MemoryStore store, out string spokenReply, out string overlayText)
     {
         spokenReply = "";
         overlayText = "";
         if (!final || string.IsNullOrWhiteSpace(text)) return false;
+        if (text.Length > MaxInputChars) return false;
         store ??= MemoryStore.I;
         string input = Clean(text);
 
@@ -23,48 +108,141 @@ public static class MemorySkill
         return false;
     }
 
-    public static MemoryEncodeResult Observe(string text, bool final, MemoryStore store, string source, string context = null)
+    public static MemoryEncodeResult Observe(string text, bool final, MemoryStore store, string source, string context = null, bool untrustedSource = false)
     {
         if (!final || string.IsNullOrWhiteSpace(text)) return MemoryEncodeResult.NotObserved();
+        if (text.Length > MaxInputChars) return MemoryEncodeResult.NotObserved();
+        if (!untrustedSource && MemoryStore.IsUntrustedMemorySource(source))
+            return MemoryEncodeResult.Rejected(MemoryEncodeStatus.RejectedUntrustedSource, MemoryStore.UntrustedSourceRejectionMessage);
         store ??= MemoryStore.I;
         string input = TrimTerminal(Clean(text));
+        if (input.Length == 0) return MemoryEncodeResult.NotObserved();
+        IntPtr fg = Actions.ForegroundWindow();
+        if (fg != IntPtr.Zero && PrivacyAppPolicy.IsForegroundSensitive(fg, includeSelf: false))
+            return MemoryEncodeResult.NotObserved();
         if (LooksLikeQuestionOrCommand(input)) return MemoryEncodeResult.NotObserved();
-        if (MemoryStore.ContainsSecret(input, out _)) return store.Remember(input, source: source ?? "passive", context: context);
+        if (ContainsSensitiveMemoryText(input))
+            return MemoryEncodeResult.Rejected(MemoryEncodeStatus.RejectedSecret, MemoryStore.SecretRejectionMessage);
+        if (IsLowSignalObservation(input)) return MemoryEncodeResult.NotObserved();
+        string normalizedSource = string.IsNullOrWhiteSpace(source) ? "passive" : source;
 
         bool personalFact =
-            Regex.IsMatch(input, @"^my\s+name\s+is\s+.{2,}$", Rx) ||
-            Regex.IsMatch(input, @"^my\s+(?!name\b)(?:[a-z]+(?:\s+[a-z]+){0,2}?)(?:'s)?\s+name\s+is\s+.{2,}$", Rx) ||
-            Regex.IsMatch(input, @"^i\s+(?:prefer|like|love|hate)\s+.{2,}$", Rx) ||
-            Regex.IsMatch(input, @"^i\s+work\s+(?:at|for)\s+.{2,}$", Rx) ||
-            Regex.IsMatch(input, @"^i\s+live\s+in\s+.{2,}$", Rx) ||
-            Regex.IsMatch(input, @"^(?:i\s+am|i'm)\s+working\s+on\s+.{2,}$", Rx);
+            MatchesWithContent(ObserveMyNameRx, input) ||
+            MatchesWithContent(ObserveRelationNameRx, input) ||
+            MatchesWithContent(ObservePreferenceRx, input) ||
+            MatchesWithContent(ObserveFavoriteRx, input) ||
+            MatchesWithContent(ObserveCallMeRx, input) ||
+            MatchesWithContent(ObserveWorkRx, input) ||
+            MatchesWithContent(ObserveLiveRx, input) ||
+            MatchesWithContent(ObserveWorkingRx, input);
         if (personalFact)
         {
             return store.Remember(input, MemoryKind.Semantic, importance: 0.58, confidence: 0.72,
-                source: string.IsNullOrWhiteSpace(source) ? "passive" : source, context: context);
+                source: normalizedSource, context: context, untrustedSource: untrustedSource);
+        }
+
+        bool habit =
+            MatchesWithContent(ObserveAlwaysRx, input) ||
+            MatchesWithContent(ObserveEveryRx, input) ||
+            (ObserveUseForRx.Match(input) is { Success: true } useFor &&
+             HasSubstantiveContent(useFor.Groups["tail"].Value) &&
+             HasSubstantiveContent(useFor.Groups["tail2"].Value));
+        if (habit)
+        {
+            return store.Remember(input, MemoryKind.Procedural, importance: 0.62, confidence: 0.74,
+                source: normalizedSource, context: context, untrustedSource: untrustedSource);
         }
 
         bool completedEpisode =
-            Regex.IsMatch(input, @"^i\s+(?:just\s+)?(?:finished|completed)\s+.{2,}$", Rx) ||
-            Regex.IsMatch(input, @"^i'm\s+done\s+(?:with\s+)?.{2,}$", Rx) ||
-            Regex.IsMatch(input, @"^i\s+am\s+done\s+(?:with\s+)?.{2,}$", Rx);
+            MatchesWithContent(ObserveFinishedRx, input) ||
+            MatchesWithContent(ObserveImDoneRx, input) ||
+            MatchesWithContent(ObserveAmDoneRx, input);
         if (completedEpisode)
         {
             return store.Remember(input, MemoryKind.Episodic, importance: 0.5, confidence: 0.68,
-                source: string.IsNullOrWhiteSpace(source) ? "passive" : source, context: context);
+                source: normalizedSource, context: context, untrustedSource: untrustedSource);
         }
 
         return MemoryEncodeResult.NotObserved();
+    }
+
+    static bool HasUrlWithQuery(string input)
+    {
+        if (string.IsNullOrEmpty(input) || input.IndexOf('?') < 0) return false;
+        return UrlWithQueryRx.IsMatch(input);
+    }
+
+    static bool ContainsSensitiveMemoryText(string input) =>
+        MemoryStore.ContainsSecret(input, out _) || PrivacyRedactor.HasSecret(input) || HasUrlWithQuery(input);
+
+    static bool IsLowSignalObservation(string input)
+    {
+        if (input.Length < 8) return true;
+        if (NoiseOnlyRx.IsMatch(input)) return true;
+        if (RepeatedTokenRx.IsMatch(input)) return true;
+        string[] words = NonWordRx.Replace(input.ToLowerInvariant(), " ").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 3) return true;
+        if (words.Length % 2 == 0)
+        {
+            int half = words.Length / 2;
+            bool halfSame = true;
+            for (int i = 0; i < half; i++)
+            {
+                if (words[i] == words[i + half]) continue;
+                halfSame = false;
+                break;
+            }
+            if (halfSame) return true;
+        }
+        // Reject repeated short phrases (e.g. "I like tea I like tea I like tea") that evade the half-repeat check.
+        for (int period = 1; period <= 8 && period * 2 <= words.Length; period++)
+        {
+            bool periodic = true;
+            for (int i = period; i < words.Length; i++)
+            {
+                if (words[i] == words[i % period]) continue;
+                periodic = false;
+                break;
+            }
+            if (periodic) return true;
+        }
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        int max = 0;
+        foreach (string w in words)
+        {
+            int c = counts.TryGetValue(w, out int existing) ? existing + 1 : 1;
+            counts[w] = c;
+            if (c > max) max = c;
+        }
+        return max * 5 >= words.Length * 3;
+    }
+
+    static bool HasSubstantiveContent(string tail)
+    {
+        if (string.IsNullOrWhiteSpace(tail)) return false;
+        foreach (string token in NonWordRx.Replace(tail.ToLowerInvariant(), " ").Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (token.Length < 2 || LowSignalTokens.Contains(token)) continue;
+            for (int i = 0; i < token.Length; i++)
+                if (char.IsLetter(token[i])) return true;
+        }
+        return false;
+    }
+
+    static bool MatchesWithContent(Regex rx, string input, string group = "tail")
+    {
+        var match = rx.Match(input);
+        return match.Success && HasSubstantiveContent(match.Groups[group].Value);
     }
 
     static bool TryCorrection(string input, MemoryStore store, out string spoken, out string overlay)
     {
         spoken = "";
         overlay = "";
-        var match = Regex.Match(input, @"^(?:(?:actually|wait|no)\s*[,:;\-]?\s+|correction\s*[,:;\-]?\s+|correct\s+that\s*[,:;\-]?\s+)(.+)$", Rx);
+        var match = CorrectionRx.Match(input);
         if (!match.Success) return false;
         string payload = TrimTerminal(match.Groups[1].Value);
-        if (payload.Length != 0 && MemoryStore.ContainsSecret(payload, out _))
+        if (payload.Length != 0 && ContainsSensitiveMemoryText(payload))
         {
             spoken = MemoryStore.SecretRejectionMessage;
             overlay = "memory: correction refused";
@@ -72,9 +250,7 @@ public static class MemorySkill
         }
         string subject = MemoryStore.InferSubject(payload);
         if (payload.Length == 0 || subject.Length == 0) return false;
-        bool hasStoredSubject = store.Snapshot(includeArchived: true)
-            .Any(i => i.Subject == subject && string.IsNullOrEmpty(i.SupersededBy));
-        if (!hasStoredSubject) return false;
+        if (!store.HasLiveSubject(subject)) return false;
 
         var result = store.Remember(payload, MemoryKind.Semantic, importance: 0.88, confidence: 0.92,
             source: "correction", correction: true);
@@ -100,23 +276,15 @@ public static class MemorySkill
         overlay = "";
         string payload = null;
         string bareInput = TrimTerminal(input);
-        if (Regex.IsMatch(bareInput, @"^(?:please\s+)?(?:remember(?:\s+that)?|don'?t\s+forget(?:\s+that)?|do\s+not\s+forget(?:\s+that)?|make\s+a\s+note|note\s+that)$", Rx))
+        if (RememberBareRx.IsMatch(bareInput))
         {
             spoken = "What should I remember?";
             overlay = "memory: missing payload";
             return true;
         }
-        var patterns = new[]
+        for (int i = 0; i < RememberPatterns.Length; i++)
         {
-            @"^(?:please\s+)?remember\s+(?:that\s+)?(.+)$",
-            @"^(?:please\s+)?don'?t\s+forget\s+(?:that\s+)?(.+)$",
-            @"^(?:please\s+)?do\s+not\s+forget\s+(?:that\s+)?(.+)$",
-            @"^(?:please\s+)?make\s+a\s+note\s+that\s+(.+)$",
-            @"^(?:please\s+)?note\s+that\s+(.+)$"
-        };
-        foreach (string pattern in patterns)
-        {
-            var match = Regex.Match(input, pattern, Rx);
+            var match = RememberPatterns[i].Match(input);
             if (match.Success)
             {
                 payload = TrimTerminal(match.Groups[1].Value);
@@ -129,6 +297,12 @@ public static class MemorySkill
         {
             spoken = "What should I remember?";
             overlay = "memory: missing payload";
+            return true;
+        }
+        if (ContainsSensitiveMemoryText(payload))
+        {
+            spoken = MemoryStore.SecretRejectionMessage;
+            overlay = "memory: secret refused";
             return true;
         }
 
@@ -160,14 +334,14 @@ public static class MemorySkill
         overlay = "";
         string bare = TrimTerminal(input);
 
-        if (Regex.IsMatch(bare, @"^(?:please\s+)?forget(?:\s+about)?$", Rx))
+        if (ForgetBareRx.IsMatch(bare))
         {
             spoken = "What should I forget?";
             overlay = "memory: missing forget query";
             return true;
         }
 
-        if (Regex.IsMatch(bare, @"^(?:please\s+)?forget\s+(?:that|this|it)$", Rx))
+        if (ForgetLastRx.IsMatch(bare))
         {
             int count = store.ForgetLast();
             spoken = count == 0 ? "There isn't a recent memory for me to forget." : count == 1 ? "Forgotten." : "I forgot " + count + " memories.";
@@ -175,7 +349,7 @@ public static class MemorySkill
             return true;
         }
 
-        if (Regex.IsMatch(bare, @"^(?:please\s+)?(?:forget\s+everything|forget\s+all\s+(?:memories|memory)|clear\s+(?:all\s+)?(?:memories|memory))$", Rx))
+        if (ForgetAllRx.IsMatch(bare))
         {
             int count = store.ForgetAllNonPinned();
             spoken = count == 0 ? "There were no unpinned memories to clear." :
@@ -184,7 +358,7 @@ public static class MemorySkill
             return true;
         }
 
-        var match = Regex.Match(bare, @"^(?:please\s+)?forget\s+(?:about\s+|the\s+memory\s+about\s+)(.+)$", Rx);
+        var match = ForgetQueryRx.Match(bare);
         if (!match.Success) return false;
         string query = TrimTerminal(match.Groups[1].Value);
         if (query.Length == 0)
@@ -208,24 +382,15 @@ public static class MemorySkill
         spoken = "";
         overlay = "";
         string bare = TrimTerminal(input);
-        bool nameQuestion = Regex.IsMatch(bare, @"^(?:what's|whats|what\s+is)\s+my\s+name$", Rx) ||
-                            Regex.IsMatch(bare, @"^who\s+am\s+i$", Rx);
-        bool aboutMe = Regex.IsMatch(bare, @"^(?:what\s+do\s+you\s+(?:remember|know)\s+about\s+me)$", Rx);
+        bool nameQuestion = NameQuestionRx1.IsMatch(bare) || NameQuestionRx2.IsMatch(bare);
+        bool aboutMe = AboutMeRx.IsMatch(bare);
         string query = null;
 
         if (!nameQuestion && !aboutMe)
         {
-            var patterns = new[]
+            for (int i = 0; i < RecallPatterns.Length; i++)
             {
-                @"^what\s+do\s+you\s+remember\s+about\s+(.+)$",
-                @"^what\s+did\s+i\s+tell\s+you\s+about\s+(.+)$",
-                @"^what\s+do\s+you\s+know\s+about\s+(.+)$",
-                @"^what(?:'s|\s+is)\s+my\s+(.+)$",
-                @"^do\s+you\s+remember\s+(?:about\s+)?(.+)$"
-            };
-            foreach (string pattern in patterns)
-            {
-                var match = Regex.Match(bare, pattern, Rx);
+                var match = RecallPatterns[i].Match(bare);
                 if (match.Success)
                 {
                     query = TrimTerminal(match.Groups[1].Value);
@@ -243,7 +408,7 @@ public static class MemorySkill
                 .FirstOrDefault();
             if (nameItem != null)
             {
-                spoken = "You told me " + MemoryStore.DescribeAge(nameItem.CreatedUtc, store.NowUtc) + " that " + SecondPerson(nameItem.Text) + ".";
+                spoken = "You told me " + MemoryStore.DescribeAge(nameItem.CreatedUtc, store.NowUtc) + " that " + SafeRecallText(nameItem.Text) + ".";
                 overlay = "memory: name recall";
                 return true;
             }
@@ -262,7 +427,7 @@ public static class MemorySkill
             {
                 var related = hits[0];
                 spoken = "I don't have that exactly, but it makes me think of something you mentioned " + related.Age +
-                         ": " + SecondPerson(related.Item.Text) + ".";
+                         ": " + SafeRecallText(related.Item.Text) + ".";
                 overlay = "memory: associative recall";
                 return true;
             }
@@ -273,11 +438,11 @@ public static class MemorySkill
 
         if (direct.Count == 1)
         {
-            spoken = "You told me " + direct[0].Age + " that " + SecondPerson(direct[0].Item.Text) + ".";
+            spoken = "You told me " + direct[0].Age + " that " + SafeRecallText(direct[0].Item.Text) + ".";
         }
         else
         {
-            spoken = "I remember a few things: " + string.Join("; ", direct.Select(h => h.Age + ", " + SecondPerson(h.Item.Text))) + ".";
+            spoken = "I remember a few things: " + string.Join("; ", direct.Select(h => h.Age + ", " + SafeRecallText(h.Item.Text))) + ".";
         }
         overlay = "memory: recall " + direct.Count;
         return true;
@@ -287,7 +452,7 @@ public static class MemorySkill
     {
         spoken = "";
         overlay = "";
-        var start = Regex.Match(input, @"^remind\s+me\b\s*(.*)$", Rx);
+        var start = RemindStartRx.Match(input);
         if (!start.Success) return false;
         string rest = TrimTerminal(start.Groups[1].Value);
         if (rest.StartsWith("to ", StringComparison.OrdinalIgnoreCase)) rest = rest.Substring(3).Trim();
@@ -305,6 +470,12 @@ public static class MemorySkill
             overlay = "memory: missing reminder task";
             return true;
         }
+        if (ContainsSensitiveMemoryText(parsed.Task))
+        {
+            spoken = MemoryStore.SecretRejectionMessage;
+            overlay = "memory: secret refused";
+            return true;
+        }
         if (parsed.BadTime)
         {
             spoken = "I heard the reminder, but I couldn't understand the time. Try 'at 3 PM', 'in 10 minutes', or 'tomorrow at 9'.";
@@ -313,7 +484,7 @@ public static class MemorySkill
         }
         if (parsed.MissingSchedule)
         {
-            spoken = "When should I remind you to " + parsed.Task + "?";
+            spoken = "When should I remind you to " + PrivacyRedactor.RedactText(parsed.Task) + "?";
             overlay = "memory: reminder needs time";
             return true;
         }
@@ -332,16 +503,17 @@ public static class MemorySkill
             return true;
         }
 
+        string safeTask = PrivacyRedactor.RedactText(parsed.Task);
         if (parsed.Trigger.Length != 0)
         {
             string app = parsed.Trigger.StartsWith("open:", StringComparison.Ordinal) ? parsed.Trigger.Substring(5) : parsed.Trigger;
-            spoken = "I'll remind you to " + parsed.Task + " when you open " + app + ".";
+            spoken = "I'll remind you to " + safeTask + " when you open " + PrivacyRedactor.RedactText(app) + ".";
             overlay = "memory: trigger reminder";
         }
         else
         {
             string when = FormatLocalTime(parsed.DueLocal.Value, store.NowLocal);
-            spoken = "I'll remind you to " + parsed.Task + " " + when + ".";
+            spoken = "I'll remind you to " + safeTask + " " + when + ".";
             overlay = "memory: timed reminder";
         }
         return true;
@@ -351,7 +523,7 @@ public static class MemorySkill
     {
         string input = TrimTerminal(rest);
 
-        var trigger = Regex.Match(input, @"\bwhen\s+i\s+open\s+(.+)$", Rx);
+        var trigger = TriggerRx.Match(input);
         if (trigger.Success)
         {
             string task = TrimTerminal(input.Substring(0, trigger.Index));
@@ -361,7 +533,7 @@ public static class MemorySkill
             return new ParsedReminder(task, null, "open:" + TriggerKey(app), false, false, false);
         }
 
-        var relative = Regex.Match(input, @"^(.*?)\s+in\s+(a|an|\d+)\s*(minutes?|mins?|hours?|hrs?)\s*$", Rx);
+        var relative = RelativeRx.Match(input);
         if (relative.Success)
         {
             string task = TrimTerminal(relative.Groups[1].Value);
@@ -377,7 +549,7 @@ public static class MemorySkill
             return new ParsedReminder(task, StripKind(due), "", false, false, false);
         }
 
-        var tomorrow = Regex.Match(input, @"^(.*?)\s+tomorrow\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*$", Rx);
+        var tomorrow = TomorrowRx.Match(input);
         if (tomorrow.Success)
         {
             string task = TrimTerminal(tomorrow.Groups[1].Value);
@@ -390,7 +562,7 @@ public static class MemorySkill
             return new ParsedReminder(task, StripKind(due), "", false, false, false);
         }
 
-        var at = Regex.Match(input, @"^(.*?)\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*$", Rx);
+        var at = AtRx.Match(input);
         if (at.Success)
         {
             string task = TrimTerminal(at.Groups[1].Value);
@@ -402,7 +574,7 @@ public static class MemorySkill
             return new ParsedReminder(task, StripKind(resolved.Value), "", false, false, false);
         }
 
-        var tonight = Regex.Match(input, @"^(.*?)\s+tonight\s*$", Rx);
+        var tonight = TonightRx.Match(input);
         if (tonight.Success)
         {
             string task = TrimTerminal(tonight.Groups[1].Value);
@@ -412,7 +584,7 @@ public static class MemorySkill
             return new ParsedReminder(task, StripKind(due), "", false, false, false);
         }
 
-        bool timeCue = Regex.IsMatch(input, @"\b(?:at|in|tomorrow|tonight)\b", Rx);
+        bool timeCue = TimeCueRx.IsMatch(input);
         if (timeCue) return new ParsedReminder(input, null, "", false, true, false);
         return new ParsedReminder(input, null, "", true, false, false);
     }
@@ -482,40 +654,40 @@ public static class MemorySkill
 
     static string TriggerKey(string app)
     {
-        string key = Regex.Replace((app ?? "").ToLowerInvariant(), @"[^a-z0-9]+", "-").Trim('-');
+        string key = NonSlugRx.Replace((app ?? "").ToLowerInvariant(), "-").Trim('-');
         return key.Length == 0 ? "application" : key;
     }
+
+    static string SafeRecallText(string text) => PrivacyRedactor.RedactText(SecondPerson(text));
 
     static string SecondPerson(string text)
     {
         string value = TrimTerminal(text ?? "");
         if (value.Length == 0) return value;
-        value = Regex.Replace(value, @"^my\s+name\s+is\s+", "your name is ", Rx);
-        value = Regex.Replace(value, @"^i\s+prefer\s+", "you prefer ", Rx);
-        value = Regex.Replace(value, @"^i\s+(like|love|hate)\s+", m => "you " + m.Groups[1].Value.ToLowerInvariant() + " ", Rx);
-        value = Regex.Replace(value, @"^i\s+work\s+", "you work ", Rx);
-        value = Regex.Replace(value, @"^i\s+live\s+", "you live ", Rx);
-        value = Regex.Replace(value, @"^i\s+am\s+working\s+on\s+", "you're working on ", Rx);
-        value = Regex.Replace(value, @"^i'm\s+working\s+on\s+", "you're working on ", Rx);
-        value = Regex.Replace(value, @"^i\s+am\s+", "you are ", Rx);
-        value = Regex.Replace(value, @"^i'm\s+", "you're ", Rx);
-        value = Regex.Replace(value, @"^i\s+just\s+", "you just ", Rx);
-        value = Regex.Replace(value, @"^i\s+", "you ", Rx);
-        value = Regex.Replace(value, @"^my\s+", "your ", Rx);
+        value = SecondMyNameRx.Replace(value, "your name is ");
+        value = SecondPreferRx.Replace(value, "you prefer ");
+        value = SecondLikeRx.Replace(value, m => "you " + m.Groups[1].Value.ToLowerInvariant() + " ");
+        value = SecondWorkRx.Replace(value, "you work ");
+        value = SecondLiveRx.Replace(value, "you live ");
+        value = SecondAmWorkingRx.Replace(value, "you're working on ");
+        value = SecondImWorkingRx.Replace(value, "you're working on ");
+        value = SecondAmRx.Replace(value, "you are ");
+        value = SecondImRx.Replace(value, "you're ");
+        value = SecondJustRx.Replace(value, "you just ");
+        value = SecondIx.Replace(value, "you ");
+        value = SecondMyRx.Replace(value, "your ");
         return value;
     }
 
     static bool LooksLikeQuestionOrCommand(string input)
     {
         if (input.EndsWith("?", StringComparison.Ordinal)) return true;
-        return Regex.IsMatch(input,
-            @"^(?:what|when|where|who|why|how|do|does|did|can|could|would|should|is|are|was|were|please|open|launch|start|close|click|type|press|scroll|play|pause|search|find|go|remind|remember|forget|say|write|create|make)\b",
-            Rx);
+        return QuestionOrCommandRx.IsMatch(input);
     }
 
     static string Clean(string text)
     {
-        return Regex.Replace((text ?? "").Replace('’', '\''), "\\s+", " ").Trim();
+        return WhitespaceRx.Replace((text ?? "").Replace('’', '\''), " ").Trim();
     }
 
     static string TrimTerminal(string text)

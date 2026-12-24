@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -50,7 +51,7 @@ internal static unsafe class SmartTurnGate
     }
 
     static readonly object Gate = new();
-    static bool initAttempted;
+    static volatile bool initAttempted;
     static bool ready;
     static bool disabled;
     static IntPtr ortLib;
@@ -61,23 +62,45 @@ internal static unsafe class SmartTurnGate
 
     // Precomputed Whisper STFT / Mel resources (allocated once on first use).
     static float[] melFilters;               // [201 * 80] row-major
+    static (int k, float w)[][] sparseMel;   // sparse non-zero mel rows for ~40x faster matmul
+    static double[] constMelPower;           // |DFT(Hann)|^2 * melFilters for constant-pad frame skip
+    static float[] scratchPadded, scratchMag, scratchLogMel, scratchConstLog;
+    static double[] scratchNorm, scratchARe, scratchAIm;
+    static GCHandle featuresPin;
+    static IntPtr cachedInputTensor;
+    static bool cachedTensorFailed;
+    static long lastErrorLogTick;
+    // Lightweight per-call breakdown for SMART_TURN_MS audits (no allocation, ~20 ns overhead).
+    internal static double LastFeatureMs;
+    internal static double LastInferenceMs;
+    internal static int LastComputedFrames;
     static readonly float[] Hann = BuildHann();
     static readonly double[] ChirpRe = BuildChirpRe();
     static readonly double[] ChirpIm = BuildChirpIm();
     static readonly double[] ChirpFftRe;
     static readonly double[] ChirpFftIm;
+    static readonly int[] FftBitRev = BuildBitRev(BluesteinM);
+    static readonly double[][] FftFwdRe = BuildStageTwiddles(inverse: false, sin: false);
+    static readonly double[][] FftFwdIm = BuildStageTwiddles(inverse: false, sin: true);
+    static readonly double[][] FftInvRe = BuildStageTwiddles(inverse: true, sin: false);
+    static readonly double[][] FftInvIm = BuildStageTwiddles(inverse: true, sin: true);
+    static readonly int[] FftSwapA;
+    static readonly int[] FftSwapB;
 
     static SmartTurnGate()
     {
         ChirpFftRe = BuildChirpFft(out var im);
         ChirpFftIm = im;
+        BuildSwaps(out int[] swapA, out int[] swapB);
+        FftSwapA = swapA;
+        FftSwapB = swapB;
     }
 
     internal static bool IsAvailable
     {
         get
         {
-            EnsureInit();
+            if (!initAttempted) EnsureInit();
             lock (Gate) return ready && !disabled;
         }
     }
@@ -96,15 +119,22 @@ internal static unsafe class SmartTurnGate
 
     static string FindOrtDllPath()
     {
-        string baseDir = AppContext.BaseDirectory;
+        string baseDir = Path.GetFullPath(AppContext.BaseDirectory);
+        if (!baseDir.EndsWith(Path.DirectorySeparatorChar)) baseDir += Path.DirectorySeparatorChar;
         string[] candidates =
         [
             Path.Combine(baseDir, "runtimes", "win-x64", "native", "onnxruntime.dll"),
             Path.Combine(baseDir, "onnxruntime.dll")
         ];
         foreach (string c in candidates)
-            if (File.Exists(c)) return c;
-        return "onnxruntime.dll";
+        {
+            string full = Path.GetFullPath(c);
+            // Only load the runtime bundled under the app directory; never let a relative/current-dir or
+            // PATH-resolved DLL shadow it (DLL-hijack guard). Reject empty/stub files too.
+            if (!full.StartsWith(baseDir, StringComparison.OrdinalIgnoreCase)) continue;
+            if (File.Exists(full) && new FileInfo(full).Length > 50_000) return full;
+        }
+        return null;
     }
 
     static void EnsureInit()
@@ -115,14 +145,17 @@ internal static unsafe class SmartTurnGate
             initAttempted = true;
             disabled = Environment.GetEnvironmentVariable("FEATHER_SMART_TURN") == "0";
             if (disabled) return;
-            string modelPath = FindModelPath();
-            if (modelPath == null) return;
             try
             {
+                string modelPath = FindModelPath();
+                if (modelPath == null) return;
                 melFilters = LoadMelFilters();
                 if (melFilters == null) return;
+                sparseMel = BuildSparseMel(melFilters);
+                constMelPower = BuildConstMelPower(melFilters);
 
-                if (!NativeLibrary.TryLoad(FindOrtDllPath(), out ortLib))
+                string ortPath = FindOrtDllPath();
+                if (ortPath == null || !NativeLibrary.TryLoad(ortPath, out ortLib))
                 {
                     Program.Log("SmartTurnGate: onnxruntime.dll not found");
                     return;
@@ -131,7 +164,11 @@ internal static unsafe class SmartTurnGate
                 var getBase = (delegate* unmanaged[Stdcall]<OrtApiBase*>)getBasePtr;
                 OrtApiBase* apiBase = getBase();
                 IntPtr apiPtr = apiBase->GetApi(OrtApiVersion);
-                if (apiPtr == IntPtr.Zero) return;
+                if (apiPtr == IntPtr.Zero)
+                {
+                    CleanupLocked();
+                    return;
+                }
                 api = (IntPtr*)apiPtr;
 
                 byte[] envName = Encoding.ASCII.GetBytes("feather_st\0");
@@ -157,8 +194,37 @@ internal static unsafe class SmartTurnGate
             catch (Exception ex)
             {
                 Program.Log("SmartTurnGate init failed (fail-open): " + ex.Message);
+                CleanupLocked();
                 ready = false;
             }
+        }
+    }
+
+    static void CleanupLocked()
+    {
+        ready = false;
+        if (api != null)
+        {
+            if (cachedInputTensor != IntPtr.Zero) { ((delegate* unmanaged[Stdcall]<IntPtr, void>)api[SlotReleaseValue])(cachedInputTensor); cachedInputTensor = IntPtr.Zero; }
+            if (featuresPin.IsAllocated) { featuresPin.Free(); featuresPin = default; }
+            cachedTensorFailed = false;
+            if (cpuMem != IntPtr.Zero) { ((delegate* unmanaged[Stdcall]<IntPtr, void>)api[SlotReleaseMemoryInfo])(cpuMem); cpuMem = IntPtr.Zero; }
+            if (session != IntPtr.Zero) { ((delegate* unmanaged[Stdcall]<IntPtr, void>)api[SlotReleaseSession])(session); session = IntPtr.Zero; }
+            if (sessionOpts != IntPtr.Zero) { ((delegate* unmanaged[Stdcall]<IntPtr, void>)api[SlotReleaseSessionOptions])(sessionOpts); sessionOpts = IntPtr.Zero; }
+            if (env != IntPtr.Zero) { ((delegate* unmanaged[Stdcall]<IntPtr, void>)api[SlotReleaseEnv])(env); env = IntPtr.Zero; }
+        }
+        if (ortLib != IntPtr.Zero) { NativeLibrary.Free(ortLib); ortLib = IntPtr.Zero; }
+        api = null;
+    }
+
+    /// <summary>Releases the ONNX Runtime session, environment and cached tensor; safe to call once at host shutdown.</summary>
+    internal static void Shutdown()
+    {
+        lock (Gate)
+        {
+            initAttempted = true;
+            disabled = true;
+            CleanupLocked();
         }
     }
 
@@ -199,19 +265,47 @@ internal static unsafe class SmartTurnGate
     internal static float PredictEndProbability(float[] pcm16k)
     {
         if (pcm16k == null || pcm16k.Length == 0) return 1f;
-        EnsureInit();
-        float[] features;
+        if (!initAttempted) EnsureInit();
         lock (Gate)
         {
             if (!ready || disabled) return 1f;
-            features = ComputeFeatures(pcm16k);
-            return RunInferenceLocked(features);
+            try
+            {
+                scratchPadded ??= new float[MaxSamples];
+                scratchNorm ??= new double[MaxSamples + NFft];
+                scratchARe ??= new double[BluesteinM];
+                scratchAIm ??= new double[BluesteinM];
+                scratchMag ??= new float[NBins];
+                scratchLogMel ??= new float[NMels * NFrames];
+                scratchConstLog ??= new float[NMels];
+                long t0 = Stopwatch.GetTimestamp();
+                ComputeFeaturesInto(pcm16k, scratchPadded, scratchNorm, scratchARe, scratchAIm, scratchMag, scratchLogMel, scratchConstLog);
+                long t1 = Stopwatch.GetTimestamp();
+                LastFeatureMs = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
+                EnsureCachedInputTensorLocked();
+                float prob = cachedInputTensor != IntPtr.Zero
+                    ? RunWithInputTensorLocked(cachedInputTensor)
+                    : RunInferenceLocked(scratchLogMel);
+                LastInferenceMs = (Stopwatch.GetTimestamp() - t1) * 1000.0 / Stopwatch.Frequency;
+                return prob;
+            }
+            catch (Exception ex)
+            {
+                // Endpoint detection must never abort the ASR worker; fail open (commit the turn).
+                long now = Stopwatch.GetTimestamp();
+                if (now - lastErrorLogTick > Stopwatch.Frequency * 5)
+                {
+                    lastErrorLogTick = now;
+                    Program.Log("SmartTurnGate predict error (fail-open): " + ex.Message);
+                }
+                return 1f;
+            }
         }
     }
 
     internal static float RunInferenceOnFeaturesForTests(float[] features)
     {
-        EnsureInit();
+        if (!initAttempted) EnsureInit();
         lock (Gate)
         {
             if (!ready || disabled) return float.NaN;
@@ -219,10 +313,33 @@ internal static unsafe class SmartTurnGate
         }
     }
 
+    static void EnsureCachedInputTensorLocked()
+    {
+        if (cachedInputTensor != IntPtr.Zero || scratchLogMel == null || cachedTensorFailed) return;
+        IntPtr t = IntPtr.Zero;
+        try
+        {
+            long* shape = stackalloc long[3];
+            shape[0] = 1; shape[1] = NMels; shape[2] = NFrames;
+            featuresPin = GCHandle.Alloc(scratchLogMel, GCHandleType.Pinned);
+            Check(CreateTensorWithData(cpuMem, (void*)featuresPin.AddrOfPinnedObject(), (nuint)(scratchLogMel.Length * sizeof(float)), shape, 3, 1 /* FLOAT */, &t), "CreateTensorCached");
+            cachedInputTensor = t;
+        }
+        catch (Exception ex)
+        {
+            Program.Log("SmartTurnGate cached tensor init failed: " + ex.Message);
+            if (t != IntPtr.Zero && api != null) ReleaseValue(t);
+            if (featuresPin.IsAllocated) { featuresPin.Free(); featuresPin = default; }
+            cachedInputTensor = IntPtr.Zero;
+            // Avoid retrying (and re-allocating a GCHandle/logging) on every subsequent speech endpoint.
+            cachedTensorFailed = true;
+        }
+    }
+
     static float RunInferenceLocked(float[] features)
     {
+        if (features == null || features.Length != NMels * NFrames) return 1f;
         IntPtr inTensor = IntPtr.Zero;
-        IntPtr outTensor = IntPtr.Zero;
         try
         {
             long* shape = stackalloc long[3];
@@ -231,25 +348,44 @@ internal static unsafe class SmartTurnGate
             fixed (float* pFeat = features)
             {
                 Check(CreateTensorWithData(cpuMem, pFeat, (nuint)(features.Length * sizeof(float)), shape, 3, 1 /* FLOAT */, &inTensor), "CreateTensor");
-                fixed (byte* pInName = inputNameUtf8)
-                fixed (byte* pOutName = outputNameUtf8)
-                {
-                    byte** inNames = stackalloc byte*[1];
-                    byte** outNames = stackalloc byte*[1];
-                    IntPtr* inVals = stackalloc IntPtr[1];
-                    IntPtr* outVals = stackalloc IntPtr[1];
-                    inNames[0] = pInName;
-                    outNames[0] = pOutName;
-                    inVals[0] = inTensor;
-                    outVals[0] = IntPtr.Zero;
+                return RunWithInputTensorLocked(inTensor);
+            }
+        }
+        catch (Exception ex)
+        {
+            Program.Log("SmartTurnGate run error (fail-open): " + ex.Message);
+            return 1f;
+        }
+        finally
+        {
+            if (inTensor != IntPtr.Zero) ReleaseValue(inTensor);
+        }
+    }
 
-                    Check(Run(session, IntPtr.Zero, inNames, inVals, 1, outNames, 1, outVals), "Run");
-                    outTensor = outVals[0];
-                    void* outData = null;
-                    Check(GetTensorMutableData(outTensor, &outData), "GetTensorMutableData");
-                    float prob = *(float*)outData;
-                    return float.IsFinite(prob) ? Math.Clamp(prob, 0f, 1f) : 1f;
-                }
+    static float RunWithInputTensorLocked(IntPtr inTensor)
+    {
+        IntPtr outTensor = IntPtr.Zero;
+        try
+        {
+            fixed (byte* pInName = inputNameUtf8)
+            fixed (byte* pOutName = outputNameUtf8)
+            {
+                byte** inNames = stackalloc byte*[1];
+                byte** outNames = stackalloc byte*[1];
+                IntPtr* inVals = stackalloc IntPtr[1];
+                IntPtr* outVals = stackalloc IntPtr[1];
+                inNames[0] = pInName;
+                outNames[0] = pOutName;
+                inVals[0] = inTensor;
+                outVals[0] = IntPtr.Zero;
+
+                Check(Run(session, IntPtr.Zero, inNames, inVals, 1, outNames, 1, outVals), "Run");
+                outTensor = outVals[0];
+                void* outData = null;
+                Check(GetTensorMutableData(outTensor, &outData), "GetTensorMutableData");
+                if (outData == null) return 1f;
+                float prob = *(float*)outData;
+                return float.IsFinite(prob) ? Math.Clamp(prob, 0f, 1f) : 1f;
             }
         }
         catch (Exception ex)
@@ -260,22 +396,62 @@ internal static unsafe class SmartTurnGate
         finally
         {
             if (outTensor != IntPtr.Zero) ReleaseValue(outTensor);
-            if (inTensor != IntPtr.Zero) ReleaseValue(inTensor);
         }
     }
 
     /// <summary>Exact WhisperFeatureExtractor(chunk_length=8, do_normalize=True) log-mel spectrogram [80, 800].</summary>
     internal static float[] ComputeFeatures(float[] audio)
     {
-        var padded = new float[MaxSamples];
+        if (!initAttempted) EnsureInit();
+        var logMel = new float[NMels * NFrames];
+        lock (Gate)
+        {
+            scratchPadded ??= new float[MaxSamples];
+            scratchNorm ??= new double[MaxSamples + NFft];
+            scratchARe ??= new double[BluesteinM];
+            scratchAIm ??= new double[BluesteinM];
+            scratchMag ??= new float[NBins];
+            scratchConstLog ??= new float[NMels];
+            ComputeFeaturesInto(audio, scratchPadded, scratchNorm, scratchARe, scratchAIm, scratchMag, logMel, scratchConstLog);
+        }
+        return logMel;
+    }
+
+    static void ComputeFeaturesInto(
+        float[] audio,
+        float[] padded,
+        double[] norm,
+        double[] aRe,
+        double[] aIm,
+        float[] mag,
+        float[] logMel,
+        float[] constLog)
+    {
+        if (audio == null || padded == null || norm == null || aRe == null || aIm == null ||
+            mag == null || logMel == null || constLog == null) return;
+        LastComputedFrames = 0;
+        if (sparseMel == null && melFilters == null)
+        {
+            Array.Clear(logMel, 0, logMel.Length);
+            return;
+        }
         int take = Math.Min(audio.Length, MaxSamples);
-        Array.Copy(audio, audio.Length - take, padded, MaxSamples - take, take);
+        int padStart = MaxSamples - take;
+        if (padStart > 0) Array.Clear(padded, 0, padStart);
+        // Sanitize non-finite / absurd samples so one bad value cannot poison the whole mel tensor.
+        int srcStart = audio.Length - take;
+        for (int i = 0; i < take; i++)
+        {
+            float v = audio[srcStart + i];
+            padded[padStart + i] = float.IsFinite(v) ? Math.Clamp(v, -4f, 4f) : 0f;
+        }
 
         // Zero-mean unit-variance normalization across the 8 s padded buffer.
         double sum = 0, sumSq = 0;
-        for (int i = 0; i < MaxSamples; i++) sum += padded[i];
+        for (int i = padStart; i < MaxSamples; i++) sum += padded[i];
         double mean = sum / MaxSamples;
-        for (int i = 0; i < MaxSamples; i++)
+        if (padStart > 0) sumSq += mean * mean * padStart;
+        for (int i = padStart; i < MaxSamples; i++)
         {
             double d = padded[i] - mean;
             sumSq += d * d;
@@ -283,9 +459,9 @@ internal static unsafe class SmartTurnGate
         double invStd = 1.0 / (Math.Sqrt(sumSq / MaxSamples) + 1e-7);
 
         // Reflect-pad by 200 on each end (matches numpy np.pad(..., (200, 200), mode='reflect')).
-        int reflLen = MaxSamples + NFft;
-        var norm = new double[reflLen];
-        for (int i = 0; i < MaxSamples; i++)
+        double constNorm = -mean * invStd;
+        for (int i = 0; i < padStart; i++) norm[200 + i] = constNorm;
+        for (int i = padStart; i < MaxSamples; i++)
             norm[200 + i] = (padded[i] - mean) * invStd;
         for (int i = 0; i < 200; i++)
         {
@@ -293,18 +469,48 @@ internal static unsafe class SmartTurnGate
             norm[200 + MaxSamples + i] = norm[200 + MaxSamples - 2 - i];
         }
 
-        // Compute log-mel [80, 800] via exact 400-pt Bluestein FFT (1024-pt radix-2).
-        var aRe = new double[BluesteinM];
-        var aIm = new double[BluesteinM];
-        var mag = new float[NBins];
-        var logMel = new float[NMels * NFrames];
+        // Precompute constant-pad frame log-mel once (skips ~75% of FFTs on typical 1-2 s commands).
+        // Require padStart > 200 so reflect-pad norm[0..199] mirrors only pad zeros (norm[201..400]).
+        bool canSkipConst = padStart > 200 && constMelPower != null;
         float maxVal = float.NegativeInfinity;
-
-        for (int t = 0; t < NFrames; t++)
+        if (canSkipConst)
         {
-            Array.Clear(aRe);
-            Array.Clear(aIm);
+            double cSq = constNorm * constNorm;
+            for (int m = 0; m < NMels; m++)
+            {
+                double power = cSq * constMelPower[m];
+                if (!double.IsFinite(power) || power < 1e-10) power = 1e-10;
+                float lv = (float)Math.Log10(power);
+                if (!float.IsFinite(lv)) lv = -10f;
+                constLog[m] = lv;
+                if (lv > maxVal) maxVal = lv;
+            }
+        }
+
+        var localSparse = sparseMel;
+        const double invBluestein = 1.0 / BluesteinM;
+        int constEnd = 200 + padStart;
+        int constFrames = 0;
+        if (canSkipConst)
+        {
+            constFrames = (constEnd - NFft) / Hop + 1;
+            if (constFrames < 0) constFrames = 0;
+            else if (constFrames > NFrames) constFrames = NFrames;
+            for (int m = 0; m < NMels; m++)
+            {
+                float lv = constLog[m];
+                int rowBase = m * NFrames;
+                for (int t = 0; t < constFrames; t++) logMel[rowBase + t] = lv;
+            }
+        }
+
+        LastComputedFrames = NFrames - constFrames;
+        for (int t = constFrames; t < NFrames; t++)
+        {
             int baseIdx = t * Hop;
+
+            Array.Clear(aRe, NFft, BluesteinM - NFft);
+            Array.Clear(aIm, NFft, BluesteinM - NFft);
             for (int n = 0; n < NFft; n++)
             {
                 double x = norm[baseIdx + n] * Hann[n];
@@ -322,33 +528,151 @@ internal static unsafe class SmartTurnGate
             Fft(aRe, aIm, true);
             for (int k = 0; k < NBins; k++)
             {
-                double cr = aRe[k] * ChirpRe[k] - aIm[k] * ChirpIm[k];
-                double ci = aRe[k] * ChirpIm[k] + aIm[k] * ChirpRe[k];
+                double ar = aRe[k] * invBluestein;
+                double ai = aIm[k] * invBluestein;
+                double cr = ar * ChirpRe[k] - ai * ChirpIm[k];
+                double ci = ar * ChirpIm[k] + ai * ChirpRe[k];
                 mag[k] = (float)(cr * cr + ci * ci);
             }
 
-            // Matrix multiply mag[201] * melFilters[201, 80] -> col t of [80, 800].
-            for (int m = 0; m < NMels; m++)
+            if (localSparse != null)
             {
-                double acc = 0;
-                for (int k = 0; k < NBins; k++)
+                for (int m = 0; m < NMels; m++)
                 {
-                    float w = melFilters[k * NMels + m];
-                    if (w != 0f) acc += mag[k] * w;
+                    var row = localSparse[m];
+                    double acc = 0;
+                    for (int r = 0; r < row.Length; r++)
+                        acc += mag[row[r].k] * row[r].w;
+                    if (!double.IsFinite(acc) || acc < 1e-10) acc = 1e-10;
+                    float lv = (float)Math.Log10(acc);
+                    if (!float.IsFinite(lv)) lv = -10f;
+                    if (lv > maxVal) maxVal = lv;
+                    logMel[m * NFrames + t] = lv;
                 }
-                float lv = (float)Math.Log10(Math.Max(acc, 1e-10));
-                if (lv > maxVal) maxVal = lv;
-                logMel[m * NFrames + t] = lv;
+            }
+            else
+            {
+                for (int m = 0; m < NMels; m++)
+                {
+                    double acc = 0;
+                    for (int k = 0; k < NBins; k++)
+                    {
+                        float w = melFilters[k * NMels + m];
+                        if (w != 0f) acc += mag[k] * w;
+                    }
+                    if (!double.IsFinite(acc) || acc < 1e-10) acc = 1e-10;
+                    float lv = (float)Math.Log10(acc);
+                    if (!float.IsFinite(lv)) lv = -10f;
+                    if (lv > maxVal) maxVal = lv;
+                    logMel[m * NFrames + t] = lv;
+                }
             }
         }
 
+        if (!float.IsFinite(maxVal)) maxVal = 0f;
         float floorVal = maxVal - 8.0f;
         for (int i = 0; i < logMel.Length; i++)
         {
             float v = logMel[i] < floorVal ? floorVal : logMel[i];
             logMel[i] = (v + 4.0f) * 0.25f;
         }
-        return logMel;
+    }
+
+    static (int k, float w)[][] BuildSparseMel(float[] filters)
+    {
+        var rows = new (int k, float w)[NMels][];
+        var tmp = new List<(int k, float w)>(16);
+        for (int m = 0; m < NMels; m++)
+        {
+            tmp.Clear();
+            for (int k = 0; k < NBins; k++)
+            {
+                float w = filters[k * NMels + m];
+                if (w != 0f) tmp.Add((k, w));
+            }
+            rows[m] = tmp.ToArray();
+        }
+        return rows;
+    }
+
+    static double[] BuildConstMelPower(float[] filters)
+    {
+        var mag = new double[NBins];
+        for (int k = 0; k < NBins; k++)
+        {
+            double re = 0, im = 0;
+            double step = -2.0 * Math.PI * k / NFft;
+            for (int n = 0; n < NFft; n++)
+            {
+                double ang = step * n;
+                double w = Hann[n];
+                re += w * Math.Cos(ang);
+                im += w * Math.Sin(ang);
+            }
+            mag[k] = re * re + im * im;
+        }
+        var outPow = new double[NMels];
+        for (int m = 0; m < NMels; m++)
+        {
+            double acc = 0;
+            for (int k = 0; k < NBins; k++)
+            {
+                float w = filters[k * NMels + m];
+                if (w != 0f) acc += mag[k] * w;
+            }
+            outPow[m] = acc;
+        }
+        return outPow;
+    }
+
+    static int[] BuildBitRev(int n)
+    {
+        var rev = new int[n];
+        for (int i = 1, j = 0; i < n; i++)
+        {
+            int bit = n >> 1;
+            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
+            j ^= bit;
+            rev[i] = j;
+        }
+        return rev;
+    }
+
+    static double[][] BuildStageTwiddles(bool inverse, bool sin)
+    {
+        int stages = 0;
+        for (int len = 2; len <= BluesteinM; len <<= 1) stages++;
+        var arr = new double[stages][];
+        for (int s = 0, len = 2; len <= BluesteinM; s++, len <<= 1)
+        {
+            int half = len >> 1;
+            var tw = new double[half];
+            for (int j = 0; j < half; j++)
+            {
+                double ang = 2.0 * Math.PI * j / len;
+                if (sin)
+                {
+                    double v = Math.Sin(ang);
+                    tw[j] = inverse ? v : -v;
+                }
+                else tw[j] = Math.Cos(ang);
+            }
+            arr[s] = tw;
+        }
+        return arr;
+    }
+
+    static void BuildSwaps(out int[] a, out int[] b)
+    {
+        var la = new List<int>(BluesteinM / 2);
+        var lb = new List<int>(BluesteinM / 2);
+        for (int i = 1; i < BluesteinM; i++)
+        {
+            int j = FftBitRev[i];
+            if (i < j) { la.Add(i); lb.Add(j); }
+        }
+        a = la.ToArray();
+        b = lb.ToArray();
     }
 
     static float[] LoadMelFilters()
@@ -413,43 +737,61 @@ internal static unsafe class SmartTurnGate
     static void Fft(double[] re, double[] im, bool inverse)
     {
         int n = re.Length;
-        for (int i = 1, j = 0; i < n; i++)
+        fixed (double* pr = re)
+        fixed (double* pi = im)
         {
-            int bit = n >> 1;
-            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j)
+            int[] sa = FftSwapA, sb = FftSwapB;
+            if (sa != null)
             {
-                (re[i], re[j]) = (re[j], re[i]);
-                (im[i], im[j]) = (im[j], im[i]);
-            }
-        }
-        double dir = inverse ? 2.0 * Math.PI : -2.0 * Math.PI;
-        for (int len = 2; len <= n; len <<= 1)
-        {
-            double ang = dir / len;
-            double wlenRe = Math.Cos(ang), wlenIm = Math.Sin(ang);
-            int half = len >> 1;
-            for (int i = 0; i < n; i += len)
-            {
-                double wre = 1.0, wim = 0.0;
-                for (int j = 0; j < half; j++)
+                for (int s = 0; s < sa.Length; s++)
                 {
-                    int u = i + j, v = u + half;
-                    double tr = re[v] * wre - im[v] * wim;
-                    double ti = re[v] * wim + im[v] * wre;
-                    re[v] = re[u] - tr; im[v] = im[u] - ti;
-                    re[u] += tr; im[u] += ti;
-                    double nre = wre * wlenRe - wim * wlenIm;
-                    wim = wre * wlenIm + wim * wlenRe;
-                    wre = nre;
+                    int i = sa[s], j = sb[s];
+                    double tr = pr[i]; pr[i] = pr[j]; pr[j] = tr;
+                    double ti = pi[i]; pi[i] = pi[j]; pi[j] = ti;
                 }
             }
-        }
-        if (inverse)
-        {
-            double invN = 1.0 / n;
-            for (int i = 0; i < n; i++) { re[i] *= invN; im[i] *= invN; }
+            else
+            {
+                for (int i = 1; i < n; i++)
+                {
+                    int j = FftBitRev[i];
+                    if (i < j)
+                    {
+                        double tr = pr[i]; pr[i] = pr[j]; pr[j] = tr;
+                        double ti = pi[i]; pi[i] = pi[j]; pi[j] = ti;
+                    }
+                }
+            }
+            double[][] twRe = inverse ? FftInvRe : FftFwdRe;
+            double[][] twIm = inverse ? FftInvIm : FftFwdIm;
+            for (int s = 0, len = 2; len <= n; s++, len <<= 1)
+            {
+                int half = len >> 1;
+                double[] wrSource = twRe[s];
+                double[] wiSource = twIm[s];
+                fixed (double* wrArr = wrSource)
+                fixed (double* wiArr = wiSource)
+                {
+                    for (int i = 0; i < n; i += len)
+                    {
+                        int u = i, v = i + half;
+                        double r0 = pr[u], i0 = pi[u];
+                        double r1 = pr[v], i1 = pi[v];
+                        pr[v] = r0 - r1; pi[v] = i0 - i1;
+                        pr[u] = r0 + r1; pi[u] = i0 + i1;
+                        for (int j = 1; j < half; j++)
+                        {
+                            double wr = wrArr[j], wi = wiArr[j];
+                            int uu = i + j, vv = uu + half;
+                            double xr = pr[vv], xi = pi[vv];
+                            double tr = xr * wr - xi * wi;
+                            double ti = xr * wi + xi * wr;
+                            pr[vv] = pr[uu] - tr; pi[vv] = pi[uu] - ti;
+                            pr[uu] += tr; pi[uu] += ti;
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -42,12 +42,14 @@ internal sealed class FeatherWidget : Form
 
     CoreWebView2Environment environment;
     Task<bool> initialize;
-    bool ready, failed, entryOpen, placed;
+    volatile bool ready, failed;
+    bool entryOpen, placed;
     readonly System.Windows.Forms.Timer savePositionTimer = new() { Interval = 350 };
     readonly System.Windows.Forms.Timer dragTimer = new() { Interval = 15 };
     readonly System.Windows.Forms.Timer stepAsideTimer = new() { Interval = 1200 };
     bool steppedAside;
     Point dragStartCursor, dragStartWindow;
+    long dragStartTick;
     bool dragging;
     static readonly string PositionFile = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lightning", "widget-position.json");
@@ -139,21 +141,36 @@ internal sealed class FeatherWidget : Form
             core.ProcessFailed += (_, _) => Ui(() =>
             {
                 failed = true;
+                ready = false;
                 Crashed?.Invoke();
                 if (!IsDisposed) Hide();
             });
-            core.WebMessageReceived += (_, e) => Ui(() => OnMessage(e.WebMessageAsJson));
+            core.WebMessageReceived += (_, e) =>
+            {
+                // The event args are only valid inside the handler; snapshot the JSON before marshalling to the UI thread.
+                string messageJson;
+                try { messageJson = e.WebMessageAsJson; } catch { return; }
+                Ui(() => OnMessage(messageJson));
+            };
             await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript());
 
             var navigated = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             void Completed(object sender, CoreWebView2NavigationCompletedEventArgs e) => navigated.TrySetResult(e.IsSuccess);
             web.NavigationCompleted += Completed;
             core.Navigate(Origin + "/index.html?overlay");
-            bool loaded = await Task.WhenAny(navigated.Task, Task.Delay(10000)) == navigated.Task && navigated.Task.Result;
+            using var navTimeoutCts = new CancellationTokenSource();
+            var navDelay = Task.Delay(10000, navTimeoutCts.Token);
+            bool loaded = await Task.WhenAny(navigated.Task, navDelay) == navigated.Task && navigated.Task.Result;
+            navTimeoutCts.Cancel();
             web.NavigationCompleted -= Completed;
             if (!loaded) throw new InvalidOperationException("Feather page did not load.");
             string probe = await core.ExecuteScriptAsync("typeof Feather==='object'&&typeof Feather.setState==='function'");
             if (probe != "true") throw new InvalidOperationException("Feather page script missing.");
+            if (IsDisposed || Disposing)
+            {
+                failed = true;
+                return false;
+            }
             ready = true;
             return true;
         }
@@ -180,27 +197,37 @@ internal sealed class FeatherWidget : Form
 
     internal void PushState(string state, string action)
     {
+        state ??= "";
+        action ??= "";
         lock (gate)
         {
-            if (state != sentState) { pendingState = state; stateDirty = true; }
-            action ??= "";
-            if (action != sentAction) { pendingAction = action; actionDirty = true; }
+            pendingState = state;
+            pendingAction = action;
+            stateDirty = pendingState != sentState;
+            actionDirty = pendingAction != sentAction;
+            if (!stateDirty && !actionDirty) return;
         }
         Kick();
     }
 
     internal void PushSpeed(bool on)
     {
-        lock (gate) { if (pendingSpeed == on && sentSpeed == on) return; pendingSpeed = on; }
+        lock (gate)
+        {
+            if (pendingSpeed == on || (pendingSpeed == null && sentSpeed == on)) return;
+            pendingSpeed = on;
+        }
         Kick();
     }
 
     internal void PushLevel(float normalized)
     {
+        if (!float.IsFinite(normalized)) normalized = 0f;
         normalized = Math.Clamp(normalized, 0, 1);
         lock (gate)
         {
             if (pendingLevel == normalized) return;
+            if (pendingLevel == null && sentLevel == normalized) return;
             pendingLevel = normalized;
         }
         Kick();
@@ -209,6 +236,12 @@ internal sealed class FeatherWidget : Form
     void Kick()
     {
         if (!ready || IsDisposed) return;
+        lock (gate)
+        {
+            bool speedDirty = pendingSpeed.HasValue && pendingSpeed != sentSpeed;
+            bool levelDirty = pendingLevel.HasValue && pendingLevel != sentLevel;
+            if (!stateDirty && !actionDirty && !speedDirty && !levelDirty) return;
+        }
         Ui(FlushAsync);
     }
 
@@ -219,10 +252,12 @@ internal sealed class FeatherWidget : Form
             if (flushing) return;
             flushing = true;
         }
+        bool aborted = false;
         try
         {
-            while (ready && !IsDisposed && web.CoreWebView2 != null)
+            while (ready && !IsDisposed)
             {
+                if (web.CoreWebView2 == null) { aborted = true; failed = true; ready = false; break; }
                 string state, action, script;
                 bool? speed;
                 float? level;
@@ -230,8 +265,8 @@ internal sealed class FeatherWidget : Form
                 {
                     state = stateDirty ? pendingState : null;
                     action = actionDirty ? pendingAction : null;
-                    speed = pendingSpeed != sentSpeed ? pendingSpeed : null;
-                    level = pendingLevel != sentLevel ? pendingLevel : null;
+                    speed = pendingSpeed.HasValue && pendingSpeed != sentSpeed ? pendingSpeed : null;
+                    level = pendingLevel.HasValue && pendingLevel != sentLevel ? pendingLevel : null;
                     if (state == null && action == null && speed == null && level == null)
                     {
                         stateDirty = actionDirty = false;
@@ -259,22 +294,48 @@ internal sealed class FeatherWidget : Form
                     await web.CoreWebView2.ExecuteScriptAsync(script);
                     lock (gate)
                     {
-                        if (state != null) sentState = state;
-                        if (action != null) sentAction = action;
+                        if (state != null) { sentState = state; stateDirty = pendingState != sentState; }
+                        if (action != null) { sentAction = action; actionDirty = pendingAction != sentAction; }
                         if (speed != null) { sentSpeed = speed; if (pendingSpeed == sentSpeed) pendingSpeed = null; }
                         if (level != null) sentLevel = level;
                     }
                 }
-                catch (Exception ex) when (ex is InvalidOperationException or NullReferenceException)
+                catch (Exception ex) when (ex is InvalidOperationException or NullReferenceException or ObjectDisposedException or COMException)
                 {
+                    aborted = true;
+                    failed = true;
+                    ready = false;
                     return; // webview gone; ProcessFailed or re-init will surface it
+                }
+                catch (Exception ex)
+                {
+                    Program.Log("widget flush: " + ex.Message);
+                    aborted = true;
+                    failed = true;
+                    ready = false;
+                    return;
+                }
+                lock (gate)
+                {
+                    bool more = stateDirty || actionDirty ||
+                        (pendingSpeed.HasValue && pendingSpeed != sentSpeed) ||
+                        (pendingLevel.HasValue && pendingLevel != sentLevel);
+                    if (!more) return;
                 }
                 await Task.Delay(16); // bound script round-trips while levels stream in
             }
         }
         finally
         {
-            lock (gate) flushing = false;
+            bool again;
+            lock (gate)
+            {
+                flushing = false;
+                again = !aborted && ready && !IsDisposed && (stateDirty || actionDirty ||
+                    (pendingSpeed.HasValue && pendingSpeed != sentSpeed) ||
+                    (pendingLevel.HasValue && pendingLevel != sentLevel));
+            }
+            if (again) Kick();
         }
     }
 
@@ -282,58 +343,91 @@ internal sealed class FeatherWidget : Form
 
     void OnMessage(string json)
     {
-        if (!ready) return;
-        string type, text = null;
-        double dx = 0, dy = 0;
+        if (!ready || string.IsNullOrEmpty(json)) return;
+        string type = null, text = null;
         int pill = 0;
         bool open = false;
         try
         {
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
-            if (!root.TryGetProperty("type", out var kind)) return;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("type", out var kind) || kind.ValueKind != JsonValueKind.String) return;
             type = kind.GetString();
-            if (root.TryGetProperty("text", out var t)) text = t.GetString();
-            if (root.TryGetProperty("dx", out var x)) dx = x.GetDouble();
-            if (root.TryGetProperty("dy", out var y)) dy = y.GetDouble();
-            if (root.TryGetProperty("pill", out var p)) pill = p.GetInt32();
-            if (root.TryGetProperty("open", out var o)) open = o.GetBoolean();
+            if (root.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String) text = t.GetString();
+            if (root.TryGetProperty("pill", out var p) && p.ValueKind == JsonValueKind.Number)
+            {
+                if (p.TryGetInt32(out int pi)) pill = pi;
+                else if (p.TryGetDouble(out double pd) && double.IsFinite(pd)) pill = (int)Math.Round(Math.Clamp(pd, 0, 100000));
+            }
+            if (root.TryGetProperty("open", out var o) && o.ValueKind is JsonValueKind.True or JsonValueKind.False) open = o.GetBoolean();
         }
         catch (JsonException) { return; }
+        catch (InvalidOperationException) { return; }
+        catch (FormatException) { return; }
 
-        if (type != null) MessageCounts.AddOrUpdate(type, 1, (_, count) => count + 1);
-        switch (type)
+        if (type != null)
         {
-            case "interrupt": StopRequested?.Invoke(); break;
-            case "resume": ResumeRequested?.Invoke(); break;
-            case "command": if (!string.IsNullOrWhiteSpace(text)) CommandRequested?.Invoke(text.Trim()); break;
-            case "menu": MenuRequested?.Invoke(); break;
-            case "dragstart": BeginDrag(); break;
-            case "drag": break; // native drag timer follows the global cursor, even if WebView2 loses capture
-            case "entry": SetEntryMode(open); break;
-            case "layout": if (pill > 0 && pill != pillWidth) { pillWidth = pill; ApplyShape(); } break;
-            // speed/state echoes are observed only: the host is the speed authority (no feedback loop).
+            if (type.Length > 48) type = type[..48];
+            if (MessageCounts.ContainsKey(type) || MessageCounts.Count < 64)
+                MessageCounts.AddOrUpdate(type, 1, (_, count) => count + 1);
         }
+        try
+        {
+            switch (type)
+            {
+                case "interrupt": StopRequested?.Invoke(); break;
+                case "resume": ResumeRequested?.Invoke(); break;
+                case "command":
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        string command = text.Trim();
+                        if (command.Length > 2000) command = command[..2000];
+                        CommandRequested?.Invoke(command);
+                    }
+                    break;
+                case "menu": MenuRequested?.Invoke(); break;
+                case "dragstart": BeginDrag(); break;
+                case "drag": break; // native drag timer follows the global cursor, even if WebView2 loses capture
+                case "entry": SetEntryMode(open); break;
+                case "layout": if (pill > 0 && pill != pillWidth) { pillWidth = pill; ApplyShape(); } break;
+                // speed/state echoes are observed only: the host is the speed authority (no feedback loop).
+            }
+        }
+        catch (Exception ex) { Program.Log("widget message: " + ex.Message); }
     }
 
     void BeginDrag()
     {
-        if (dragging) return;
+        if (dragging || IsDisposed || !IsHandleCreated) return;
         var c = Actions.Cursor();
         dragStartCursor = new Point(c.X, c.Y);
         dragStartWindow = Location;
+        dragStartTick = Environment.TickCount64;
         dragging = true;
+        dragTimer.Stop();
         dragTimer.Start();
+    }
+
+    void EndDrag(bool save)
+    {
+        bool was = dragging;
+        dragging = false;
+        try { dragTimer.Stop(); } catch { }
+        if (was && save) ScheduleSavePosition();
     }
 
     void DragTick()
     {
         if (!dragging) { dragTimer.Stop(); return; }
+        // Never leave the 15 ms drag timer stuck if the mouse-up was lost or the widget was hidden.
+        if (IsDisposed || !Visible || Environment.TickCount64 - dragStartTick > 60000)
+        {
+            EndDrag(true);
+            return;
+        }
         if ((GetAsyncKeyState(0x01) & 0x8000) == 0)
         {
-            dragging = false;
-            dragTimer.Stop();
-            ScheduleSavePosition();
+            EndDrag(true);
             return;
         }
         var c = Actions.Cursor();
@@ -354,10 +448,20 @@ internal sealed class FeatherWidget : Form
 
     Point ClampToScreens(int x, int y)
     {
-        var bounds = ScreenBounds();
+        var screens = Screen.AllScreens;
+        if (screens.Length == 0)
+        {
+            var bounds = ScreenBounds();
+            return new Point(
+                Math.Clamp(x, bounds.Left, Math.Max(bounds.Left, bounds.Right - Width)),
+                Math.Clamp(y, bounds.Top, Math.Max(bounds.Top, bounds.Bottom - Height)));
+        }
+        var center = new Point(x + Width / 2, y + Height / 2);
+        Screen target = screens.FirstOrDefault(s => s.WorkingArea.Contains(center)) ?? Screen.FromPoint(center);
+        var wa = target.WorkingArea;
         return new Point(
-            Math.Clamp(x, bounds.Left, Math.Max(bounds.Left, bounds.Right - Width)),
-            Math.Clamp(y, bounds.Top, Math.Max(bounds.Top, bounds.Bottom - Height)));
+            Math.Clamp(x, wa.Left, Math.Max(wa.Left, wa.Right - Width)),
+            Math.Clamp(y, wa.Top, Math.Max(wa.Top, wa.Bottom - Height)));
     }
 
     void ScheduleSavePosition()
@@ -386,11 +490,14 @@ internal sealed class FeatherWidget : Form
         try
         {
             if (!File.Exists(PositionFile)) return false;
+            var info = new FileInfo(PositionFile);
+            if (info.Length > 4096 || (info.Attributes & FileAttributes.ReparsePoint) != 0) return false;
             using var doc = JsonDocument.Parse(File.ReadAllText(PositionFile));
             if (!doc.RootElement.TryGetProperty("x", out var x) || !doc.RootElement.TryGetProperty("y", out var y)) return false;
             int px = x.GetInt32(), py = y.GetInt32();
-            var bounds = ScreenBounds();
-            if (px + Width < bounds.Left || px > bounds.Right || py + Height < bounds.Top || py > bounds.Bottom) return false;
+            if (px < -100000 || px > 100000 || py < -100000 || py > 100000) return false;
+            var savedRect = new Rectangle(px, py, Width, Height);
+            if (!Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(savedRect))) return false;
             point = ClampToScreens(px, py);
             return true;
         }
@@ -399,16 +506,24 @@ internal sealed class FeatherWidget : Form
 
     void SetEntryMode(bool open)
     {
-        if (open == entryOpen || !IsHandleCreated) return;
+        if (open == entryOpen || IsDisposed || Disposing || !IsHandleCreated) return;
         entryOpen = open;
         int style = GetWindowLong(Handle, GWL_EXSTYLE);
         int next = open ? style & ~WS_EX_NOACTIVATE : style | WS_EX_NOACTIVATE;
-        if (next != style) SetWindowLong(Handle, GWL_EXSTYLE, next);
+        if (next != style)
+        {
+            SetWindowLong(Handle, GWL_EXSTYLE, next);
+            SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0037u);
+        }
         if (open)
         {
             Activate();
             web.Focus();
-            if (ready) _ = web.CoreWebView2.ExecuteScriptAsync("document.getElementById('prompt').focus()");
+            if (ready && web.CoreWebView2 != null)
+            {
+                try { _ = web.CoreWebView2.ExecuteScriptAsync("document.getElementById('prompt').focus()"); }
+                catch { }
+            }
         }
     }
 
@@ -416,8 +531,13 @@ internal sealed class FeatherWidget : Form
 
     void ApplyDpiSize()
     {
-        scaleFactor = DeviceDpi / 96f;
-        Size = new Size((int)Math.Round(CssWidth * scaleFactor), (int)Math.Round(CssHeight * scaleFactor));
+        int dpi = DeviceDpi;
+        float sf = dpi > 0 ? dpi / 96f : 1f;
+        if (!float.IsFinite(sf) || sf <= 0f) sf = 1f;
+        scaleFactor = Math.Clamp(sf, 0.5f, 4f);
+        Size = new Size(
+            Math.Max(1, (int)Math.Round(CssWidth * scaleFactor)),
+            Math.Max(1, (int)Math.Round(CssHeight * scaleFactor)));
         ApplyShape();
     }
 
@@ -450,6 +570,7 @@ internal sealed class FeatherWidget : Form
     void ApplyShape()
     {
         if (!IsHandleCreated && !IsDisposed) CreateHandle();
+        if (Width <= 0 || Height <= 0) return;
         float scale = scaleFactor;
         float cx = Width / 2f, cy = Height / 2f;
         // Inset by ~1 px inside #pill so the rounded Region stays strictly on opaque charcoal (no white/blank seam).
@@ -518,6 +639,11 @@ internal sealed class FeatherWidget : Form
         base.OnHandleCreated(e);
         if (Environment.GetEnvironmentVariable("FEATHER_CAPTURE_HUD") != "1") SetWindowDisplayAffinity(Handle, 0x11);
         ApplyDpiSize();
+        if (ready)
+        {
+            try { BeginInvoke(new Action(Kick)); }
+            catch (InvalidOperationException) { }
+        }
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -533,14 +659,20 @@ internal sealed class FeatherWidget : Form
         base.OnVisibleChanged(e);
         if (Visible && !placed) RestoreOrPlaceTopCenter();
         if (Visible) ApplyShape();
+        else EndDrag(true);
+        // Never leave activation enabled on a hidden widget (it would steal focus when shown again).
+        if (!Visible && entryOpen) SetEntryMode(false);
         UpdateCachedVisual();
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == 0x007E && Visible && placed) BeginInvoke(ClampCurrentPosition); // display change
-        // Clicks are delivered but never activate; text entry activation is programmatic only.
-        if (m.Msg == 0x0021) { m.Result = (IntPtr)3; return; } // WM_MOUSEACTIVATE -> MA_NOACTIVATE
+        if (m.Msg == 0x007E && Visible && placed)
+        {
+            try { BeginInvoke(ClampCurrentPosition); } catch (InvalidOperationException) { }
+        }
+        // Clicks are delivered but never activate; while the prompt is open (entry mode) allow activation.
+        if (m.Msg == 0x0021) { m.Result = (IntPtr)(entryOpen ? 1 : 3); return; } // WM_MOUSEACTIVATE -> MA_ACTIVATE / MA_NOACTIVATE
         base.WndProc(ref m);
     }
 
@@ -803,7 +935,11 @@ try {
         if (disposing)
         {
             ready = false;
+            EndDrag(false);
             ClearStepAside();
+            stepAsideTimer.Stop();
+            savePositionTimer.Stop();
+            dragTimer.Stop();
             stepAsideTimer.Dispose();
             savePositionTimer.Dispose();
             dragTimer.Dispose();
@@ -823,6 +959,7 @@ try {
     }
 
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr64(IntPtr hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong32(IntPtr hwnd, int index);

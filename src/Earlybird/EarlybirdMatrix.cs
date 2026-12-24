@@ -159,13 +159,13 @@ public sealed class EarlybirdPackedMatrix
             return copy;
         }
 
-        int total = Rows * Cols;
-        if (total <= 0)
+        long totalLong = (long)Rows * Cols;
+        if (totalLong <= 0 || totalLong > int.MaxValue)
         {
             return Array.Empty<float>();
         }
 
-        var result = new float[total];
+        var result = new float[(int)totalLong];
         DequantizeRows(0, Rows, result);
         return result;
     }
@@ -206,7 +206,12 @@ public sealed class EarlybirdPackedMatrix
         int groupSize,
         int totalCodes)
     {
-        int count = Math.Min(rows * n, totalCodes);
+        if (groupSize <= 0 || rows <= 0 || n <= 0 || scales.Length == 0 || zeros.Length == 0)
+        {
+            return Array.Empty<float>();
+        }
+        long total = (long)rows * n;
+        int count = (int)Math.Min(total, (long)Math.Max(0, totalCodes));
         if (count <= 0)
         {
             return Array.Empty<float>();
@@ -236,7 +241,12 @@ public sealed class EarlybirdPackedMatrix
                     byte b = qBytes[byteIdx];
                     int code = (idx & 1) == 0 ? (b & 0x0F) : (b >> 4);
                     int g = c / groupSize;
-                    result[idx] = code * scales[sRowBase + g] + zeros[sRowBase + g];
+                    int sg = sRowBase + g;
+                    if ((uint)sg >= (uint)scales.Length || sg >= zeros.Length)
+                    {
+                        break;
+                    }
+                    result[idx] = code * scales[sg] + zeros[sg];
                 }
             }
         }
@@ -255,7 +265,12 @@ public sealed class EarlybirdPackedMatrix
                     }
 
                     int g = c / groupSize;
-                    result[idx] = qBytes[idx] * scales[sRowBase + g] + zeros[sRowBase + g];
+                    int sg = sRowBase + g;
+                    if ((uint)sg >= (uint)scales.Length || sg >= zeros.Length)
+                    {
+                        break;
+                    }
+                    result[idx] = qBytes[idx] * scales[sg] + zeros[sg];
                 }
             }
         }
@@ -287,22 +302,27 @@ public sealed class EarlybirdPackedMatrix
             return;
         }
 
-        if (startRow < 0 || startRow + count > Rows)
+        if (startRow < 0 || startRow > Rows || count > Rows - startRow)
         {
             throw new ArgumentOutOfRangeException(nameof(startRow));
         }
 
-        int totalOut = count * Cols;
-        if (dst.Length < totalOut)
+        long totalOutLong = (long)count * Cols;
+        if (totalOutLong > int.MaxValue || dst.Length < totalOutLong)
         {
-            throw new ArgumentException($"Destination span must hold at least {totalOut} floats.", nameof(dst));
+            throw new ArgumentException($"Destination span must hold at least {totalOutLong} floats.", nameof(dst));
         }
+        int totalOut = (int)totalOutLong;
 
         switch (Storage)
         {
             case EarlybirdStorageKind.Fp32:
             {
                 float[] w = Data ?? throw new InvalidOperationException("FP32 matrix data is null.");
+                if ((long)w.Length < (long)(startRow + count) * Cols)
+                {
+                    throw new InvalidOperationException("FP32 matrix data is shorter than its declared shape.");
+                }
                 w.AsSpan(startRow * Cols, totalOut).CopyTo(dst);
                 return;
             }
@@ -321,10 +341,16 @@ public sealed class EarlybirdPackedMatrix
 
                 bool aligned = qRows == Rows
                     && qN == cols
-                    && totalCodes >= Rows * cols
+                    && qN > 0
+                    && (long)totalCodes >= (long)Rows * cols
                     && (cols & 1) == 0
                     && (groupSize & 1) == 0
-                    && groupSize > 0;
+                    && groupSize > 0
+                    && numGroups > 0
+                    && (long)numGroups * groupSize >= cols
+                    && qBytes.Length >= (long)Rows * (cols >> 1)
+                    && scales.Length >= (long)Rows * numGroups
+                    && zeros.Length >= (long)Rows * numGroups;
 
                 fixed (byte* qPtr = qBytes)
                 fixed (float* sPtr = scales)
@@ -333,6 +359,8 @@ public sealed class EarlybirdPackedMatrix
                 {
                     if (aligned)
                     {
+                        bool useAvx2 = Avx2.IsSupported && Avx.IsSupported;
+                        Vector128<byte> mask0F = Vector128.Create((byte)0x0F);
                         int rowByteStride = cols >> 1;
                         for (int localR = 0; localR < count; localR++)
                         {
@@ -353,7 +381,29 @@ public sealed class EarlybirdPackedMatrix
 
                                 float sc = rowS[g];
                                 float zr = rowZ[g];
-                                for (int c = cStart; c < cEnd; c += 2)
+                                int c = cStart;
+                                if (useAvx2)
+                                {
+                                    Vector256<float> vsc = Vector256.Create(sc);
+                                    Vector256<float> vzr = Vector256.Create(zr);
+                                    for (; c + 32 <= cEnd; c += 32)
+                                    {
+                                        Vector128<byte> bytes = Sse2.LoadVector128(rowQ + (c >> 1));
+                                        Vector128<byte> lo = Sse2.And(bytes, mask0F);
+                                        Vector128<byte> hi = Sse2.And(Sse2.ShiftRightLogical(bytes.AsUInt16(), 4).AsByte(), mask0F);
+                                        Vector128<byte> interLo = Sse2.UnpackLow(lo, hi);
+                                        Vector128<byte> interHi = Sse2.UnpackHigh(lo, hi);
+                                        Vector256<float> f0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(interLo));
+                                        Vector256<float> f1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(interLo, 8)));
+                                        Vector256<float> f2 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(interHi));
+                                        Vector256<float> f3 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(interHi, 8)));
+                                        Avx.Store(outRow + c, Avx.Add(Avx.Multiply(f0, vsc), vzr));
+                                        Avx.Store(outRow + c + 8, Avx.Add(Avx.Multiply(f1, vsc), vzr));
+                                        Avx.Store(outRow + c + 16, Avx.Add(Avx.Multiply(f2, vsc), vzr));
+                                        Avx.Store(outRow + c + 24, Avx.Add(Avx.Multiply(f3, vsc), vzr));
+                                    }
+                                }
+                                for (; c < cEnd; c += 2)
                                 {
                                     byte b = rowQ[c >> 1];
                                     outRow[c] = (b & 0x0F) * sc + zr;
@@ -365,6 +415,9 @@ public sealed class EarlybirdPackedMatrix
                     else
                     {
                         int qLen = qBytes.Length;
+                        int sLen = scales.Length;
+                        int zLen = zeros.Length;
+                        bool validShape = qN > 0 && groupSize > 0;
                         for (int localR = 0; localR < count; localR++)
                         {
                             int r = startRow + localR;
@@ -375,14 +428,14 @@ public sealed class EarlybirdPackedMatrix
                             {
                                 int idx = rowBase + c;
                                 int byteIdx = idx >> 1;
-                                if (idx < totalCodes && byteIdx < qLen)
+                                if (validShape && idx < totalCodes && byteIdx < qLen)
                                 {
                                     byte b = qPtr[byteIdx];
                                     int code = (idx & 1) == 0 ? (b & 0x0F) : (b >> 4);
                                     int qr = idx / qN;
                                     int qc = idx % qN;
                                     int sg = qr * numGroups + (qc / groupSize);
-                                    outRow[c] = code * sPtr[sg] + zPtr[sg];
+                                    outRow[c] = (uint)sg < (uint)sLen && sg < zLen ? code * sPtr[sg] + zPtr[sg] : 0.0f;
                                 }
                                 else
                                 {
@@ -410,8 +463,14 @@ public sealed class EarlybirdPackedMatrix
 
                 bool aligned = qRows == Rows
                     && qN == cols
-                    && totalCodes >= Rows * cols
-                    && groupSize > 0;
+                    && qN > 0
+                    && (long)totalCodes >= (long)Rows * cols
+                    && groupSize > 0
+                    && numGroups > 0
+                    && (long)numGroups * groupSize >= cols
+                    && qBytes.Length >= (long)Rows * cols
+                    && scales.Length >= (long)Rows * numGroups
+                    && zeros.Length >= (long)Rows * numGroups;
 
                 fixed (byte* qPtr = qBytes)
                 fixed (float* sPtr = scales)
@@ -420,6 +479,7 @@ public sealed class EarlybirdPackedMatrix
                 {
                     if (aligned)
                     {
+                        bool useAvx2 = Avx2.IsSupported && Avx.IsSupported;
                         for (int localR = 0; localR < count; localR++)
                         {
                             int r = startRow + localR;
@@ -439,7 +499,21 @@ public sealed class EarlybirdPackedMatrix
 
                                 float sc = rowS[g];
                                 float zr = rowZ[g];
-                                for (int c = cStart; c < cEnd; c++)
+                                int c = cStart;
+                                if (useAvx2)
+                                {
+                                    Vector256<float> vsc = Vector256.Create(sc);
+                                    Vector256<float> vzr = Vector256.Create(zr);
+                                    for (; c + 16 <= cEnd; c += 16)
+                                    {
+                                        Vector128<byte> bytes = Sse2.LoadVector128(rowQ + c);
+                                        Vector256<float> f0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(bytes));
+                                        Vector256<float> f1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(bytes, 8)));
+                                        Avx.Store(outRow + c, Avx.Add(Avx.Multiply(f0, vsc), vzr));
+                                        Avx.Store(outRow + c + 8, Avx.Add(Avx.Multiply(f1, vsc), vzr));
+                                    }
+                                }
+                                for (; c < cEnd; c++)
                                 {
                                     outRow[c] = rowQ[c] * sc + zr;
                                 }
@@ -449,6 +523,9 @@ public sealed class EarlybirdPackedMatrix
                     else
                     {
                         int qLen = qBytes.Length;
+                        int sLen = scales.Length;
+                        int zLen = zeros.Length;
+                        bool validShape = qN > 0 && groupSize > 0;
                         for (int localR = 0; localR < count; localR++)
                         {
                             int r = startRow + localR;
@@ -458,12 +535,12 @@ public sealed class EarlybirdPackedMatrix
                             for (int c = 0; c < cols; c++)
                             {
                                 int idx = rowBase + c;
-                                if (idx < totalCodes && idx < qLen)
+                                if (validShape && idx < totalCodes && idx < qLen)
                                 {
                                     int qr = idx / qN;
                                     int qc = idx % qN;
                                     int sg = qr * numGroups + (qc / groupSize);
-                                    outRow[c] = qPtr[idx] * sPtr[sg] + zPtr[sg];
+                                    outRow[c] = (uint)sg < (uint)sLen && sg < zLen ? qPtr[idx] * sPtr[sg] + zPtr[sg] : 0.0f;
                                 }
                                 else
                                 {
@@ -603,17 +680,19 @@ public static class SafetensorsLoader
         }
         catch (JsonException ex)
         {
+            ArrayPool<byte>.Shared.Return(headerBytes);
             throw EarlybirdException.InvalidSafetensors($"invalid JSON header: {ex.Message}", ex);
         }
-        finally
+        catch
         {
             ArrayPool<byte>.Shared.Return(headerBytes);
+            throw;
         }
 
         var entries = new Dictionary<string, TensorEntry>(StringComparer.Ordinal);
         string? ebMetaStr = null;
 
-        using (headerDoc)
+        try
         {
             JsonElement root = headerDoc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
@@ -648,7 +727,7 @@ public static class SafetensorsLoader
                     || !offsetsEl[1].TryGetInt64(out long relEnd)
                     || relStart < 0
                     || relEnd < relStart
-                    || dataBase + relEnd > fileLen)
+                    || relEnd > fileLen - dataBase)
                 {
                     continue;
                 }
@@ -658,7 +737,7 @@ public static class SafetensorsLoader
                 bool shapeOk = true;
                 for (int i = 0; i < shapeRank; i++)
                 {
-                    if (!shapeEl[i].TryGetInt32(out shape[i]))
+                    if (!shapeEl[i].TryGetInt32(out shape[i]) || shape[i] < 0)
                     {
                         shapeOk = false;
                         break;
@@ -676,6 +755,11 @@ public static class SafetensorsLoader
                     dataBase + relStart,
                     dataBase + relEnd);
             }
+        }
+        finally
+        {
+            headerDoc.Dispose();
+            ArrayPool<byte>.Shared.Return(headerBytes);
         }
 
         if (string.IsNullOrEmpty(ebMetaStr))
@@ -762,8 +846,17 @@ public static class SafetensorsLoader
 
                     int qRows = sEntry.Shape[0];
                     int numGroups = sEntry.Shape[1];
+                    if (qRows < 0 || numGroups <= 0)
+                    {
+                        throw EarlybirdException.InvalidSafetensors($"invalid scale shape for {name} ({qRows}x{numGroups})");
+                    }
                     float[] scales = ReadFloat16Tensor(fs, sEntry, null, ref f16Scratch);
                     float[] zeros = ReadFloat16Tensor(fs, zEntry, null, ref f16Scratch);
+                    long expectedScaleCount = (long)qRows * numGroups;
+                    if (scales.Length < expectedScaleCount || zeros.Length < expectedScaleCount)
+                    {
+                        throw EarlybirdException.InvalidSafetensors($"truncated scale/zero buffer for {name}");
+                    }
 
                     long qByteCountLong = qEntry.End - qEntry.Start;
                     if (qByteCountLong < 0 || qByteCountLong > int.MaxValue)
@@ -778,11 +871,18 @@ public static class SafetensorsLoader
                         fs.ReadExactly(qBytes);
                     }
 
-                    int expectedCodes = m.TryGetProperty("codes", out JsonElement codesEl)
+                    int expectedCodes;
+                    if (m.TryGetProperty("codes", out JsonElement codesEl)
                         && codesEl.ValueKind == JsonValueKind.Number
-                        && codesEl.TryGetInt32(out int parsedCodes)
-                        ? parsedCodes
-                        : qRows * n;
+                        && codesEl.TryGetInt32(out int parsedCodes))
+                    {
+                        expectedCodes = parsedCodes;
+                    }
+                    else
+                    {
+                        long prod = (long)qRows * n;
+                        expectedCodes = prod > int.MaxValue ? int.MaxValue : (int)Math.Max(0, prod);
+                    }
 
                     result[name] = bits == 4
                         ? EarlybirdPackedMatrix.CreateQ4(qRows, n, qBytes, scales, zeros, qRows, n, numGroups, group, expectedCodes)
@@ -812,7 +912,8 @@ public static class SafetensorsLoader
         if (string.Equals(entry.Dtype, "F32", StringComparison.Ordinal))
         {
             long avail32 = byteLen / 4;
-            int count32 = maxElements.HasValue ? (int)Math.Min(maxElements.Value, avail32) : (int)avail32;
+            long take32 = maxElements.HasValue ? Math.Min(maxElements.Value, avail32) : avail32;
+            int count32 = (int)Math.Min(take32, int.MaxValue / 4);
             if (count32 <= 0)
             {
                 return Array.Empty<float>();
@@ -834,7 +935,8 @@ public static class SafetensorsLoader
         }
 
         long avail = byteLen / 2;
-        int count = maxElements.HasValue ? (int)Math.Min(maxElements.Value, avail) : (int)avail;
+        long take = maxElements.HasValue ? Math.Min(maxElements.Value, avail) : avail;
+        int count = (int)Math.Min(take, int.MaxValue / 4);
         if (count <= 0)
         {
             return Array.Empty<float>();
@@ -866,6 +968,7 @@ public static class SafetensorsLoader
         if (scratch is not null)
         {
             ArrayPool<byte>.Shared.Return(scratch);
+            scratch = null;
         }
 
         scratch = ArrayPool<byte>.Shared.Rent(needed);
@@ -921,6 +1024,14 @@ public static partial class EarlybirdMath
         if (rows <= 0 || inDim <= 0 || outDim <= 0)
         {
             return Array.Empty<float>();
+        }
+        if (x.Length < (long)rows * inDim || weight.Length < (long)outDim * inDim)
+        {
+            throw new ArgumentException("Dense linear input or weight is shorter than the declared shape.");
+        }
+        if (bias is not null && bias.Length < outDim)
+        {
+            throw new ArgumentException("Bias is shorter than the output dimension.", nameof(bias));
         }
 
         var output = new float[rows * outDim];
@@ -1009,11 +1120,26 @@ public static partial class EarlybirdMath
         {
             return Array.Empty<float>();
         }
+        if (x.Length < (long)rows * inDim)
+        {
+            throw new ArgumentException("Linear input is shorter than the declared shape.", nameof(x));
+        }
+        if (weight.Cols != inDim)
+        {
+            throw new ArgumentException("Weight columns must match the input dimension.", nameof(weight));
+        }
+        if (bias is not null && bias.Length < outDim)
+        {
+            throw new ArgumentException("Bias is shorter than the output dimension.", nameof(bias));
+        }
 
         switch (weight.Storage)
         {
             case EarlybirdStorageKind.Fp32:
-                return Linear(x, rows, inDim, weight.Data!, outDim, bias);
+            {
+                float[] data = weight.Data ?? throw new InvalidOperationException("FP32 matrix data is null.");
+                return Linear(x, rows, inDim, data, outDim, bias);
+            }
 
             case EarlybirdStorageKind.Q4:
             {
@@ -1023,7 +1149,15 @@ public static partial class EarlybirdMath
                     && weight.TotalCodes >= (long)outDim * inDim
                     && (inDim & 1) == 0
                     && (weight.GroupSize & 1) == 0
-                    && weight.GroupSize > 0;
+                    && weight.GroupSize > 0
+                    && weight.NumGroups > 0
+                    && (long)weight.NumGroups * weight.GroupSize >= inDim
+                    && weight.Quant is not null
+                    && weight.Scales is not null
+                    && weight.Zeros is not null
+                    && weight.Quant.Length >= (long)outDim * (inDim >> 1)
+                    && weight.Scales.Length >= (long)outDim * weight.NumGroups
+                    && weight.Zeros.Length >= (long)outDim * weight.NumGroups;
 
                 if (canFused)
                 {
@@ -1050,7 +1184,15 @@ public static partial class EarlybirdMath
                     && weight.QRows == outDim
                     && weight.QN == inDim
                     && weight.TotalCodes >= (long)outDim * inDim
-                    && weight.GroupSize > 0;
+                    && weight.GroupSize > 0
+                    && weight.NumGroups > 0
+                    && (long)weight.NumGroups * weight.GroupSize >= inDim
+                    && weight.Quant is not null
+                    && weight.Scales is not null
+                    && weight.Zeros is not null
+                    && weight.Quant.Length >= (long)outDim * inDim
+                    && weight.Scales.Length >= (long)outDim * weight.NumGroups
+                    && weight.Zeros.Length >= (long)outDim * weight.NumGroups;
 
                 if (canFused)
                 {
@@ -1185,6 +1327,9 @@ public static partial class EarlybirdMath
         float* loBuf = stackalloc float[ByteChunk];
         float* hiBuf = stackalloc float[ByteChunk];
 
+        bool useAvx2 = Avx2.IsSupported && Avx.IsSupported && Fma.IsSupported;
+        Vector128<byte> mask0F = Vector128.Create((byte)0x0F);
+
         fixed (byte* qPtr = qBytes)
         fixed (float* sPtr = scales)
         fixed (float* zPtr = zeros)
@@ -1200,6 +1345,12 @@ public static partial class EarlybirdMath
                     byte* rowQ = qPtr + (long)r * halfIn;
                     float* rowS = sPtr + (long)r * numGroups;
                     float* rowZ = zPtr + (long)r * numGroups;
+                    if (r + 1 < rEnd)
+                    {
+                        byte* nextQ = qPtr + (long)(r + 1) * halfIn;
+                        Sse.Prefetch0(nextQ);
+                        if (halfIn > 64) Sse.Prefetch0(nextQ + 64);
+                    }
                     float total = 0.0f;
 
                     for (int g = 0; g < numGroups; g++)
@@ -1211,19 +1362,58 @@ public static partial class EarlybirdMath
                         float groupDot = 0.0f;
 
                         int b = bStart;
-                        while (b < bEnd)
+                        if (useAvx2)
                         {
-                            int chunk = Math.Min(ByteChunk, bEnd - b);
-                            byte* src = rowQ + b;
-                            for (int i = 0; i < chunk; i++)
+                            Vector256<float> accLo0 = Vector256<float>.Zero;
+                            Vector256<float> accHi0 = Vector256<float>.Zero;
+                            Vector256<float> accLo1 = Vector256<float>.Zero;
+                            Vector256<float> accHi1 = Vector256<float>.Zero;
+                            for (; b + 16 <= bEnd; b += 16)
                             {
-                                byte packed = src[i];
-                                loBuf[i] = packed & 0x0F;
-                                hiBuf[i] = packed >> 4;
+                                Sse.Prefetch0(rowQ + b + 64);
+                                Vector128<byte> rawA = Vector128.CreateScalar(*(ulong*)(rowQ + b)).AsByte();
+                                Vector128<byte> rawB = Vector128.CreateScalar(*(ulong*)(rowQ + b + 8)).AsByte();
+                                Vector128<byte> loA = Sse2.And(rawA, mask0F);
+                                Vector128<byte> hiA = Sse2.And(Sse2.ShiftRightLogical(rawA.AsUInt16(), 4).AsByte(), mask0F);
+                                Vector128<byte> loB = Sse2.And(rawB, mask0F);
+                                Vector128<byte> hiB = Sse2.And(Sse2.ShiftRightLogical(rawB.AsUInt16(), 4).AsByte(), mask0F);
+                                accLo0 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(loA)), Avx.LoadVector256(xePtr + b), accLo0);
+                                accHi0 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hiA)), Avx.LoadVector256(xoPtr + b), accHi0);
+                                accLo1 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(loB)), Avx.LoadVector256(xePtr + b + 8), accLo1);
+                                accHi1 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hiB)), Avx.LoadVector256(xoPtr + b + 8), accHi1);
                             }
+                            if (b + 8 <= bEnd)
+                            {
+                                Vector128<byte> raw8 = Vector128.CreateScalar(*(ulong*)(rowQ + b)).AsByte();
+                                Vector128<byte> lo8 = Sse2.And(raw8, mask0F);
+                                Vector128<byte> hi8 = Sse2.And(Sse2.ShiftRightLogical(raw8.AsUInt16(), 4).AsByte(), mask0F);
+                                accLo0 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(lo8)), Avx.LoadVector256(xePtr + b), accLo0);
+                                accHi0 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hi8)), Avx.LoadVector256(xoPtr + b), accHi0);
+                                b += 8;
+                            }
+                            groupDot = Vector256.Sum((accLo0 + accLo1) + (accHi0 + accHi1));
+                            for (; b < bEnd; b++)
+                            {
+                                byte packed = rowQ[b];
+                                groupDot += (packed & 0x0F) * xePtr[b] + (packed >> 4) * xoPtr[b];
+                            }
+                        }
+                        else
+                        {
+                            while (b < bEnd)
+                            {
+                                int chunk = Math.Min(ByteChunk, bEnd - b);
+                                byte* src = rowQ + b;
+                                for (int i = 0; i < chunk; i++)
+                                {
+                                    byte packed = src[i];
+                                    loBuf[i] = packed & 0x0F;
+                                    hiBuf[i] = packed >> 4;
+                                }
 
-                            groupDot += DotPtr(loBuf, xePtr + b, chunk) + DotPtr(hiBuf, xoPtr + b, chunk);
-                            b += chunk;
+                                groupDot += DotPtr(loBuf, xePtr + b, chunk) + DotPtr(hiBuf, xoPtr + b, chunk);
+                                b += chunk;
+                            }
                         }
 
                         total += groupDot * rowS[g] + rowZ[g] * xgPtr[g];
@@ -1246,6 +1436,12 @@ public static partial class EarlybirdMath
                     byte* rowQ = qPtr + (long)r * halfIn;
                     float* rowS = sPtr + (long)r * numGroups;
                     float* rowZ = zPtr + (long)r * numGroups;
+                    if (r + 1 < rEnd)
+                    {
+                        byte* nextQ = qPtr + (long)(r + 1) * halfIn;
+                        Sse.Prefetch0(nextQ);
+                        if (halfIn > 64) Sse.Prefetch0(nextQ + 64);
+                    }
                     float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
 
                     for (int g = 0; g < numGroups; g++)
@@ -1257,30 +1453,130 @@ public static partial class EarlybirdMath
                         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
                         int b = bStart;
-                        while (b < bEnd)
+                        if (useAvx2)
                         {
-                            int chunk = Math.Min(ByteChunk, bEnd - b);
-                            byte* src = rowQ + b;
-                            for (int i = 0; i < chunk; i++)
+                            if (rows == 2)
                             {
-                                byte packed = src[i];
-                                loBuf[i] = packed & 0x0F;
-                                hiBuf[i] = packed >> 4;
+                                Vector256<float> a0L = Vector256<float>.Zero, a0H = Vector256<float>.Zero;
+                                Vector256<float> a1L = Vector256<float>.Zero, a1H = Vector256<float>.Zero;
+                                Vector256<float> b0L = Vector256<float>.Zero, b0H = Vector256<float>.Zero;
+                                Vector256<float> b1L = Vector256<float>.Zero, b1H = Vector256<float>.Zero;
+                                for (; b + 16 <= bEnd; b += 16)
+                                {
+                                    Sse.Prefetch0(rowQ + b + 64);
+                                    Vector128<byte> rawA = Vector128.CreateScalar(*(ulong*)(rowQ + b)).AsByte();
+                                    Vector128<byte> rawB = Vector128.CreateScalar(*(ulong*)(rowQ + b + 8)).AsByte();
+                                    Vector128<byte> loA = Sse2.And(rawA, mask0F);
+                                    Vector128<byte> hiA = Sse2.And(Sse2.ShiftRightLogical(rawA.AsUInt16(), 4).AsByte(), mask0F);
+                                    Vector128<byte> loB = Sse2.And(rawB, mask0F);
+                                    Vector128<byte> hiB = Sse2.And(Sse2.ShiftRightLogical(rawB.AsUInt16(), 4).AsByte(), mask0F);
+                                    Vector256<float> vLoA = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(loA));
+                                    Vector256<float> vHiA = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hiA));
+                                    Vector256<float> vLoB = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(loB));
+                                    Vector256<float> vHiB = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hiB));
+                                    a0L = Fma.MultiplyAdd(vLoA, Avx.LoadVector256(xePtr + b), a0L);
+                                    a0H = Fma.MultiplyAdd(vHiA, Avx.LoadVector256(xoPtr + b), a0H);
+                                    a1L = Fma.MultiplyAdd(vLoB, Avx.LoadVector256(xePtr + b + 8), a1L);
+                                    a1H = Fma.MultiplyAdd(vHiB, Avx.LoadVector256(xoPtr + b + 8), a1H);
+                                    b0L = Fma.MultiplyAdd(vLoA, Avx.LoadVector256(xe1 + b), b0L);
+                                    b0H = Fma.MultiplyAdd(vHiA, Avx.LoadVector256(xo1 + b), b0H);
+                                    b1L = Fma.MultiplyAdd(vLoB, Avx.LoadVector256(xe1 + b + 8), b1L);
+                                    b1H = Fma.MultiplyAdd(vHiB, Avx.LoadVector256(xo1 + b + 8), b1H);
+                                }
+                                if (b + 8 <= bEnd)
+                                {
+                                    Vector128<byte> raw8 = Vector128.CreateScalar(*(ulong*)(rowQ + b)).AsByte();
+                                    Vector128<byte> lo8 = Sse2.And(raw8, mask0F);
+                                    Vector128<byte> hi8 = Sse2.And(Sse2.ShiftRightLogical(raw8.AsUInt16(), 4).AsByte(), mask0F);
+                                    Vector256<float> vLo = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(lo8));
+                                    Vector256<float> vHi = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hi8));
+                                    a0L = Fma.MultiplyAdd(vLo, Avx.LoadVector256(xePtr + b), a0L);
+                                    a0H = Fma.MultiplyAdd(vHi, Avx.LoadVector256(xoPtr + b), a0H);
+                                    b0L = Fma.MultiplyAdd(vLo, Avx.LoadVector256(xe1 + b), b0L);
+                                    b0H = Fma.MultiplyAdd(vHi, Avx.LoadVector256(xo1 + b), b0H);
+                                    b += 8;
+                                }
+                                d0 = Vector256.Sum((a0L + a1L) + (a0H + a1H));
+                                d1 = Vector256.Sum((b0L + b1L) + (b0H + b1H));
+                                for (; b < bEnd; b++)
+                                {
+                                    byte packed = rowQ[b];
+                                    float lo = packed & 0x0F;
+                                    float hi = packed >> 4;
+                                    d0 += lo * xePtr[b] + hi * xoPtr[b];
+                                    d1 += lo * xe1[b] + hi * xo1[b];
+                                }
                             }
-
-                            d0 += DotPtr(loBuf, xePtr + b, chunk) + DotPtr(hiBuf, xoPtr + b, chunk);
-                            d1 += DotPtr(loBuf, xe1 + b, chunk) + DotPtr(hiBuf, xo1 + b, chunk);
-                            if (rows >= 3)
+                            else
                             {
-                                d2 += DotPtr(loBuf, xe2 + b, chunk) + DotPtr(hiBuf, xo2 + b, chunk);
+                                bool row4 = rows == 4;
+                                Vector256<float> a0L = Vector256<float>.Zero, a0H = Vector256<float>.Zero;
+                                Vector256<float> a1L = Vector256<float>.Zero, a1H = Vector256<float>.Zero;
+                                Vector256<float> a2L = Vector256<float>.Zero, a2H = Vector256<float>.Zero;
+                                Vector256<float> a3L = Vector256<float>.Zero, a3H = Vector256<float>.Zero;
+                                for (; b + 8 <= bEnd; b += 8)
+                                {
+                                    Sse.Prefetch0(rowQ + b + 64);
+                                    Vector128<byte> raw8 = Vector128.CreateScalar(*(ulong*)(rowQ + b)).AsByte();
+                                    Vector128<byte> lo8 = Sse2.And(raw8, mask0F);
+                                    Vector128<byte> hi8 = Sse2.And(Sse2.ShiftRightLogical(raw8.AsUInt16(), 4).AsByte(), mask0F);
+                                    Vector256<float> vLo = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(lo8));
+                                    Vector256<float> vHi = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(hi8));
+                                    a0L = Fma.MultiplyAdd(vLo, Avx.LoadVector256(xePtr + b), a0L);
+                                    a0H = Fma.MultiplyAdd(vHi, Avx.LoadVector256(xoPtr + b), a0H);
+                                    a1L = Fma.MultiplyAdd(vLo, Avx.LoadVector256(xe1 + b), a1L);
+                                    a1H = Fma.MultiplyAdd(vHi, Avx.LoadVector256(xo1 + b), a1H);
+                                    a2L = Fma.MultiplyAdd(vLo, Avx.LoadVector256(xe2 + b), a2L);
+                                    a2H = Fma.MultiplyAdd(vHi, Avx.LoadVector256(xo2 + b), a2H);
+                                    if (row4)
+                                    {
+                                        a3L = Fma.MultiplyAdd(vLo, Avx.LoadVector256(xe3 + b), a3L);
+                                        a3H = Fma.MultiplyAdd(vHi, Avx.LoadVector256(xo3 + b), a3H);
+                                    }
+                                }
+                                d0 = Vector256.Sum(a0L + a0H);
+                                d1 = Vector256.Sum(a1L + a1H);
+                                d2 = Vector256.Sum(a2L + a2H);
+                                if (row4) d3 = Vector256.Sum(a3L + a3H);
+                                for (; b < bEnd; b++)
+                                {
+                                    byte packed = rowQ[b];
+                                    float lo = packed & 0x0F;
+                                    float hi = packed >> 4;
+                                    d0 += lo * xePtr[b] + hi * xoPtr[b];
+                                    d1 += lo * xe1[b] + hi * xo1[b];
+                                    d2 += lo * xe2[b] + hi * xo2[b];
+                                    if (row4) d3 += lo * xe3[b] + hi * xo3[b];
+                                }
                             }
-
-                            if (rows == 4)
+                        }
+                        else
+                        {
+                            while (b < bEnd)
                             {
-                                d3 += DotPtr(loBuf, xe3 + b, chunk) + DotPtr(hiBuf, xo3 + b, chunk);
-                            }
+                                int chunk = Math.Min(ByteChunk, bEnd - b);
+                                byte* src = rowQ + b;
+                                for (int i = 0; i < chunk; i++)
+                                {
+                                    byte packed = src[i];
+                                    loBuf[i] = packed & 0x0F;
+                                    hiBuf[i] = packed >> 4;
+                                }
 
-                            b += chunk;
+                                d0 += DotPtr(loBuf, xePtr + b, chunk) + DotPtr(hiBuf, xoPtr + b, chunk);
+                                d1 += DotPtr(loBuf, xe1 + b, chunk) + DotPtr(hiBuf, xo1 + b, chunk);
+                                if (rows >= 3)
+                                {
+                                    d2 += DotPtr(loBuf, xe2 + b, chunk) + DotPtr(hiBuf, xo2 + b, chunk);
+                                }
+
+                                if (rows == 4)
+                                {
+                                    d3 += DotPtr(loBuf, xe3 + b, chunk) + DotPtr(hiBuf, xo3 + b, chunk);
+                                }
+
+                                b += chunk;
+                            }
                         }
 
                         float sc = rowS[g];
@@ -1403,6 +1699,8 @@ public static partial class EarlybirdMath
         const int ElemChunk = 128;
         float* wBuf = stackalloc float[ElemChunk];
 
+        bool useAvx2 = Avx2.IsSupported && Avx.IsSupported && Fma.IsSupported;
+
         fixed (float* xPtr = x)
         fixed (byte* qPtr = qBytes)
         fixed (float* sPtr = scales)
@@ -1415,6 +1713,12 @@ public static partial class EarlybirdMath
                 byte* rowQ = qPtr + (long)r * inDim;
                 float* rowS = sPtr + (long)r * numGroups;
                 float* rowZ = zPtr + (long)r * numGroups;
+                if (r + 1 < rEnd)
+                {
+                    byte* nextQ = qPtr + (long)(r + 1) * inDim;
+                    Sse.Prefetch0(nextQ);
+                    if (inDim > 64) Sse.Prefetch0(nextQ + 64);
+                }
                 float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
 
                 for (int g = 0; g < numGroups; g++)
@@ -1424,32 +1728,183 @@ public static partial class EarlybirdMath
                     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
                     int c = cStart;
-                    while (c < cEnd)
+                    if (useAvx2)
                     {
-                        int chunk = Math.Min(ElemChunk, cEnd - c);
-                        byte* src = rowQ + c;
-                        for (int i = 0; i < chunk; i++)
+                        if (rows == 1)
                         {
-                            wBuf[i] = src[i];
+                            Vector256<float> a0 = Vector256<float>.Zero, a1 = Vector256<float>.Zero;
+                            for (; c + 16 <= cEnd; c += 16)
+                            {
+                                Sse.Prefetch0(rowQ + c + 64);
+                                Vector128<byte> q0 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                Vector128<byte> q1 = Vector128.CreateScalar(*(ulong*)(rowQ + c + 8)).AsByte();
+                                Vector256<float> vw0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q0));
+                                Vector256<float> vw1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q1));
+                                a0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(xPtr + c), a0);
+                                a1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(xPtr + c + 8), a1);
+                            }
+                            if (c + 8 <= cEnd)
+                            {
+                                Vector128<byte> q8 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                a0 = Fma.MultiplyAdd(Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q8)), Avx.LoadVector256(xPtr + c), a0);
+                                c += 8;
+                            }
+                            d0 = Vector256.Sum(a0 + a1);
+                            for (; c < cEnd; c++) d0 += rowQ[c] * xPtr[c];
                         }
-
-                        d0 += DotPtr(wBuf, xPtr + c, chunk);
-                        if (rows >= 2)
+                        else if (rows == 2)
                         {
-                            d1 += DotPtr(wBuf, xPtr + inDim + c, chunk);
+                            float* x1 = xPtr + inDim;
+                            Vector256<float> a0 = Vector256<float>.Zero, a1 = Vector256<float>.Zero;
+                            Vector256<float> b0 = Vector256<float>.Zero, b1 = Vector256<float>.Zero;
+                            for (; c + 16 <= cEnd; c += 16)
+                            {
+                                Sse.Prefetch0(rowQ + c + 64);
+                                Vector128<byte> q0 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                Vector128<byte> q1 = Vector128.CreateScalar(*(ulong*)(rowQ + c + 8)).AsByte();
+                                Vector256<float> vw0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q0));
+                                Vector256<float> vw1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q1));
+                                a0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(xPtr + c), a0);
+                                a1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(xPtr + c + 8), a1);
+                                b0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(x1 + c), b0);
+                                b1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(x1 + c + 8), b1);
+                            }
+                            if (c + 8 <= cEnd)
+                            {
+                                Vector128<byte> q8 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                Vector256<float> vw = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q8));
+                                a0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(xPtr + c), a0);
+                                b0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(x1 + c), b0);
+                                c += 8;
+                            }
+                            d0 = Vector256.Sum(a0 + a1);
+                            d1 = Vector256.Sum(b0 + b1);
+                            for (; c < cEnd; c++)
+                            {
+                                float w = rowQ[c];
+                                d0 += w * xPtr[c];
+                                d1 += w * x1[c];
+                            }
                         }
-
-                        if (rows >= 3)
+                        else if (rows == 3)
                         {
-                            d2 += DotPtr(wBuf, xPtr + 2 * inDim + c, chunk);
+                            float* x1 = xPtr + inDim;
+                            float* x2 = xPtr + 2 * inDim;
+                            Vector256<float> a0 = Vector256<float>.Zero, a1 = Vector256<float>.Zero;
+                            Vector256<float> b0 = Vector256<float>.Zero, b1 = Vector256<float>.Zero;
+                            Vector256<float> c0 = Vector256<float>.Zero, c1 = Vector256<float>.Zero;
+                            for (; c + 16 <= cEnd; c += 16)
+                            {
+                                Sse.Prefetch0(rowQ + c + 64);
+                                Vector128<byte> q0 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                Vector128<byte> q1 = Vector128.CreateScalar(*(ulong*)(rowQ + c + 8)).AsByte();
+                                Vector256<float> vw0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q0));
+                                Vector256<float> vw1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q1));
+                                a0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(xPtr + c), a0);
+                                a1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(xPtr + c + 8), a1);
+                                b0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(x1 + c), b0);
+                                b1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(x1 + c + 8), b1);
+                                c0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(x2 + c), c0);
+                                c1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(x2 + c + 8), c1);
+                            }
+                            if (c + 8 <= cEnd)
+                            {
+                                Vector128<byte> q8 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                Vector256<float> vw = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q8));
+                                a0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(xPtr + c), a0);
+                                b0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(x1 + c), b0);
+                                c0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(x2 + c), c0);
+                                c += 8;
+                            }
+                            d0 = Vector256.Sum(a0 + a1);
+                            d1 = Vector256.Sum(b0 + b1);
+                            d2 = Vector256.Sum(c0 + c1);
+                            for (; c < cEnd; c++)
+                            {
+                                float w = rowQ[c];
+                                d0 += w * xPtr[c];
+                                d1 += w * x1[c];
+                                d2 += w * x2[c];
+                            }
                         }
-
-                        if (rows == 4)
+                        else
                         {
-                            d3 += DotPtr(wBuf, xPtr + 3 * inDim + c, chunk);
+                            float* x1 = xPtr + inDim;
+                            float* x2 = xPtr + 2 * inDim;
+                            float* x3 = xPtr + 3 * inDim;
+                            Vector256<float> a0 = Vector256<float>.Zero, a1 = Vector256<float>.Zero;
+                            Vector256<float> b0 = Vector256<float>.Zero, b1 = Vector256<float>.Zero;
+                            Vector256<float> c0 = Vector256<float>.Zero, c1 = Vector256<float>.Zero;
+                            Vector256<float> e0 = Vector256<float>.Zero, e1 = Vector256<float>.Zero;
+                            for (; c + 16 <= cEnd; c += 16)
+                            {
+                                Sse.Prefetch0(rowQ + c + 64);
+                                Vector128<byte> q0 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                Vector128<byte> q1 = Vector128.CreateScalar(*(ulong*)(rowQ + c + 8)).AsByte();
+                                Vector256<float> vw0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q0));
+                                Vector256<float> vw1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q1));
+                                a0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(xPtr + c), a0);
+                                a1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(xPtr + c + 8), a1);
+                                b0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(x1 + c), b0);
+                                b1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(x1 + c + 8), b1);
+                                c0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(x2 + c), c0);
+                                c1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(x2 + c + 8), c1);
+                                e0 = Fma.MultiplyAdd(vw0, Avx.LoadVector256(x3 + c), e0);
+                                e1 = Fma.MultiplyAdd(vw1, Avx.LoadVector256(x3 + c + 8), e1);
+                            }
+                            if (c + 8 <= cEnd)
+                            {
+                                Vector128<byte> q8 = Vector128.CreateScalar(*(ulong*)(rowQ + c)).AsByte();
+                                Vector256<float> vw = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(q8));
+                                a0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(xPtr + c), a0);
+                                b0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(x1 + c), b0);
+                                c0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(x2 + c), c0);
+                                e0 = Fma.MultiplyAdd(vw, Avx.LoadVector256(x3 + c), e0);
+                                c += 8;
+                            }
+                            d0 = Vector256.Sum(a0 + a1);
+                            d1 = Vector256.Sum(b0 + b1);
+                            d2 = Vector256.Sum(c0 + c1);
+                            d3 = Vector256.Sum(e0 + e1);
+                            for (; c < cEnd; c++)
+                            {
+                                float w = rowQ[c];
+                                d0 += w * xPtr[c];
+                                d1 += w * x1[c];
+                                d2 += w * x2[c];
+                                d3 += w * x3[c];
+                            }
                         }
+                    }
+                    else
+                    {
+                        while (c < cEnd)
+                        {
+                            int chunk = Math.Min(ElemChunk, cEnd - c);
+                            byte* src = rowQ + c;
+                            for (int i = 0; i < chunk; i++)
+                            {
+                                wBuf[i] = src[i];
+                            }
 
-                        c += chunk;
+                            d0 += DotPtr(wBuf, xPtr + c, chunk);
+                            if (rows >= 2)
+                            {
+                                d1 += DotPtr(wBuf, xPtr + inDim + c, chunk);
+                            }
+
+                            if (rows >= 3)
+                            {
+                                d2 += DotPtr(wBuf, xPtr + 2 * inDim + c, chunk);
+                            }
+
+                            if (rows == 4)
+                            {
+                                d3 += DotPtr(wBuf, xPtr + 3 * inDim + c, chunk);
+                            }
+
+                            c += chunk;
+                        }
                     }
 
                     float sc = rowS[g];
@@ -1559,22 +2014,30 @@ public static partial class EarlybirdMath
         fixed (float* tPtr = tileBuf)
         fixed (float* oPtr = output)
         {
-            for (int m = 0; m < rows; m++)
+            int tr = 0;
+            for (; tr + 3 < chunkR; tr += 4)
             {
-                float* xRow = xPtr + (long)m * inDim;
-                float* oRow = oPtr + (long)m * outDim + r0;
-                int tr = 0;
-                for (; tr + 3 < chunkR; tr += 4)
+                float* w0 = tPtr + (long)tr * inDim;
+                float* w1 = tPtr + (long)(tr + 1) * inDim;
+                float* w2 = tPtr + (long)(tr + 2) * inDim;
+                float* w3 = tPtr + (long)(tr + 3) * inDim;
+                for (int m = 0; m < rows; m++)
                 {
-                    oRow[tr] = DotPtr(xRow, tPtr + (long)tr * inDim, inDim);
-                    oRow[tr + 1] = DotPtr(xRow, tPtr + (long)(tr + 1) * inDim, inDim);
-                    oRow[tr + 2] = DotPtr(xRow, tPtr + (long)(tr + 2) * inDim, inDim);
-                    oRow[tr + 3] = DotPtr(xRow, tPtr + (long)(tr + 3) * inDim, inDim);
+                    float* xRow = xPtr + (long)m * inDim;
+                    float* oRow = oPtr + (long)m * outDim + r0;
+                    oRow[tr] = DotPtr(xRow, w0, inDim);
+                    oRow[tr + 1] = DotPtr(xRow, w1, inDim);
+                    oRow[tr + 2] = DotPtr(xRow, w2, inDim);
+                    oRow[tr + 3] = DotPtr(xRow, w3, inDim);
                 }
+            }
 
-                for (; tr < chunkR; tr++)
+            for (; tr < chunkR; tr++)
+            {
+                float* w0 = tPtr + (long)tr * inDim;
+                for (int m = 0; m < rows; m++)
                 {
-                    oRow[tr] = DotPtr(xRow, tPtr + (long)tr * inDim, inDim);
+                    oPtr[(long)m * outDim + r0 + tr] = DotPtr(xPtr + (long)m * inDim, w0, inDim);
                 }
             }
         }
@@ -1588,19 +2051,22 @@ public static partial class EarlybirdMath
         {
             Vector256<float> acc0 = Vector256<float>.Zero;
             Vector256<float> acc1 = Vector256<float>.Zero;
-            for (; i + 16 <= length; i += 16)
+            Vector256<float> acc2 = Vector256<float>.Zero;
+            Vector256<float> acc3 = Vector256<float>.Zero;
+            for (; i + 32 <= length; i += 32)
             {
                 acc0 = Fma.MultiplyAdd(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i), acc0);
                 acc1 = Fma.MultiplyAdd(Avx.LoadVector256(a + i + 8), Avx.LoadVector256(b + i + 8), acc1);
+                acc2 = Fma.MultiplyAdd(Avx.LoadVector256(a + i + 16), Avx.LoadVector256(b + i + 16), acc2);
+                acc3 = Fma.MultiplyAdd(Avx.LoadVector256(a + i + 24), Avx.LoadVector256(b + i + 24), acc3);
             }
 
-            if (i + 8 <= length)
+            for (; i + 8 <= length; i += 8)
             {
                 acc0 = Fma.MultiplyAdd(Avx.LoadVector256(a + i), Avx.LoadVector256(b + i), acc0);
-                i += 8;
             }
 
-            float sumFma = Vector256.Sum(acc0 + acc1);
+            float sumFma = Vector256.Sum((acc0 + acc1) + (acc2 + acc3));
             for (; i < length; i++)
             {
                 sumFma += a[i] * b[i];
@@ -1638,6 +2104,34 @@ public static partial class EarlybirdMath
     internal static unsafe float SumPtr(float* a, int length)
     {
         int i = 0;
+        if (Avx.IsSupported)
+        {
+            Vector256<float> acc0 = Vector256<float>.Zero;
+            Vector256<float> acc1 = Vector256<float>.Zero;
+            Vector256<float> acc2 = Vector256<float>.Zero;
+            Vector256<float> acc3 = Vector256<float>.Zero;
+            for (; i + 32 <= length; i += 32)
+            {
+                acc0 += Avx.LoadVector256(a + i);
+                acc1 += Avx.LoadVector256(a + i + 8);
+                acc2 += Avx.LoadVector256(a + i + 16);
+                acc3 += Avx.LoadVector256(a + i + 24);
+            }
+
+            for (; i + 8 <= length; i += 8)
+            {
+                acc0 += Avx.LoadVector256(a + i);
+            }
+
+            float sumAvx = Vector256.Sum((acc0 + acc1) + (acc2 + acc3));
+            for (; i < length; i++)
+            {
+                sumAvx += a[i];
+            }
+
+            return sumAvx;
+        }
+
         int width = Vector<float>.Count;
         Vector<float> acc = Vector<float>.Zero;
         for (; i + width <= length; i += width)

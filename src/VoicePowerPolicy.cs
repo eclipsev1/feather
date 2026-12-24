@@ -21,7 +21,9 @@ internal sealed record VoicePowerPolicy(bool LowPowerMode, bool ThermalPressure)
     internal bool IsConstrained => LowPowerMode || ThermalPressure;
     internal double LingerSeconds => IsConstrained ? 0.0 : DefaultLingerSeconds;
     internal int OpenSessionIdleSeconds(int baseSeconds) => IsConstrained ? Math.Max(20, baseSeconds / 2) : baseSeconds;
-    internal int WakeIntervalMs(int baseMs) => IsConstrained ? Math.Max(baseMs, baseMs * 2) : baseMs;
+    internal int WakeIntervalMs(int baseMs) => IsConstrained
+        ? (baseMs > int.MaxValue / 2 ? int.MaxValue : Math.Max(baseMs, baseMs * 2))
+        : baseMs;
 
     internal string Summary => (LowPowerMode, ThermalPressure) switch
     {

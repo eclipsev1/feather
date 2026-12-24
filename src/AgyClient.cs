@@ -94,8 +94,30 @@ internal static class AgyClient
         return sb.ToString();
     }
 
-    static string QuoteArg(string value) =>
-        "\"" + (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+    static string QuoteArg(string value)
+    {
+        string s = (value ?? "").Replace("\r", " ").Replace("\n", " ");
+        var sb = new StringBuilder(s.Length + 2);
+        sb.Append('"');
+        int backslashes = 0;
+        foreach (char ch in s)
+        {
+            if (ch == '\\') { backslashes++; continue; }
+            if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1).Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0) { sb.Append('\\', backslashes); backslashes = 0; }
+                sb.Append(ch);
+            }
+        }
+        if (backslashes > 0) sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
 
     internal static string BuildUserMessageJson(string prompt) =>
         JsonSerializer.Serialize(new Dictionary<string, object>
@@ -149,7 +171,12 @@ internal static class AgyClient
         lock (ProcGate) KillLocked();
     }
 
-    internal static void Shutdown() => ResetSession();
+    internal static void Shutdown()
+    {
+        bool got = TurnGate.Wait(1500);
+        try { ResetSession(); }
+        finally { if (got) TurnGate.Release(); }
+    }
 
     internal static Task PrewarmAsync(CancellationToken ct = default)
     {
@@ -158,8 +185,17 @@ internal static class AgyClient
         {
             try
             {
+                if (ct.IsCancellationRequested || Environment.TickCount64 < Interlocked.Read(ref cooldownUntil)) return;
                 string exe = FindAgyExe();
-                if (exe != null) Program.Log($"agy planner ready (model={(ActiveModel.Length > 0 ? ActiveModel : "default")}, effort={Effort}, exe={exe})");
+                if (exe == null) return;
+                string model = ActiveModel;
+                string effort = Effort;
+                lock (ProcGate)
+                {
+                    if (proc != null && !proc.HasExited) return;
+                    EnsureProcess(exe, "", model, effort);
+                }
+                Program.Log($"agy planner prewarmed (model={(model.Length > 0 ? model : "default")}, effort={effort}, exe={exe})");
             }
             catch { }
         }, ct);
@@ -187,42 +223,53 @@ internal static class AgyClient
         string effort = Effort;
 
         bool acquired = false;
+        var sw = Stopwatch.StartNew();
+        var sb = new StringBuilder();
+        double ttftMs = -1;
         try
         {
             acquired = await TurnGate.WaitAsync(TimeSpan.FromSeconds(15), ct).ConfigureAwait(false);
             if (!acquired) return ("", 0);
 
-            var sw = Stopwatch.StartNew();
+            sw.Restart();
             bool reused = EnsureProcess(exe, effectiveSystem, model, effort);
-            string prompt = !sentSystemHeader ? effectiveSystem + "\n\n" + (user ?? "") : (user ?? "");
-            string payload = BuildUserMessageJson(prompt);
             StreamWriter w;
             StreamReader r;
+            bool needHeader;
             lock (ProcGate)
             {
                 w = stdin;
                 r = stdout;
+                needHeader = !sentSystemHeader;
             }
             if (w == null || r == null) return ("", 0);
 
-            await w.WriteLineAsync(payload.AsMemory(), ct).ConfigureAwait(false);
-            await w.FlushAsync(ct).ConfigureAwait(false);
-            lock (ProcGate) sentSystemHeader = true;
-
-            var sb = new StringBuilder();
-            double ttftMs = -1;
+            string prompt = needHeader ? effectiveSystem + "\n\n" + (user ?? "") : (user ?? "");
+            string payload = BuildUserMessageJson(prompt);
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadlineCts.CancelAfter(TimeSpan.FromSeconds(30));
 
-            while (!deadlineCts.IsCancellationRequested)
+            await w.WriteLineAsync(payload.AsMemory(), deadlineCts.Token).ConfigureAwait(false);
+            await w.FlushAsync(deadlineCts.Token).ConfigureAwait(false);
+            lock (ProcGate) sentSystemHeader = true;
+
+            while (true)
             {
+                ct.ThrowIfCancellationRequested();
+                if (deadlineCts.IsCancellationRequested) break;
                 string line = await r.ReadLineAsync(deadlineCts.Token).ConfigureAwait(false);
-                if (line == null) { ResetSession(); return ("", 0); }
+                if (line == null)
+                {
+                    ResetSession();
+                    Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 10_000);
+                    return ("", 0);
+                }
                 if (!TryParseEvent(line, out string delta, out bool isTool, out bool isResult, out bool isError, out string resText))
                     continue;
                 if (isTool)
                 {
                     ResetSession();
+                    Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 30_000);
                     Program.Log("agy planner aborted disallowed tool call (read-only mode)");
                     return ("", 0);
                 }
@@ -230,15 +277,19 @@ internal static class AgyClient
                 {
                     if (ttftMs < 0) ttftMs = sw.Elapsed.TotalMilliseconds;
                     sb.Append(delta);
-                    onDelta?.Invoke(delta);
+                    EmitDelta(onDelta, delta);
                 }
                 if (isResult)
                 {
                     if (isError)
                     {
                         ResetSession();
-                        if (resText.Contains("auth", StringComparison.OrdinalIgnoreCase))
-                            Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 60_000);
+                        long cd = resText.Contains("auth", StringComparison.OrdinalIgnoreCase) ? 60_000
+                            : (resText.Contains("rate", StringComparison.OrdinalIgnoreCase) ||
+                               resText.Contains("quota", StringComparison.OrdinalIgnoreCase) ||
+                               resText.Contains("429", StringComparison.OrdinalIgnoreCase) ||
+                               resText.Contains("overload", StringComparison.OrdinalIgnoreCase)) ? 15_000 : 10_000;
+                        Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + cd);
                         Program.Log("agy planner error: " + Clip(resText, 180));
                         return ("", 0);
                     }
@@ -254,12 +305,34 @@ internal static class AgyClient
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            ResetSession();
+            // Only tear down the CLI process if this turn actually owned it; a waiter canceled
+            // before acquiring TurnGate must not kill another turn's in-flight subprocess.
+            if (acquired) ResetSession();
             throw;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            if (acquired) ResetSession();
+            string partial = sb.ToString().Trim();
+            if (partial.Length > 0)
+            {
+                Program.Log($"agy planner timeout partial ({(model.Length > 0 ? model : "default")}, chars={partial.Length}, total={sw.Elapsed.TotalMilliseconds:0} ms)");
+                return (partial, sw.Elapsed.TotalMilliseconds);
+            }
+            Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 5_000);
+            Program.Log("agy planner timeout");
+            return ("", 0);
         }
         catch (Exception ex)
         {
-            ResetSession();
+            if (acquired) ResetSession();
+            string partial = sb.ToString().Trim();
+            if (partial.Length > 0)
+            {
+                Program.Log("agy planner partial after error: " + ex.Message);
+                return (partial, sw.Elapsed.TotalMilliseconds);
+            }
+            Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 10_000);
             Program.Log("agy planner fallback: " + ex.Message);
             return ("", 0);
         }
@@ -274,10 +347,12 @@ internal static class AgyClient
         lock (ProcGate)
         {
             bool fresh = Environment.TickCount64 - sessionLastUsedTick < SessionIdleTimeoutMs;
+            bool prewarmed = !sentSystemHeader && lastSystem.Length == 0;
             if (proc != null && !proc.HasExited && fresh && sessionTurns < MaxSessionTurns &&
-                sessionModel == model && sessionEffort == effort && lastSystem == effectiveSystem)
+                sessionModel == model && sessionEffort == effort && (lastSystem == effectiveSystem || prewarmed))
             {
                 sessionTurns++;
+                lastSystem = effectiveSystem;
                 sessionLastUsedTick = Environment.TickCount64;
                 return true;
             }
@@ -302,14 +377,20 @@ internal static class AgyClient
             foreach (var kv in BuildChildEnv()) psi.Environment[kv.Key] = kv.Value;
 
             var p = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start agy.exe");
-            JobObject.Assign(p);
+            try { JobObject.Assign(p); }
+            catch (Exception ex)
+            {
+                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+                try { p.Dispose(); } catch { }
+                throw new InvalidOperationException("Failed to attach agy.exe to job object: " + ex.Message, ex);
+            }
+            proc = p;
             p.ErrorDataReceived += (_, e) =>
             {
                 if (!string.IsNullOrWhiteSpace(e.Data))
-                    Program.Log("[agy] " + Clip(e.Data, 160));
+                    Program.Log("[agy] " + Clip(PrivacyRedactor.RedactText(e.Data), 160));
             };
             p.BeginErrorReadLine();
-            proc = p;
             stdin = p.StandardInput;
             stdout = p.StandardOutput;
             sessionModel = model;
@@ -324,9 +405,9 @@ internal static class AgyClient
 
     static void KillLocked()
     {
+        try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
         try { stdin?.Dispose(); } catch { }
         try { stdout?.Dispose(); } catch { }
-        try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
         try { proc?.Dispose(); } catch { }
         stdin = null;
         stdout = null;
@@ -337,6 +418,12 @@ internal static class AgyClient
         sentSystemHeader = false;
         sessionTurns = 0;
         sessionLastUsedTick = 0;
+    }
+
+    static void EmitDelta(Action<string> onDelta, string delta)
+    {
+        if (onDelta == null || string.IsNullOrEmpty(delta)) return;
+        try { onDelta(delta); } catch { }
     }
 
     static string Clip(string s, int max) =>

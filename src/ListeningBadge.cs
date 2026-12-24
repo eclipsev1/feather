@@ -21,11 +21,31 @@ internal sealed class ListeningBadge : IDisposable
 
     static T Read<T>(string name)
     {
-        using var file = typeof(ListeningBadge).Assembly.GetManifestResourceStream($"Lightning.reference.{name}.json");
-        return JsonSerializer.Deserialize<T>(file);
+        try
+        {
+            using var file = typeof(ListeningBadge).Assembly.GetManifestResourceStream($"Lightning.reference.{name}.json");
+            if (file == null) return default;
+            return JsonSerializer.Deserialize<T>(file);
+        }
+        catch { return default; }
     }
 
-    internal static readonly Timing Motion = Read<Timing>("motion");
+    // Fallback values match reference/motion.json shipped as an embedded resource.
+    internal static readonly Timing Motion = NormalizeTiming(Read<Timing>("motion"));
+
+    static Timing NormalizeTiming(Timing value)
+    {
+        var fallback = new Timing(65, 200, 4400, 1700, 180, 530, 2400);
+        if (value == null) return fallback;
+        return new Timing(
+            value.Attack > 0 ? value.Attack : fallback.Attack,
+            value.Release > 0 ? value.Release : fallback.Release,
+            value.Breath > 0 ? value.Breath : fallback.Breath,
+            value.FastBreath > 0 ? value.FastBreath : fallback.FastBreath,
+            value.Pulse > 0 ? value.Pulse : fallback.Pulse,
+            value.Ring > 0 ? value.Ring : fallback.Ring,
+            value.Caption > 0 ? value.Caption : fallback.Caption);
+    }
     static readonly float PillY = PillTop + PillH / 2f;
     static readonly float ButtonX = Center + PillW / 2f - 18f;
 
@@ -37,6 +57,8 @@ internal sealed class ListeningBadge : IDisposable
     readonly float[] bestBuf = new float[EdgeN];
     readonly float[] smoothBuf = new float[EdgeN];
     readonly PointF[] cloudPts = new PointF[EdgeN];
+    readonly PointF[] playPts = new PointF[3];
+    readonly Color[] surroundColors = new Color[1];
 
     readonly Font font = new("Segoe UI Semibold", 12f, GraphicsUnit.Pixel);
     readonly SolidBrush ink = new(Color.FromArgb(241, 245, 249));
@@ -90,46 +112,62 @@ internal sealed class ListeningBadge : IDisposable
     internal void Draw(Graphics g, float scale, string label, bool resume, bool fast,
         float phase, float level, float pulse, bool hover, bool pressed)
     {
-        g.ScaleTransform(scale, scale);
-        Color accent = fast ? Color.FromArgb(255, 222, 122) : resume ? Color.FromArgb(152, 187, 212) : Color.FromArgb(99, 212, 250);
-        float px = Center - PillW / 2f;
-        var rect = new RectangleF(px, PillTop, PillW, PillH);
-        using (var path = RoundedRect(rect, PillH / 2f))
-        using (var bg = new LinearGradientBrush(rect,
-            fast ? Color.FromArgb(250, 138, 98, 22) : Color.FromArgb(245, 56, 57, 62),
-            fast ? Color.FromArgb(252, 66, 44, 8) : Color.FromArgb(248, 40, 41, 45),
-            LinearGradientMode.Vertical))
-        using (var rim = new Pen(Color.FromArgb(fast ? 215 : 28, fast ? accent.R : 255, fast ? accent.G : 255, fast ? accent.B : 255), fast ? 1.5f : 1f))
+        if (!float.IsFinite(scale) || scale <= 0f) scale = 1f;
+        if (!float.IsFinite(level)) level = 0f;
+        if (!float.IsFinite(phase)) phase = 0f;
+        if (!float.IsFinite(pulse)) pulse = 0f;
+        label ??= "";
+        var saved = g.Save();
+        try
         {
-            g.FillPath(bg, path);
-            g.DrawPath(rim, path);
+            g.ScaleTransform(scale, scale);
+            Color accent = fast ? Color.FromArgb(255, 222, 122) : resume ? Color.FromArgb(152, 187, 212) : Color.FromArgb(99, 212, 250);
+            float px = Center - PillW / 2f;
+            var rect = new RectangleF(px, PillTop, PillW, PillH);
+            using (var path = RoundedRect(rect, PillH / 2f))
+            using (var bg = new LinearGradientBrush(rect,
+                fast ? Color.FromArgb(250, 138, 98, 22) : Color.FromArgb(245, 56, 57, 62),
+                fast ? Color.FromArgb(252, 66, 44, 8) : Color.FromArgb(248, 40, 41, 45),
+                LinearGradientMode.Vertical))
+            using (var rim = new Pen(Color.FromArgb(fast ? 215 : 28, fast ? accent.R : 255, fast ? accent.G : 255, fast ? accent.B : 255), fast ? 1.5f : 1f))
+            {
+                g.FillPath(bg, path);
+                g.DrawPath(rim, path);
+            }
+
+            // Left 7-puff breathing cloud orb
+            float orbX = px + 21f;
+            float vl = MathF.Sqrt(Math.Clamp(level, 0f, 1f));
+            float amp = resume ? 0f : (0.045f + 0.08f * vl);
+            float radius = 12.5f * (1f + (resume ? 0f : 0.02f * MathF.Sin(phase) + 0.14f * vl + 0.05f * pulse));
+            DrawCloudOrb(g, orbX, PillY, radius, phase, amp, fast, resume);
+
+            // Status text
+            g.DrawString(label, font, fast ? goldInk : ink, new RectangleF(px + 41f, PillTop, PillW - 76f, PillH), leftFmt);
+
+            // Stop / Resume micro button
+            float r = 11f + (pressed ? -0.8f : hover ? 0.6f : 0f);
+            using var btnFill = new SolidBrush(fast
+                ? (hover ? Color.FromArgb(255, 244, 196) : Color.FromArgb(250, 214, 114))
+                : (hover ? Color.White : Color.FromArgb(236, 236, 238)));
+            g.FillEllipse(btnFill, ButtonX - r, PillY - r, 2 * r, 2 * r);
+            using var iconBrush = new SolidBrush(fast ? Color.FromArgb(45, 27, 4) : Color.FromArgb(32, 32, 34));
+            if (resume)
+            {
+                playPts[0] = new PointF(ButtonX - 2.5f, PillY - 4f);
+                playPts[1] = new PointF(ButtonX + 4f, PillY);
+                playPts[2] = new PointF(ButtonX - 2.5f, PillY + 4f);
+                g.FillPolygon(iconBrush, playPts);
+            }
+            else
+            {
+                using var stop = RoundedRect(new RectangleF(ButtonX - 3.2f, PillY - 3.2f, 6.4f, 6.4f), 1.4f);
+                g.FillPath(iconBrush, stop);
+            }
         }
-
-        // Left 7-puff breathing cloud orb
-        float orbX = px + 21f;
-        float vl = MathF.Sqrt(Math.Clamp(level, 0f, 1f));
-        float amp = resume ? 0f : (0.045f + 0.08f * vl);
-        float radius = 12.5f * (1f + (resume ? 0f : 0.02f * MathF.Sin(phase) + 0.14f * vl + 0.05f * pulse));
-        DrawCloudOrb(g, orbX, PillY, radius, phase, amp, fast, resume);
-
-        // Status text
-        g.DrawString(label, font, fast ? goldInk : ink, new RectangleF(px + 41f, PillTop, PillW - 76f, PillH), leftFmt);
-
-        // Stop / Resume micro button
-        float r = 11f + (pressed ? -0.8f : hover ? 0.6f : 0f);
-        using var btnFill = new SolidBrush(fast
-            ? (hover ? Color.FromArgb(255, 244, 196) : Color.FromArgb(250, 214, 114))
-            : (hover ? Color.White : Color.FromArgb(236, 236, 238)));
-        g.FillEllipse(btnFill, ButtonX - r, PillY - r, 2 * r, 2 * r);
-        using var iconBrush = new SolidBrush(fast ? Color.FromArgb(45, 27, 4) : Color.FromArgb(32, 32, 34));
-        if (resume)
+        finally
         {
-            g.FillPolygon(iconBrush, new PointF[] { new(ButtonX - 2.5f, PillY - 4f), new(ButtonX + 4f, PillY), new(ButtonX - 2.5f, PillY + 4f) });
-        }
-        else
-        {
-            using var stop = RoundedRect(new RectangleF(ButtonX - 3.2f, PillY - 3.2f, 6.4f, 6.4f), 1.4f);
-            g.FillPath(iconBrush, stop);
+            g.Restore(saved);
         }
     }
 
@@ -170,14 +208,12 @@ internal sealed class ListeningBadge : IDisposable
         }
         using var path = new GraphicsPath();
         path.AddClosedCurve(cloudPts, 0.2f);
+        surroundColors[0] = fast ? Color.FromArgb(255, 232, 154, 54) : resume ? Color.FromArgb(210, 126, 152, 184) : Color.FromArgb(255, 71, 136, 247);
         using var fill = new PathGradientBrush(path)
         {
             CenterPoint = new PointF(cx - r * 0.28f, cy - r * 0.34f),
             CenterColor = fast ? Color.FromArgb(255, 255, 245, 210) : resume ? Color.FromArgb(230, 215, 226, 238) : Color.FromArgb(255, 220, 248, 255),
-            SurroundColors = new[]
-            {
-                fast ? Color.FromArgb(255, 232, 154, 54) : resume ? Color.FromArgb(210, 126, 152, 184) : Color.FromArgb(255, 71, 136, 247)
-            }
+            SurroundColors = surroundColors
         };
         g.FillPath(fill, path);
         g.DrawPath(cloudRim, path);
@@ -196,8 +232,12 @@ internal sealed class ListeningBadge : IDisposable
         return p;
     }
 
+    bool disposed;
+
     public void Dispose()
     {
+        if (disposed) return;
+        disposed = true;
         font.Dispose();
         ink.Dispose();
         goldInk.Dispose();

@@ -60,6 +60,7 @@ internal static class CodexClient
         public string ThreadId = "";
         public int Turns;
         public long LastUsedTick;
+        public bool InUse;
     }
     static readonly Dictionary<string, ThreadSlot> ThreadPool = new(StringComparer.Ordinal);
     static volatile bool modelFallbackToDefault;
@@ -68,6 +69,7 @@ internal static class CodexClient
     static Task readerTask;
     static Task stderrTask;
     static int nextId;
+    static int clientGen;
     static volatile bool ready;
     static string resolvedModel = "";
     static long cooldownUntil;
@@ -193,10 +195,15 @@ internal static class CodexClient
             return ("", 0);
 
         var sw = Stopwatch.StartNew();
+        var sb = new StringBuilder();
         string threadId = "";
         string turnId = "";
+        string slotKey = "";
         bool reused = false;
         bool completed = false;
+        bool ownsSlot = false;
+        bool policyViolation = false;
+        System.Threading.Channels.Channel<JsonElement> chan = null;
         try
         {
             if (!await EnsureReadyAsync(ct).ConfigureAwait(false))
@@ -212,22 +219,24 @@ internal static class CodexClient
             string effectiveSystem = jsonFormat
                 ? system + searchHint + " Reply directly with ONLY the requested single-line JSON object."
                 : system + searchHint + " Reply directly in plain natural English.";
-            string slotKey = effectiveSystem + "\0" + chosenModel;
+            slotKey = effectiveSystem + "\0" + chosenModel;
             int slotTurns = 1;
             lock (SessionGate)
             {
                 if (ThreadPool.TryGetValue(slotKey, out var slot))
                 {
                     bool fresh = Environment.TickCount64 - slot.LastUsedTick < SessionIdleTimeoutMs;
-                    if (fresh && slot.ThreadId.Length > 0 && slot.Turns < MaxSessionTurns)
+                    if (!slot.InUse && fresh && slot.ThreadId.Length > 0 && slot.Turns < MaxSessionTurns)
                     {
                         threadId = slot.ThreadId;
                         slot.Turns++;
                         slot.LastUsedTick = Environment.TickCount64;
+                        slot.InUse = true;
+                        ownsSlot = true;
                         slotTurns = slot.Turns;
                         reused = true;
                     }
-                    else
+                    else if (!slot.InUse)
                     {
                         ThreadPool.Remove(slotKey);
                     }
@@ -256,16 +265,23 @@ internal static class CodexClient
                 if (threadId.Length == 0) throw new InvalidDataException("empty thread id");
                 lock (SessionGate)
                 {
-                    if (ThreadPool.Count >= MaxThreadSlots && !ThreadPool.ContainsKey(slotKey))
+                    if (!ThreadPool.ContainsKey(slotKey))
                     {
-                        string oldest = ThreadPool.OrderBy(kv => kv.Value.LastUsedTick).First().Key;
-                        ThreadPool.Remove(oldest);
+                        if (ThreadPool.Count >= MaxThreadSlots)
+                        {
+                            string oldest = ThreadPool.Where(kv => !kv.Value.InUse).OrderBy(kv => kv.Value.LastUsedTick).Select(kv => kv.Key).FirstOrDefault();
+                            if (oldest != null) ThreadPool.Remove(oldest);
+                        }
+                        if (ThreadPool.Count < MaxThreadSlots)
+                        {
+                            ThreadPool[slotKey] = new ThreadSlot { ThreadId = threadId, Turns = 1, LastUsedTick = Environment.TickCount64, InUse = true };
+                            ownsSlot = true;
+                        }
                     }
-                    ThreadPool[slotKey] = new ThreadSlot { ThreadId = threadId, Turns = 1, LastUsedTick = Environment.TickCount64 };
                 }
             }
 
-            var chan = System.Threading.Channels.Channel.CreateUnbounded<JsonElement>();
+            chan = System.Threading.Channels.Channel.CreateUnbounded<JsonElement>();
             ThreadQueues[threadId] = chan;
 
             var items = new List<object>();
@@ -284,7 +300,6 @@ internal static class CodexClient
             if (turnRes.TryGetProperty("turn", out var trnObj) && trnObj.TryGetProperty("id", out var tidEl))
                 turnId = tidEl.GetString() ?? "";
 
-            var sb = new StringBuilder();
             long inTok = 0, cachedTok = 0, outTok = 0;
             double ttftMs = -1;
             using var deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -294,7 +309,7 @@ internal static class CodexClient
             {
                 while (chan.Reader.TryRead(out var msg))
                 {
-                    if (!msg.TryGetProperty("method", out var mEl)) continue;
+                    if (!msg.TryGetProperty("method", out var mEl) || mEl.ValueKind != JsonValueKind.String) continue;
                     string method = mEl.GetString() ?? "";
                     JsonElement prms = msg.TryGetProperty("params", out var pEl) ? pEl : default;
 
@@ -302,15 +317,31 @@ internal static class CodexClient
                     {
                         // Refuse any server-initiated tool/approval request (fail closed).
                         await RefuseServerRequestAsync(reqId, method).ConfigureAwait(false);
+                        policyViolation = true;
                         throw new InvalidOperationException($"Codex requested disallowed action '{method}'");
                     }
 
                     if (method == "item/started" && prms.ValueKind == JsonValueKind.Object &&
-                        prms.TryGetProperty("item", out var itemObj) && itemObj.TryGetProperty("type", out var kindEl))
+                        prms.TryGetProperty("item", out var itemObj) && itemObj.ValueKind == JsonValueKind.Object &&
+                        itemObj.TryGetProperty("type", out var kindEl) && kindEl.ValueKind == JsonValueKind.String)
                     {
                         string kind = kindEl.GetString() ?? "";
                         if (!AllowedItems.Contains(kind))
+                        {
+                            policyViolation = true;
                             throw new InvalidOperationException($"Codex started disallowed item '{kind}'");
+                        }
+                    }
+                    else if (method == "item/completed" && prms.ValueKind == JsonValueKind.Object &&
+                             prms.TryGetProperty("item", out var doneItem) && doneItem.ValueKind == JsonValueKind.Object &&
+                             doneItem.TryGetProperty("type", out var doneKindEl) && doneKindEl.ValueKind == JsonValueKind.String &&
+                             doneKindEl.GetString() == "agentMessage" &&
+                             doneItem.TryGetProperty("text", out var doneTextEl) && doneTextEl.ValueKind == JsonValueKind.String &&
+                             sb.Length == 0)
+                    {
+                        // Fallback for CLIs that only publish the final agentMessage text on item completion.
+                        string doneText = doneTextEl.GetString() ?? "";
+                        if (doneText.Length > 0) sb.Append(doneText);
                     }
                     else if (method == "item/agentMessage/delta" && prms.ValueKind == JsonValueKind.Object &&
                              prms.TryGetProperty("delta", out var dEl) && dEl.ValueKind == JsonValueKind.String)
@@ -320,11 +351,12 @@ internal static class CodexClient
                         {
                             if (ttftMs < 0) ttftMs = sw.Elapsed.TotalMilliseconds;
                             sb.Append(piece);
-                            onDelta?.Invoke(piece);
+                            EmitDelta(onDelta, piece);
                         }
                     }
                     else if (method == "thread/tokenUsage/updated" && prms.ValueKind == JsonValueKind.Object &&
-                             prms.TryGetProperty("tokenUsage", out var tu) && tu.TryGetProperty("last", out var last))
+                             prms.TryGetProperty("tokenUsage", out var tu) && tu.ValueKind == JsonValueKind.Object &&
+                             tu.TryGetProperty("last", out var last) && last.ValueKind == JsonValueKind.Object)
                     {
                         if (last.TryGetProperty("inputTokens", out var it)) inTok = it.GetInt64();
                         if (last.TryGetProperty("cachedInputTokens", out var cit)) cachedTok = cit.GetInt64();
@@ -343,9 +375,18 @@ internal static class CodexClient
                     }
                     else if (method == "turn/completed")
                     {
+                        // Ignore a stale completion from a previous turn on a reused thread.
+                        if (turnId.Length > 0 && prms.ValueKind == JsonValueKind.Object &&
+                            prms.TryGetProperty("turn", out var tCheck) && tCheck.ValueKind == JsonValueKind.Object &&
+                            tCheck.TryGetProperty("id", out var tidCheck) &&
+                            tidCheck.ValueKind == JsonValueKind.String &&
+                            !string.Equals(tidCheck.GetString(), turnId, StringComparison.Ordinal))
+                            continue;
                         completed = true;
                         if (prms.ValueKind == JsonValueKind.Object && prms.TryGetProperty("turn", out var tDone) &&
-                            tDone.TryGetProperty("status", out var stEl) && stEl.GetString() == "failed")
+                            tDone.ValueKind == JsonValueKind.Object &&
+                            tDone.TryGetProperty("status", out var stEl) && stEl.ValueKind == JsonValueKind.String &&
+                            stEl.GetString() == "failed")
                         {
                             string detail = tDone.GetRawText();
                             if (detail.Length > 320) detail = detail[..320];
@@ -354,16 +395,17 @@ internal static class CodexClient
                         string answer = sb.ToString().Trim();
                         double ms = sw.Elapsed.TotalMilliseconds;
                         Program.Log($"codex planner ({(chosenModel.Length > 0 ? chosenModel : "default")}, effort={Effort}, ttft={(ttftMs >= 0 ? $"{ttftMs:0}" : "?")} total={ms:0} ms, cached={cachedTok}/{inTok} out={outTok} turn={slotTurns}{(reused ? " reused" : "")})");
-                        if (inTok > 30_000 || (inTok > 22_000 && !AgentLoop.IsRunning)) ResetSession(slotKey);
+                        if (inTok > 30_000 || (inTok > 22_000 && !AgentLoop.IsRunning)) RemoveSlotIfMatches(slotKey, threadId);
                         return (answer, ms);
                     }
                 }
             }
-            ResetSession(slotKey);
+            RemoveSlotIfMatches(slotKey, threadId);
             return ("", 0);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            RemoveSlotIfMatches(slotKey, threadId);
             throw;
         }
         catch (Exception ex)
@@ -376,14 +418,45 @@ internal static class CodexClient
                 Program.Log("codex planner: requested model unavailable in catalog; falling back to CLI default model");
                 return ("", 0);
             }
-            ResetSession();
+            if (policyViolation)
+            {
+                RemoveSlotIfMatches(slotKey, threadId);
+                ResetClient();
+                Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 30_000);
+                Program.Log("codex planner policy violation: " + ex.Message);
+                return ("", 0);
+            }
+            if (ex.Message.Contains("auth", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("login", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase))
+                Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 60_000);
+            else if (ex.Message.Contains("rate", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("quota", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("429", StringComparison.OrdinalIgnoreCase))
+                Interlocked.Exchange(ref cooldownUntil, Environment.TickCount64 + 15_000);
+            RemoveSlotIfMatches(slotKey, threadId);
+            string partial = sb.ToString().Trim();
+            if (partial.Length > 0)
+            {
+                Program.Log($"codex planner partial after error ({partial.Length} chars): {ex.Message}");
+                if (ex is IOException or InvalidDataException) ResetClient();
+                return (partial, sw.Elapsed.TotalMilliseconds);
+            }
             Program.Log("codex planner fallback: " + ex.Message);
             if (ex is IOException or InvalidDataException) ResetClient();
             return ("", 0);
         }
         finally
         {
-            if (threadId.Length > 0) ThreadQueues.TryRemove(threadId, out _);
+            if (threadId.Length > 0 && chan != null)
+                ThreadQueues.TryRemove(new KeyValuePair<string, System.Threading.Channels.Channel<JsonElement>>(threadId, chan));
+            if (ownsSlot && slotKey.Length > 0)
+            {
+                lock (SessionGate)
+                {
+                    if (ThreadPool.TryGetValue(slotKey, out var slot) && slot.ThreadId == threadId)
+                    {
+                        if (!completed) ThreadPool.Remove(slotKey);
+                        else { slot.InUse = false; slot.LastUsedTick = Environment.TickCount64; }
+                    }
+                }
+            }
             if (threadId.Length > 0 && turnId.Length > 0 && !completed && ready)
             {
                 try
@@ -392,9 +465,25 @@ internal static class CodexClient
                 }
                 catch
                 {
-                    ResetSession();
+                    RemoveSlotIfMatches(slotKey, threadId);
                 }
             }
+        }
+    }
+
+    static void EmitDelta(Action<string> onDelta, string delta)
+    {
+        if (onDelta == null || string.IsNullOrEmpty(delta)) return;
+        try { onDelta(delta); } catch { }
+    }
+
+    static void RemoveSlotIfMatches(string slotKey, string threadId)
+    {
+        if (string.IsNullOrEmpty(slotKey) || string.IsNullOrEmpty(threadId)) return;
+        lock (SessionGate)
+        {
+            if (ThreadPool.TryGetValue(slotKey, out var slot) && slot.ThreadId == threadId)
+                ThreadPool.Remove(slotKey);
         }
     }
 
@@ -430,10 +519,18 @@ internal static class CodexClient
 
             var p = Process.Start(psi);
             if (p == null) return false;
-            JobObject.Assign(p);
+            try { JobObject.Assign(p); }
+            catch (Exception ex)
+            {
+                Program.Log("codex planner job attach failed: " + ex.Message);
+                try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+                try { p.Dispose(); } catch { }
+                return false;
+            }
             proc = p;
+            int gen = Interlocked.Increment(ref clientGen);
             stdin = new StreamWriter(p.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
-            readerTask = Task.Run(() => ReadLoop(p.StandardOutput));
+            readerTask = Task.Run(() => ReadLoop(p.StandardOutput, gen));
             stderrTask = Task.Run(() => DrainStderr(p.StandardError));
 
             await RequestAsync("initialize", new
@@ -476,7 +573,11 @@ internal static class CodexClient
             Program.Log($"codex planner ready (model={(ActiveModel.Length > 0 ? ActiveModel : resolvedModel)}, mcps disabled={disabledMcps.Count}, exe={exe})");
             return true;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            KillLocked();
+            throw;
+        }
         catch (Exception ex)
         {
             Program.Log("codex planner start failed: " + ex.Message);
@@ -589,8 +690,16 @@ internal static class CodexClient
             foreach (string a in args) psi.ArgumentList.Add(a);
             using var p = Process.Start(psi);
             if (p == null) return null;
-            string stdout = p.StandardOutput.ReadToEnd();
-            if (!p.WaitForExit(15_000)) { try { p.Kill(true); } catch { } return null; }
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            var stderrDrain = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(15_000))
+            {
+                try { p.Kill(true); } catch { }
+                try { p.WaitForExit(1000); } catch { }
+                return null;
+            }
+            string stdout = stdoutTask.Wait(1000) ? stdoutTask.Result : "";
+            try { stderrDrain.Wait(500); } catch { }
             return p.ExitCode == 0 ? stdout : null;
         }
         catch { return null; }
@@ -610,10 +719,10 @@ internal static class CodexClient
         Pending[id] = tcs;
         try
         {
-            await SendRawAsync(new { method, id, @params = paramsObj }).ConfigureAwait(false);
             using var tCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             tCts.CancelAfter(timeout);
             using var reg = tCts.Token.Register(() => tcs.TrySetCanceled(tCts.Token));
+            await SendRawAsync(new { method, id, @params = paramsObj }, tCts.Token).ConfigureAwait(false);
             var msg = await tcs.Task.ConfigureAwait(false);
             if (msg.TryGetProperty("error", out var err))
                 throw new InvalidOperationException($"Codex {method} failed: {err.GetRawText()}");
@@ -630,14 +739,14 @@ internal static class CodexClient
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
     static readonly SemaphoreSlim SendGate = new(1, 1);
-    static async Task SendRawAsync(object payload)
+    static async Task SendRawAsync(object payload, CancellationToken ct = default)
     {
         string line = JsonSerializer.Serialize(payload, WireJsonOpts);
-        await SendGate.WaitAsync().ConfigureAwait(false);
+        await SendGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (stdin == null) throw new IOException("Codex stdin closed");
-            await stdin.WriteLineAsync(line).ConfigureAwait(false);
+            await stdin.WriteLineAsync(line.AsMemory(), ct).ConfigureAwait(false);
         }
         finally { SendGate.Release(); }
     }
@@ -656,7 +765,7 @@ internal static class CodexClient
         catch { }
     }
 
-    static async Task ReadLoop(StreamReader reader)
+    static async Task ReadLoop(StreamReader reader, int gen)
     {
         try
         {
@@ -673,14 +782,15 @@ internal static class CodexClient
                 }
                 catch { continue; }
 
-                if (root.TryGetProperty("method", out _))
+                if (root.TryGetProperty("method", out var methodEl) && methodEl.ValueKind == JsonValueKind.String)
                 {
+                    string method = methodEl.GetString() ?? "";
                     string tid = root.TryGetProperty("params", out var pEl) && pEl.ValueKind == JsonValueKind.Object &&
-                                 pEl.TryGetProperty("threadId", out var tEl) ? tEl.GetString() ?? "" : "";
+                                 pEl.TryGetProperty("threadId", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() ?? "" : "";
                     if (tid.Length > 0 && ThreadQueues.TryGetValue(tid, out var ch))
                         ch.Writer.TryWrite(root);
-                    else if (root.TryGetProperty("id", out var reqId) && root.TryGetProperty("method", out var mEl))
-                        _ = RefuseServerRequestAsync(reqId, mEl.GetString() ?? "");
+                    else if (root.TryGetProperty("id", out var reqId))
+                        _ = RefuseServerRequestAsync(reqId, method);
                 }
                 else if (root.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.Number && idEl.TryGetInt32(out int id))
                 {
@@ -691,10 +801,15 @@ internal static class CodexClient
         catch { }
         finally
         {
-            ready = false;
-            foreach (var kv in Pending) kv.Value.TrySetException(new IOException("Codex CLI stopped"));
-            Pending.Clear();
-            foreach (var kv in ThreadQueues) kv.Value.Writer.TryComplete();
+            // Only tear down shared state if this reader still belongs to the current client generation;
+            // an old process's reader exiting after a restart must not clear the new session's pending calls.
+            if (gen == Volatile.Read(ref clientGen))
+            {
+                ready = false;
+                foreach (var kv in Pending) kv.Value.TrySetException(new IOException("Codex CLI stopped"));
+                Pending.Clear();
+                foreach (var kv in ThreadQueues) kv.Value.Writer.TryComplete();
+            }
         }
     }
 
@@ -718,7 +833,7 @@ internal static class CodexClient
 
     static void ResetClient()
     {
-        if (ClientGate.Wait(0))
+        if (ClientGate.Wait(500))
         {
             try { KillLocked(); }
             finally { ClientGate.Release(); }
@@ -727,11 +842,12 @@ internal static class CodexClient
 
     static void KillLocked()
     {
+        Interlocked.Increment(ref clientGen);
         ready = false;
         ResetSession();
+        try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
         try { stdin?.Dispose(); } catch { }
         stdin = null;
-        try { if (proc != null && !proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
         try { proc?.Dispose(); } catch { }
         proc = null;
         foreach (var kv in Pending) kv.Value.TrySetCanceled();

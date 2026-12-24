@@ -14,7 +14,8 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
     bool cornersFast;
     bool captionError;
     string captionText = "";
-    long lastUpdateAt;
+    long lastUpdateAt, lastCornerUpdateAt;
+    byte lastCornerAlpha;
 
     public bool HasActiveAnimation =>
         ring != null ||
@@ -25,6 +26,7 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
 
     public void Caption(string text, int duration, bool error)
     {
+        if (owner.IsDisposed) return;
         if (string.IsNullOrWhiteSpace(text)) { ClearCaption(); return; }
         // Keep one clean surface: never echo duplicate answer text above the pill while the card shows it.
         if (!error && AnnotationBoard.I is { HasVisibleCard: true } board)
@@ -34,20 +36,36 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
                 return;
         }
         string line = text.ReplaceLineEndings(" ").Trim();
-        if (line.Length > 120) line = line[..119] + "…";
+        if (line.Length > 120)
+        {
+            int cut = 119;
+            if (char.IsHighSurrogate(line[cut - 1])) cut--;
+            line = line[..cut] + "…";
+        }
         long now = Environment.TickCount64;
         if (line != captionText || error != captionError)
         {
             captionText = line;
             captionError = error;
             captionStart = now;
-            float scale = owner.DeviceDpi / 96f;
+            var anchorWidget = owner.Widget;
+            bool useWidget = anchorWidget != null && !anchorWidget.IsDisposed && anchorWidget.Visible;
+            var screen = useWidget ? Screen.FromControl(anchorWidget).WorkingArea : Screen.FromControl(owner).WorkingArea;
+            float scale = LayerWindow.DpiScaleAt(screen.Left + screen.Width / 2f, screen.Top + screen.Height / 2f);
+            if (!float.IsFinite(scale) || scale <= 0f) scale = owner.DpiScale;
+            if (!float.IsFinite(scale) || scale <= 0f) scale = 1f;
             using var font = new Font("Segoe UI", 12.5f * scale, GraphicsUnit.Pixel);
             int width = Math.Min((int)(390 * scale), TextRenderer.MeasureText(line, font).Width + (int)(26 * scale));
             int height = (int)(28 * scale);
-            var anchorWidget = owner.Widget;
-            int ax = anchorWidget != null && anchorWidget.Visible ? anchorWidget.Left + (anchorWidget.Width - width) / 2 : owner.Left + (owner.Width - width) / 2;
-            int ay = anchorWidget != null && anchorWidget.Visible ? Math.Max(4, anchorWidget.Top - height - 4) : Math.Max(4, owner.Top - height);
+            int ax = useWidget ? anchorWidget.Left + (anchorWidget.Width - width) / 2 : screen.Left + (screen.Width - width) / 2;
+            ax = Math.Clamp(ax, screen.Left + 8, Math.Max(screen.Left + 8, screen.Right - width - 8));
+            int ay;
+            if (useWidget)
+            {
+                int above = anchorWidget.Top - height - 4;
+                ay = above >= screen.Top + 4 ? above : anchorWidget.Bottom + 4;
+            }
+            else ay = screen.Top + 8;
             caption ??= new LayerWindow();
             caption.Present(new Rectangle(ax, ay, width, height), g =>
             {
@@ -66,9 +84,16 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
                 using var brush = new SolidBrush(error ? Color.FromArgb(255, 178, 166) : Color.FromArgb(232, 236, 245));
                 g.DrawString(line, font, brush, new RectangleF(10 * scale, 0, width - 20 * scale, height), format);
             }, 0);
-            if (!caption.Visible) caption.Show(owner);
+            if (!caption.Visible) ShowOwned(caption, owner);
         }
         captionUntil = now + duration;
+    }
+
+    static void ShowOwned(LayerWindow window, Overlay owner)
+    {
+        if (window.Visible) return;
+        if (owner != null && !owner.IsDisposed && !owner.Disposing && owner.Visible) window.Show(owner);
+        else window.Show();
     }
 
     public void ClearCaption()
@@ -76,19 +101,27 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
         caption?.Dispose();
         caption = null;
         captionText = "";
+        captionError = false;
     }
 
     public void Mark(Point position)
     {
+        if (owner.IsDisposed) return;
         ring?.Dispose();
         ring = new LayerWindow();
         ringAt = Environment.TickCount64;
-        int half = (int)Math.Round(owner.DeviceDpi * 0.44f);
+        float markDpi = LayerWindow.DpiScaleAt(position.X, position.Y);
+        if (!float.IsFinite(markDpi) || markDpi <= 0f) markDpi = owner.DpiScale;
+        if (!float.IsFinite(markDpi) || markDpi <= 0f) markDpi = 1f;
+        int half = Math.Max(1, (int)Math.Round(markDpi * 44f));
         ring.Bounds = new Rectangle(position.X - half, position.Y - half, half * 2, half * 2);
     }
 
     public void Update(long now, bool fast, bool active, float pulse, float wave, bool motion)
     {
+        if (owner.IsDisposed) return;
+        if (!float.IsFinite(pulse)) pulse = 0f;
+        if (!float.IsFinite(wave)) wave = 0f;
         float dt = lastUpdateAt > 0 ? Math.Clamp((now - lastUpdateAt) / 1000f, 0.008f, 0.08f) : 0.016f;
         lastUpdateAt = now;
 
@@ -150,7 +183,7 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
                         }
                     }
                 }, 255);
-                if (!ring.Visible) ring.Show(owner);
+                if (!ring.Visible) ShowOwned(ring, owner);
             }
         }
 
@@ -166,9 +199,10 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
         {
             ClearCorners();
         }
+        if (!float.IsFinite(currentCornerAlpha)) currentCornerAlpha = 0f;
         float lerp = 1f - MathF.Exp(-dt * (targetAlpha > currentCornerAlpha ? 9f : 5.5f));
         currentCornerAlpha += (targetAlpha - currentCornerAlpha) * lerp;
-        if (Math.Abs(currentCornerAlpha - targetAlpha) < 0.5f) currentCornerAlpha = targetAlpha;
+        if (!float.IsFinite(currentCornerAlpha) || Math.Abs(currentCornerAlpha - targetAlpha) < 0.5f) currentCornerAlpha = targetAlpha;
         byte alpha = (byte)Math.Clamp((int)Math.Round(currentCornerAlpha), 0, 255);
 
         if (alpha == 0)
@@ -179,40 +213,58 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
         {
             cornersFast = fast;
             LightCorners(alpha, fast);
+            lastCornerUpdateAt = now;
+            lastCornerAlpha = alpha;
         }
-        else
+        else if (now - lastCornerUpdateAt >= 30 || Math.Abs(alpha - lastCornerAlpha) >= 4)
         {
+            lastCornerUpdateAt = now;
+            lastCornerAlpha = alpha;
             foreach (var corner in corners) corner.SetAlpha(alpha);
         }
     }
 
     void LightCorners(byte alpha, bool fast)
     {
-        var screen = Screen.FromControl(owner).Bounds;
-        int side = Math.Min(owner.DeviceDpi * 3, Math.Min(screen.Width, screen.Height) / 3);
+        var anchorWidget = owner.Widget;
+        var screen = (anchorWidget != null && !anchorWidget.IsDisposed && anchorWidget.Visible
+            ? Screen.FromControl(anchorWidget)
+            : Screen.FromControl(owner)).Bounds;
+        float cornerDpi = LayerWindow.DpiScaleAt(screen.Left + screen.Width / 2f, screen.Top + screen.Height / 2f);
+        if (!float.IsFinite(cornerDpi) || cornerDpi <= 0f) cornerDpi = owner.DpiScale;
+        if (!float.IsFinite(cornerDpi) || cornerDpi <= 0f) cornerDpi = 1f;
+        int side = Math.Max(8, Math.Min((int)Math.Round(288 * cornerDpi), Math.Min(screen.Width, screen.Height) / 3));
         Color center = fast ? Color.FromArgb(255, 204, 82) : Color.FromArgb(99, 212, 250);
         Color surround = fast ? Color.FromArgb(0, 255, 176, 42) : Color.FromArgb(0, 71, 136, 247);
-        foreach (bool right in new[] { false, true })
-        foreach (bool bottom in new[] { false, true })
+        try
         {
-            var corner = new LayerWindow();
-            corners.Add(corner);
-            var bounds = new Rectangle(right ? screen.Right - side : screen.Left,
-                bottom ? screen.Bottom - side : screen.Top, side, side);
-            corner.Present(bounds, g =>
+            foreach (bool right in new[] { false, true })
+            foreach (bool bottom in new[] { false, true })
             {
-                int x = right ? side : 0, y = bottom ? side : 0;
-                using var path = new GraphicsPath();
-                path.AddEllipse(x - side, y - side, side * 2, side * 2);
-                using var gradient = new PathGradientBrush(path)
+                var corner = new LayerWindow();
+                corners.Add(corner);
+                var bounds = new Rectangle(right ? screen.Right - side : screen.Left,
+                    bottom ? screen.Bottom - side : screen.Top, side, side);
+                corner.Present(bounds, g =>
                 {
-                    CenterColor = center,
-                    SurroundColors = [surround],
-                    Blend = new Blend { Positions = [0f, 0.45f, 0.8f, 1f], Factors = [0f, 0.12f, 0.5f, 1f] }
-                };
-                g.FillPath(gradient, path);
-            }, alpha);
-            corner.Show(owner);
+                    int x = right ? side : 0, y = bottom ? side : 0;
+                    using var path = new GraphicsPath();
+                    path.AddEllipse(x - side, y - side, side * 2, side * 2);
+                    using var gradient = new PathGradientBrush(path)
+                    {
+                        CenterColor = center,
+                        SurroundColors = [surround],
+                        Blend = new Blend { Positions = [0f, 0.45f, 0.8f, 1f], Factors = [0f, 0.12f, 0.5f, 1f] }
+                    };
+                    g.FillPath(gradient, path);
+                }, alpha);
+                ShowOwned(corner, owner);
+            }
+        }
+        catch
+        {
+            ClearCorners();
+            throw;
         }
     }
 
@@ -221,6 +273,8 @@ internal sealed class HudEffects(Overlay owner) : IDisposable
         foreach (var corner in corners) corner.Dispose();
         corners.Clear();
         currentCornerAlpha = 0f;
+        lastCornerAlpha = 0;
+        lastCornerUpdateAt = 0;
     }
 
     public void Dispose()
