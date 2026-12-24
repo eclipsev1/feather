@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: metabox
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner info
+        shell: bash
+        run: |
+          uname -a || true
+          echo "RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: dotnet build Lightning.csproj -c Release --nologo -v minimal
+
+      - name: Build (Linux/macOS compile check)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: dotnet build Lightning.csproj -c Release -p:EnableWindowsTargeting=true --nologo -v minimal
